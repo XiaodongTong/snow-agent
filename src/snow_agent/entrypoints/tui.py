@@ -102,24 +102,16 @@ def launch(
         _print_structured_error(err)
         return 1
 
-    if session_id and not continue_latest:
-        from ..core.agent_live import attach
-
-        try:
-            if connection := attach(session_id):
-                try:
-                    return _attached_chat(connection, cwd, model_id)
-                finally:
-                    connection.close()
-        except SnowError as err:
-            _print_structured_error(err)
-            return 1
-
     started_cwd = Path(cwd or os.getcwd()).resolve()
+    from ..core import agent_live
     from ..core.agent_models import load_models_config
+    from ..core.agent_runtime import RuntimeSpec
+    from ..core.chat_connection import ChatConnection
 
     try:
-        config = load_models_config(config_path)
+        config = None
+        if not (session_id and agent_live.endpoint(session_id).is_socket()):
+            config = load_models_config(config_path)
     except SnowError as err:
         if err.code in ("model_config_missing", "model_config_empty"):
             saved_path = _run_provider_setup(err)
@@ -134,8 +126,6 @@ def launch(
             _print_structured_error(err)
             return 1
 
-    from ..core.agent_runtime import INTERACTIVE_CAPABILITIES, AgentRuntime, RuntimeSpec
-
     try:
         effective_cwd, ensured = resolve_startup_worktree(
             cwd=cwd,
@@ -144,9 +134,9 @@ def launch(
             session_id=session_id,
             continue_latest=continue_latest,
         )
-        runtime = AgentRuntime.open(
+        runtime = ChatConnection(
             RuntimeSpec(
-                capabilities=INTERACTIVE_CAPABILITIES,
+                config_path=config_path,
                 config=config,
                 model_id=model_id,
                 cwd=effective_cwd,
@@ -171,8 +161,7 @@ def launch(
         final_cwd = runtime.cwd
         final_worktree = getattr(runtime, "worktree", None)
     finally:
-        # Idempotent: guarantees lock and tool cleanup even if startup failed
-        # before the app mounted.
+        # Release the subscription even if the app failed before mounting.
         runtime.close_sync()
     # Last step before the process returns: the input thread is gone and the
     # terminal restored, so the typed command waits for the shell outside.
@@ -200,24 +189,3 @@ def _run_provider_setup(err: SnowError) -> Path | None:
     app.run()
     result = getattr(app, "result", None)
     return result if isinstance(result, Path) else None
-
-def _attached_chat(connection: Any, cwd: str | None, model: str | None) -> int:
-    from ..core.agent_runtime import AgentRuntime, RuntimeSpec
-    from .agent_tui.chat_app import AgentTuiApp
-
-    snapshot = connection.snapshot
-    if cwd is not None and Path(cwd).resolve() != Path(snapshot["cwd"]):
-        raise SnowError("session_cwd_mismatch", "The live chat belongs to another workspace.")
-    if model and model != snapshot["model_id"]:
-        raise SnowError("invalid_arguments", "A live chat already has a selected model.")
-    # Supply the inline shell's local presentation dependencies without
-    # opening the host's session or taking a second persistence lock.
-    shell = AgentRuntime.open(RuntimeSpec(
-        use_persistence=False, config_path=snapshot["config"], model_id=snapshot["model_id"],
-        cwd=snapshot["cwd"],
-    ))
-    try:
-        AgentTuiApp(runtime=shell, attachment=connection).run(inline=True, mouse=False)
-    finally:
-        shell.close_sync()
-    return 0

@@ -169,6 +169,8 @@ def test_chat_reopens_at_the_same_deadline_and_reuses_the_completed_tool(tmp_pat
         step, = [m.request_metrics for m in pending.messages if m.role == "assistant"]
         assert step.request_no == 1 and step.tool_call_count == 1
         _press(chat, "/exit", "\r", gap=0.15)
+        chat.wait_for("Task still running")
+        _press(chat, "y", gap=0.15)
         assert chat.wait_exit() == 0
         assert len(endpoint.chat_requests) == 2
         chat.close()

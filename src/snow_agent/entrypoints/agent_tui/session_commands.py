@@ -1,8 +1,7 @@
 """The saved-session commands: ``/sessions``, ``/resume``, ``/new``, ``/clear``, ``/compact``.
 
-All session switching, lock validation and compaction execute through
-:class:`AgentRuntime` (via ``app._chat``); this module only parses slash
-command arguments, opens pickers and triggers viewport resets / replay.
+The chat binding owns connection changes. This module parses commands, opens
+pickers and triggers viewport resets and replay.
 """
 
 from __future__ import annotations
@@ -10,14 +9,12 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
-from ...core import agent_live as live
 from ...core.agent_buddy_store import BuddyPreview
 from ...core.agent_runtime import SessionInfo
 from ...core.agent_session_store import ReplayTurn
 from ...core.errors import SnowError
 from .background_ui import post_orphaned_bg_note
 from .history_replay import build_history_blocks
-from .live_chat import LiveScreen
 from .session_picker import (
     BuddyForkScreen,
     SessionPickerScreen,
@@ -42,66 +39,11 @@ class SessionCommands:
         except SnowError as err:
             app._writer.post_line(err.message, "note")
 
-    def attach(self, sid: str) -> None:
-        app = self._app
-        if app._chat.mode != "auto":
-            app.paste_notice("Interactive attachment requires Auto mode.")
-            return
-        try:
-            self.open_live(live.Attachment(sid))
-        except SnowError as err:
-            app.paste_notice(err.message)
-
-    def open_live(self, connection: live.Attachment) -> None:
-        app = self._app
-        app.cancel_exit_window()
-        app._turn_tail.flush()
-        app.hidden_output = []
-
-        def back(result: Any) -> None:
-            buffered, app.hidden_output = app.hidden_output, None
-            if result == "exit":
-                if app.attachment:
-                    app.exit()
-                    return
-                if not app.turn_running:
-                    app.request_exit()
-                    return
-                app.print_visible("\nBack to chat · " + (self.current_session_id() or "new") + "\n")
-                if buffered:
-                    app.print_visible("".join(buffered))
-                app._input.focus()
-                app._session_changed()
-                return
-            if app.attachment:
-                # Launched directly into an attached chat; switching to saved/new exits cleanly.
-                app.exit()
-                return
-            if buffered:
-                app.print_visible("".join(buffered))
-            app._input.focus()
-            app._session_changed()
-            if result == "new":
-                if not self.switch_blocked("switch sessions"):
-                    self.start_fresh()
-            elif isinstance(result, tuple) and len(result) == 2 and result[0] == "resume":
-                self._session_picked(result[1])
-
-        app.push_screen(LiveScreen(app, connection), back)
-
     def resume(self, argument: str) -> None:
         """/resume [ID|all] and /sessions [ID|all]: browse or switch to live and saved sessions."""
         arg = argument.strip()
         show_all = arg.lower() == "all"
         if arg and not show_all:
-            if arg.startswith("s-"):
-                try:
-                    if live.status(arg):
-                        self._app._input.set_draft("")
-                        self.attach(arg)
-                        return
-                except SnowError:
-                    pass
             if self.switch_blocked("switch sessions"):
                 return
             self._app._input.set_draft("")
@@ -115,8 +57,7 @@ class SessionCommands:
         except SnowError as err:
             self._app._writer.post_line(self.command_error_text(err, "/resume"), "error")
             return
-        has_live = any(session.get("live") for session in sessions)
-        if not has_live and self.switch_blocked("switch sessions"):
+        if self.switch_blocked("switch sessions"):
             return
         self._app._input.set_draft("")
         if not sessions:
@@ -145,7 +86,8 @@ class SessionCommands:
         while True:
             result = agent_sessions_list(cwd=cwd, limit=100, cursor=cursor)
             for session in result["sessions"]:
-                bucket = live_rows if session.get("live") else saved_rows
+                busy = session.get("live") in ("running", "waiting", "background", "paused")
+                bucket = live_rows if busy else saved_rows
                 bucket.append(session)
                 bucket.extend(companions.get(session["session_id"], ()))
             cursor = result["pagination"]["next_cursor"]
@@ -156,21 +98,11 @@ class SessionCommands:
         self._app._input.focus()
         if not session_id:
             return
-        if session_id.startswith("s-"):
-            try:
-                if live.status(session_id):
-                    self.attach(session_id)
-                    return
-            except SnowError:
-                pass
         if not self.switch_blocked("switch sessions"):
             self._resume_session(session_id)
 
     def _resume_session(self, session_id: str) -> None:
         try:
-            if session_id.startswith("s-") and live.status(session_id):
-                self.attach(session_id)
-                return
             if session_id.startswith("b-"):
                 self._preview_buddy(self._app._chat.runtime.preview_buddy(session_id))
                 return
@@ -248,6 +180,7 @@ class SessionCommands:
         self._resume_notes(info)
 
     def _resume_notes(self, info: SessionInfo) -> None:
+        self._app._chat.attach_loop()
         for note in info.notes:
             self._app._writer.post_line(note, "note")
         post_orphaned_bg_note(self._app._chat, self._app._writer)

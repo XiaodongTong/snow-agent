@@ -159,7 +159,7 @@ snow-agent agent sessions list                     # 查看活跃会话与历史
 snow-agent agent chat --session ID                 # 进入后台会话或恢复已保存的对话
 ```
 
-在聊天中输入 `/resume` 或 `/sessions`（两者等价）即可浏览并切入正在运行中的后台会话或已保存的历史会话。任务运行时按 `ctrl+d` 或输入 `/exit` 会提示是否放到后台继续运行（按 `y` 后台退出，弹框后按 `ctrl+c` 停止并退出，`esc` 取消）；直接按 `ctrl+c` 仍用于停止当前轮。后台会话可在关闭终端后继续运行，工作完成且无人连接时自动退出。详见[后台会话与实时接入](docs/cli-usage.md#后台会话与实时接入)。
+直接打开 `snow agent chat` 和通过 `sessions create` 创建的会话都在独立进程中运行。用 `/resume` 或 `/sessions` 切换会话，原任务继续执行。关闭终端后可用 `snow agent chat --session ID` 重新接入，继续使用 Plan 审批、图片、模型切换、Buddy 等完整功能。任务运行时按 `ctrl+d` 或输入 `/exit`，按 `y` 保持运行并退出，按 `ctrl+c` 停止并退出，按 `esc` 取消。详见[后台会话与实时接入](docs/cli-usage.md#后台会话与实时接入)。
 
 本机启动 `snow daemon start` 后，在聊天中输入 `/task codex 修复登录异常并补充测试` 即可委派当前工作区的任务。默认 `coding` 会提交已有改动和任务改动。用 `/task-list` 查看队列，`/task-show` 查看最近提交的任务，`/task-history` 查看历史。详见[聊天委派与查询](docs/cli-usage.md#在聊天中委派和查询本机任务)。
 

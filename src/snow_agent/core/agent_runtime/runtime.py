@@ -451,7 +451,7 @@ class AgentRuntime:
 
     def follow_buddy(
         self, buddy: BuddyConfig, turn: TurnCommitted, respond: Callable[[BuddyConfig, str], None],
-    ) -> None:
+    ) -> asyncio.Task[None] | None:
         """Keep only the latest pending decision for each active Buddy."""
         activity = self._state.activity
         if (
@@ -484,6 +484,7 @@ class AgentRuntime:
         self._buddy_admission_tasks[key] = task
         activity.side_tasks.add(task)
         task.add_done_callback(activity.side_tasks.discard)
+        return task
 
     def _cancel_admission(self, key: str) -> None:
         task = self._buddy_admission_tasks.pop(key, None)

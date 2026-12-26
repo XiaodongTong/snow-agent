@@ -9,14 +9,14 @@ import signal
 import socket
 import sys
 from collections import deque
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from typing import Any
 
 from ..core import agent_events as events
 from ..core import agent_live as live
 from ..core.agent_models import read_api_key
 from ..core.agent_runtime import (
-    ONESHOT_CAPABILITIES,
+    INTERACTIVE_CAPABILITIES,
     AgentRuntime,
     RuntimeNote,
     RuntimeSpec,
@@ -29,7 +29,9 @@ from ..core.agent_runtime import (
 )
 from ..core.agent_session_codec import derive_session_title, thinking_to_public_dict
 from ..core.agent_session_store import now_iso
+from ..core.chat_wire import unpack
 from ..core.errors import SnowError
+from .chat_clients import ChatClients
 
 _REPLAY_BYTES = 8 * 1024 * 1024
 
@@ -79,13 +81,14 @@ class SessionHost:
         self.outcome = ""
         self.preview = ""
         runtime.subscribe(self.observe)
+        self.chat = ChatClients(runtime, self.changed)
 
     def status(self) -> dict:
         snap = self.runtime.snapshot()
         state = self.outcome or "idle"
-        if snap.turn_running:
+        if snap.turn_running or snap.goal_running:
             state = "waiting" if snap.model_wait else "running"
-        elif snap.background_running_count or snap.has_running_subagents:
+        elif snap.background_running_count or snap.has_running_subagents or self.chat.tasks:
             state = "background"
         elif snap.request_paused:
             state = "paused"
@@ -132,6 +135,8 @@ class SessionHost:
 
     def observe(self, event: Any) -> None:
         if isinstance(event, TurnStarted):
+            if not self.runtime.snapshot().turn_count:
+                self.title = derive_session_title(event.user_text)
             self.clear_replay()
             self.outcome = ""
             self.publish({"type": "start", "text": event.user_text, "source": event.source})
@@ -171,7 +176,7 @@ class SessionHost:
             if self.runtime.request_paused:
                 self.runtime.cancel_request()
             else:
-                self.runtime.stop()
+                self.chat.stop_session()
         elif op == "retry":
             if req.get("cancel"):
                 self.runtime.cancel_request()
@@ -191,7 +196,11 @@ class SessionHost:
             req = json.loads(await asyncio.wait_for(reader.readline(), 5))
             if not isinstance(req, dict) or self.stopping:
                 return
-            if req.get("op") == "attach":
+            if req.get("op") == "chat":
+                self.chat.attach(writer)
+                await writer.drain()
+                await reader.read(1)
+            elif req.get("op") == "attach":
                 # No await between snapshot and registration: every concurrent
                 # commit is either in that history prefix or in this stream.
                 writer.write(
@@ -212,16 +221,24 @@ class SessionHost:
                 await reader.read(1)
             else:
                 try:
-                    response = self.control(req)
+                    response = (
+                        await self.chat.command(req)
+                        if req.get("op") == "command"
+                        else self.control(req)
+                    )
                 except SnowError as exc:
                     response = {"error": exc.to_dict()}
+                except (KeyError, ValueError, TypeError, IndexError):
+                    response = {
+                        "error": {"code": "ipc_request_invalid", "message": "Invalid chat command."}
+                    }
                 writer.write(live.encode(response))
                 await writer.drain()
         except (OSError, ValueError, asyncio.TimeoutError):
             pass
         finally:
             self.clients.discard(writer)
-            self.changed.set()
+            self.chat.remove(writer)
             writer.close()
 
     async def run(self, prompt: str) -> None:
@@ -229,14 +246,23 @@ class SessionHost:
         loop = asyncio.get_running_loop()
         loop.add_signal_handler(signal.SIGTERM, self.terminate)
         with socket.socket(socket.AF_UNIX) as sock:
+            # A crashed owner may have left a socket. The runtime already
+            # holds the saved session lock when reopening a persisted ID.
+            if path.is_socket() and live.status(self.runtime.session_id) is None:
+                path.unlink(missing_ok=True)
             sock.bind(str(path))
             try:
                 os.chmod(path, 0o600)
                 server = await asyncio.start_unix_server(
-                    self.handle, sock=sock, limit=live.MAX_LINE
+                    self.handle, sock=sock, limit=live.MAX_COMMAND
                 )
                 async with server:
-                    self.runtime.submit(prompt)
+                    if prompt:
+                        self.runtime.submit(prompt)
+                    else:
+                        # Keep an empty host alive until the creator attaches or dies.
+                        startup = socket.socket(fileno=os.dup(0))
+                        startup.setblocking(False)
                     _respond(
                         {
                             "session_id": self.runtime.session_id,
@@ -244,11 +270,21 @@ class SessionHost:
                             "model_id": self.runtime.entry.id,
                         }
                     )
+                    if not prompt:
+                        with startup:
+                            try:
+                                await asyncio.wait_for(loop.sock_recv(startup, 1), 15)
+                            except (OSError, asyncio.TimeoutError):
+                                pass
                     while not self.stopping:
                         self.changed.clear()
                         snap = self.runtime.snapshot()
                         if not (
                             self.clients
+                            or self.chat.writers
+                            or self.chat.tasks
+                            or snap.goal_running
+                            or snap.interaction
                             or snap.turn_running
                             or snap.background_running_count
                             or snap.has_running_subagents
@@ -268,7 +304,7 @@ class SessionHost:
                     self.stopping = True
             finally:
                 path.unlink(missing_ok=True)
-                for writer in self.clients:
+                for writer in self.clients | self.chat.writers:
                     writer.close()
 
     def terminate(self) -> None:
@@ -288,14 +324,20 @@ def _respond(data: dict) -> None:
 async def _serve(spec: dict) -> None:
     runtime = AgentRuntime.open(
         RuntimeSpec(
-            capabilities=replace(ONESHOT_CAPABILITIES, chat_rules=True),
+            capabilities=INTERACTIVE_CAPABILITIES,
+            session_id=spec.get("session_id"),
+            continue_latest=spec.get("continue_latest", False),
+            worktree=unpack(spec.get("worktree")),
             cwd=spec["cwd"],
             config_path=spec["config"],
             model_id=spec["model"],
         )
     )
     try:
-        read_api_key(runtime.entry)
+        if spec["prompt"]:
+            read_api_key(runtime.entry)
+        if thinking := unpack(spec.get("thinking")):
+            runtime.switch_model(runtime.entry, thinking, remember_default=False)
         runtime.attach_loop()
         await SessionHost(runtime, spec["prompt"]).run(spec["prompt"])
     finally:

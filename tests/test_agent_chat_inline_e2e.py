@@ -1463,7 +1463,7 @@ def test_tmux_ctrl_o_keeps_running_bash_in_order_across_overflow(tmp_path: Path)
                     "╰─ running…", "running… · ctrl+c stop",
                 )
         (workspace / "go").touch()
-        pane = _tmux_wait_pane("Both checks finished.", history=500)
+        pane = _tmux_wait_turn_done("Both checks finished.", history=500)
         check_order(pane, "│  SECOND", "review the results", "Both checks finished.")
         assert "running…" not in pane and "Running ·" not in pane
         _tmux_key("C-o", pause=0)

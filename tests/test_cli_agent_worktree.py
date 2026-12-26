@@ -413,7 +413,7 @@ def test_tui_exit_cwd_protection(
 
     from unittest.mock import Mock
 
-    from snow_agent.core import agent_runtime, exit_cwd
+    from snow_agent.core import chat_connection, exit_cwd
     from snow_agent.entrypoints.agent_tui import chat_app
 
     follow = Mock(return_value=True)
@@ -423,7 +423,7 @@ def test_tui_exit_cwd_protection(
     def open_runtime(spec: Any) -> Mock:
         return Mock(cwd=Path(spec.cwd).resolve(), worktree=spec.worktree)
 
-    monkeypatch.setattr(agent_runtime.AgentRuntime, "open", staticmethod(open_runtime))
+    monkeypatch.setattr(chat_connection, "ChatConnection", open_runtime)
 
     class StubApp:
         return_code = 0
