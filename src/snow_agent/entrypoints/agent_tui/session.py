@@ -128,6 +128,7 @@ class ChatSession:
         self.on_worktree_changed = on_worktree_changed
         self._exit_pending = False
         self._turn_started_at: float | None = None
+        self._sync_turn_started_at()
         self._announce_runs: set[int] = set()
         self._usage_override: ContextUsageSnapshot | None = None
         self._thinking_override: ThinkingChoice | None = None
@@ -188,6 +189,17 @@ class ChatSession:
     @property
     def turn_running(self) -> bool:
         return self.runtime.turn_running
+
+    @property
+    def turn_elapsed(self) -> float | None:
+        return getattr(self.runtime, "turn_elapsed", None)
+
+    def _sync_turn_started_at(self) -> None:
+        elapsed = self.turn_elapsed
+        if elapsed is not None and self.turn_running:
+            self._turn_started_at = monotonic() - float(elapsed)
+        else:
+            self._turn_started_at = None
 
     @property
     def stopping(self) -> bool:
@@ -495,7 +507,9 @@ class ChatSession:
 
     def _on_runtime_event(self, event: RuntimeEvent) -> Any:
         if isinstance(event, TurnStarted):
-            self._turn_started_at = monotonic()
+            replaying = bool(getattr(self.runtime, "replaying", False))
+            if self._turn_started_at is None or not replaying:
+                self._turn_started_at = monotonic()
             self._begin_transcript()
             # A Goal reports once at its own end instead of after every Worker round.
             if event.source != "goal" and not self.goal_running:
@@ -508,7 +522,7 @@ class ChatSession:
                 self._presentation.begin_turn(event.user_text)
         elif isinstance(event, SessionSwitched):
             self._announce_runs.clear()
-            self._turn_started_at = None
+            self._sync_turn_started_at()
         elif isinstance(event, SteersSettled):
             self._presentation.settle_steers()
         elif isinstance(event, TurnEventObserved):
@@ -598,8 +612,10 @@ class ChatSession:
             self._goal_hook("goal_started", event.snapshot)
         elif isinstance(event, GoalRoundStarted):
             # A Goal round includes background continuations, checks and review.
-            self._show_total_time()
-            self._turn_started_at = monotonic()
+            replaying = bool(getattr(self.runtime, "replaying", False))
+            if not (replaying and self._turn_started_at is not None):
+                self._show_total_time()
+                self._turn_started_at = monotonic()
             self._begin_transcript(new_worker=True)
             self._goal_hook("goal_round_started", event.round_no, event.max_rounds, event.steering)
         elif isinstance(event, GoalWorkerEvent):

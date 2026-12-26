@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -440,6 +441,7 @@ class GoalDriver:
     async def _handle_goal_event(self, run_id: int, event: GoalEvent) -> None:
         if isinstance(event, GoalRoundStarted):
             self.activity.phase = "goal_working"
+            self.activity.turn_started_at = time.monotonic()
             self.goal.check_progress = None
             self.view.stream_kind = None
             self.emit_state()

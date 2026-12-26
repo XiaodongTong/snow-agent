@@ -72,7 +72,7 @@ def detail_rows(
 
 def fitted_row(
     title: Text,
-    details: tuple[tuple[str, int], ...],
+    details: tuple[tuple[str | Text, int], ...],
     width: int,
     *,
     title_minimum: int = 7,
@@ -105,7 +105,7 @@ def fitted_row(
             result.append_text(title_suffix)
         result.truncate(title_width, overflow="ellipsis", pad=bool(visible))
     for value, size in visible:
-        column = muted(value)
+        column = value.copy() if isinstance(value, Text) else muted(value)
         column.truncate(size, overflow="ellipsis", pad=True)
         result.append("  ")
         result.append_text(column)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -183,6 +184,7 @@ class ActivityState:
     side_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     pump_scheduled: bool = False
     phase: ActivityPhase = "idle"
+    turn_started_at: float | None = None
     stopping: bool = False
     closing: bool = False
     closed: bool = False
@@ -191,12 +193,23 @@ class ActivityState:
     def turn_running(self) -> bool:
         return self.active_run is not None
 
+    @property
+    def turn_elapsed(self) -> float | None:
+        if (
+            self.active_run is None
+            or self.phase == "switching"
+            or self.turn_started_at is None
+        ):
+            return None
+        return max(0.0, time.monotonic() - self.turn_started_at)
+
     def begin(self, phase: ActivityPhase, view: TurnView) -> int:
         """Acquire the run slot for ``phase`` and reset per-turn view flags."""
         self.next_run_id += 1
         run_id = self.next_run_id
         self.active_run = run_id
         self.phase = phase
+        self.turn_started_at = time.monotonic()
         view.partial_answer = ""
         view.stream_kind = None
         view.last_outcome = ""
@@ -211,6 +224,7 @@ class ActivityState:
             return False
         self.active_run = None
         self.active_task = None
+        self.turn_started_at = None
         self.stopping = False
         return True
 
