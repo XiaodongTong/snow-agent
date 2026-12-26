@@ -236,6 +236,7 @@ class TurnLoop:
                         outcome=res.outcome,
                         source=turn.source,
                         error=res.error or res.persist_error,
+                        reply=res.reply if res.outcome == "finished" else "",
                     )
                 )
         finally:

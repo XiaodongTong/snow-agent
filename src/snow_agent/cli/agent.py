@@ -210,7 +210,7 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
     except SnowError as err:
         notify_run_finished(err, workspace=workspace)
         raise
-    notify_run_finished(None, workspace=workspace)
+    notify_run_finished(None, workspace=workspace, reply=result["reply"])
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
         return 0

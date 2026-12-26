@@ -528,7 +528,12 @@ class ChatSession:
             if event.run_id in self._announce_runs:
                 self._announce_runs.discard(event.run_id)
                 if event.outcome != "cancelled":
-                    notify_chat_turn(event.outcome, error=event.error, workspace=self.runtime.cwd)
+                    notify_chat_turn(
+                        event.outcome,
+                        error=event.error,
+                        workspace=self.runtime.cwd,
+                        reply=event.reply,
+                    )
         elif isinstance(event, BackgroundCompleted):
             show_bg = getattr(self._presentation, "show_background_completed", None)
             if callable(show_bg):
@@ -614,7 +619,11 @@ class ChatSession:
             if event.snapshot.status in ("paused", "achieved", "failed"):
                 self._show_total_time()
                 self._goal_hook("goal_terminal", event.snapshot)
-                notify_chat_goal(event.snapshot.status, workspace=self.runtime.cwd)
+                notify_chat_goal(
+                    event.snapshot.status,
+                    workspace=self.runtime.cwd,
+                    objective=event.snapshot.objective,
+                )
         return None
 
     def _post_error_line(self, text: str, err: SnowError | None) -> None:

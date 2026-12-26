@@ -4,12 +4,16 @@ On macOS a terminal that posts notifications itself gets the escape sequence
 for one, so clicking it returns to the terminal that sent it. Every other
 terminal, and every other platform, stays silent. Posting is best-effort: a
 notification that cannot be delivered never affects the run that asked for it.
+
+A finished reply is announced by an abbreviation of itself, so the banner says
+what was answered; a Goal names the objective it stopped on.
 """
 
 from __future__ import annotations
 
 import base64
 import os
+import re
 import sys
 
 from .errors import SnowError
@@ -31,12 +35,49 @@ _OFF_VALUES = frozenset({"0", "off", "false", "no"})
 #: Stops the person asked for: they are at the terminal that sent them.
 _USER_STOP_CODES = frozenset({"turn_cancelled", "goal_cancelled"})
 _GOAL_MESSAGES = {"achieved": "Goal achieved", "failed": "Goal failed", "paused": "Goal paused"}
+#: Joins a state label to the content that explains it.
+_JOINER = " · "
+_ELLIPSIS = "…"
+_FENCE = "```"
+_HEADING = re.compile(r"#{1,6}\s+")
+#: Emphasis that only makes sense once the reply is rendered.
+_MARKUP = ("**", "`")
 
 
-def _clean(text: str, limit: int) -> str:
+def _clean(text: str) -> str:
     """Collapse whitespace and drop control characters so the text is safe to quote."""
     kept = "".join(ch for ch in text if ch.isprintable() or ch.isspace())
-    return " ".join(kept.split())[:limit]
+    return " ".join(kept.split())
+
+
+def _excerpt(text: str, limit: int) -> str:
+    """Abbreviate a reply to at most ``limit`` characters for someone reading a banner.
+
+    Fenced code blocks, heading markers and emphasis are dropped; what remains
+    is flattened to one line and, once it does not fit, cut with an ellipsis.
+    """
+    lines: list[str] = []
+    fenced = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith(_FENCE):
+            fenced = not fenced
+            continue
+        if not fenced:
+            lines.append(_HEADING.sub("", line))
+    flat = _clean(" ".join(lines))
+    for mark in _MARKUP:
+        flat = flat.replace(mark, "")
+    if len(flat) <= limit:
+        return flat
+    return flat[: max(limit, 1) - 1].rstrip() + _ELLIPSIS
+
+
+def _labelled(label: str, content: str) -> str:
+    """``label · content`` with the content abbreviated to the room the label leaves."""
+    room = _BODY_LIMIT - len(label) - len(_JOINER)
+    content = _excerpt(content, room) if room > 0 else ""
+    return f"{label}{_JOINER}{content}" if content else label
 
 
 def _encode(text: str) -> str:
@@ -91,7 +132,7 @@ def post_notification(body: str, *, subtitle: str = "") -> bool:
     off = os.environ.get(_DISABLE_ENV, "").strip().lower() in _OFF_VALUES
     if not _SUPPORTED or off:
         return False
-    body, subtitle = _clean(body, _BODY_LIMIT), _clean(subtitle, _SUBTITLE_LIMIT)
+    body, subtitle = _clean(body)[:_BODY_LIMIT], _clean(subtitle)[:_SUBTITLE_LIMIT]
     if not body:
         return False
     sequence = _native_sequence(body, subtitle)
@@ -111,18 +152,25 @@ def _stdout_is_terminal() -> bool:
 
 
 def notify_run_finished(
-    error: SnowError | None, *, workspace: str | None = None, subject: str = "Task"
+    error: SnowError | None,
+    *,
+    workspace: str | None = None,
+    subject: str = "Task",
+    reply: str = "",
+    objective: str = "",
 ) -> bool:
     """Announce the end of ``agent run`` to the person who launched it.
 
-    ``error`` is ``None`` when the run succeeded. Pipes and the delegation
-    worker launch runs without a terminal to notify, so those stay silent;
-    so do the stops the person asked for.
+    ``error`` is ``None`` when the run succeeded. A finished task shows its
+    final ``reply`` abbreviated; a Goal instead names its ``objective`` after
+    the state. Pipes and the delegation worker launch runs without a terminal
+    to notify, so those stay silent; so do the stops the person asked for.
     """
     if not _stdout_is_terminal():
         return False
     if error is None:
-        body = f"{subject} finished"
+        label = f"{subject} finished"
+        body = _labelled(label, objective) if objective else (_excerpt(reply, _BODY_LIMIT) or label)
     elif error.code in _USER_STOP_CODES:
         return False
     else:
@@ -131,11 +179,18 @@ def notify_run_finished(
 
 
 def notify_chat_turn(
-    outcome: str, *, error: SnowError | None = None, workspace: str | None = None
+    outcome: str,
+    *,
+    error: SnowError | None = None,
+    workspace: str | None = None,
+    reply: str = "",
 ) -> bool:
-    """Announce a finished reply or a failed turn; a cancelled turn stays silent."""
+    """Announce a finished reply by an abbreviation of it, or a failed turn.
+
+    A cancelled turn stays silent.
+    """
     if outcome == "finished":
-        body = "Reply finished"
+        body = _excerpt(reply, _BODY_LIMIT) or "Reply finished"
     elif outcome == "failed":
         body = f"Turn failed [{error.code}]" if error is not None else "Turn failed"
     else:
@@ -143,12 +198,12 @@ def notify_chat_turn(
     return post_notification(body, subtitle=_workspace_label(workspace))
 
 
-def notify_chat_goal(status: str, *, workspace: str | None = None) -> bool:
+def notify_chat_goal(status: str, *, workspace: str | None = None, objective: str = "") -> bool:
     """Announce that a Goal reached a state where nothing continues on its own."""
     body = _GOAL_MESSAGES.get(status)
     if body is None:
         return False
-    return post_notification(body, subtitle=_workspace_label(workspace))
+    return post_notification(_labelled(body, objective), subtitle=_workspace_label(workspace))
 
 
 __all__ = [

@@ -1,8 +1,9 @@
 """Desktop notification decisions of the real ChatSession.
 
 The notifiers are replaced with recorders, so assertions cover only the
-decision layer: which turn outcomes and Goal end states notify, which stay
-silent, and that Goal worker rounds never notify per round.
+decision layer: which turn outcomes and Goal end states notify with which
+reply or objective, which stay silent, and that Goal worker rounds never
+notify per round.
 """
 
 from __future__ import annotations
@@ -49,12 +50,14 @@ def recorders(monkeypatch: pytest.MonkeyPatch) -> tuple[list[Any], list[Any]]:
     turns: list[Any] = []
     goals: list[Any] = []
 
-    def record_turn(outcome: str, *, error: Any = None, workspace: Any = None) -> bool:
-        turns.append((outcome, {"error": error, "workspace": workspace}))
+    def record_turn(
+        outcome: str, *, error: Any = None, workspace: Any = None, reply: str = ""
+    ) -> bool:
+        turns.append((outcome, {"error": error, "workspace": workspace, "reply": reply}))
         return True
 
-    def record_goal(status: str, *, workspace: Any = None) -> bool:
-        goals.append((status, {"workspace": workspace}))
+    def record_goal(status: str, *, workspace: Any = None, objective: str = "") -> bool:
+        goals.append((status, {"workspace": workspace, "objective": objective}))
         return True
 
     monkeypatch.setattr(session_module, "notify_chat_turn", record_turn)
@@ -88,7 +91,10 @@ def test_finished_turn_notifies_once_with_workspace(
             await _settle(app, pilot)
 
     asyncio.run(scenario())
-    assert turns == [("finished", {"error": None, "workspace": app._chat.runtime.cwd})]
+    # The adapter hands over the reply verbatim; abbreviating it is the notifier's job.
+    assert turns == [
+        ("finished", {"error": None, "workspace": app._chat.runtime.cwd, "reply": "Done.\n"})
+    ]
     assert goals == []
 
 
@@ -115,6 +121,7 @@ def test_failed_turn_notifies_the_error_code_once(
     error = call[1]["error"]
     assert error is not None and error.code == "model_auth_failed"
     assert call[1]["workspace"] == app._chat.runtime.cwd
+    assert call[1]["reply"] == ""
     assert goals == []
 
 
@@ -167,7 +174,9 @@ def test_goal_achieved_notifies_goal_only(
             await _settle(app, pilot)
 
     asyncio.run(scenario())
-    assert goals == [("achieved", {"workspace": app._chat.runtime.cwd})]
+    # The Goal reports once with its objective; worker replies stay out of it.
+    expected = {"workspace": app._chat.runtime.cwd, "objective": "make a.md"}
+    assert goals == [("achieved", expected)]
     # Goal worker rounds and the goal's own TurnEnded never notify per round.
     assert turns == []
 
@@ -193,7 +202,8 @@ def test_goal_budget_pause_notifies_paused_only(
             await _settle(app, pilot)
 
     asyncio.run(scenario())
-    assert goals == [("paused", {"workspace": app._chat.runtime.cwd})]
+    expected = {"workspace": app._chat.runtime.cwd, "objective": "make the marker"}
+    assert goals == [("paused", expected)]
     assert turns == []
 
 
@@ -245,10 +255,17 @@ def test_reply_that_could_not_be_saved_still_announces_itself(
         TurnPersistenceFailed(session_id="s", run_id=1, code=save_error.code, message="m")
     )
     runtime.observer(
-        TurnEnded(session_id="s", run_id=1, outcome="finished", source="user", error=save_error)
+        TurnEnded(
+            session_id="s",
+            run_id=1,
+            outcome="finished",
+            source="user",
+            error=save_error,
+            reply="said",
+        )
     )
 
-    assert turns == [("finished", {"error": save_error, "workspace": "/w"})]
+    assert turns == [("finished", {"error": save_error, "workspace": "/w", "reply": "said"})]
     assert goals == []
 
 
@@ -271,5 +288,5 @@ def test_only_turns_that_started_are_announced(
     # Each run is announced once: its id is forgotten when it ends.
     runtime.observer(TurnEnded(session_id="s", run_id=2, outcome="finished", source="user"))
 
-    assert turns == [("finished", {"error": None, "workspace": "/w"})]
+    assert turns == [("finished", {"error": None, "workspace": "/w", "reply": ""})]
     assert goals == []
