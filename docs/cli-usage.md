@@ -806,6 +806,22 @@ snow agent sessions stop ID
 - `sessions/<id>.jsonl` 按顺序保存主会话（`s-<16 位 hex>`）和 Buddy 角色（`b-<16 位 hex>`）的原始消息，包括工具调用、结果和图片。每行一条消息，第 1 行对应 `msg_index=0`。目录权限为 0700，文件权限为 0600。原始内容可能含敏感数据。
 - `agent_sessions.sqlite3`（0600，WAL）保存主会话与 Buddy 的消息位置、长度、校验值、轮次预览、摘要、回放转录、限额续接状态、受管 worktree 上下文（`sessions.worktree_json`）和分叉元数据。只有索引已提交的消息参与恢复。备份或迁移时请先关闭会话，将数据库及其 WAL 文件与 `sessions/` 一起复制。
 
+**排查未完成的轮次**
+
+`agent chat`、`agent run` 和 Goal Worker 每次执行主会话轮次时，在配置目录按次创建 `sessions/partial-<会话 ID>-<随机标识>.jsonl`（0600）。正式提交成功后清理本次文件。进程被终止、执行失败、取消或提交失败时，已写入的部分保留。首次执行中断也可以直接查看文件。每一行是一个 JSON 对象，读取时只处理以换行符结束的完整行。
+
+| `event` | 内容 |
+| --- | --- |
+| `start` | 格式版本 `v=1`、`incomplete=true`、`session_id`、预期轮次 `turn_no`、模型 `model` |
+| `request` | 主会话即将调用模型。本次执行内 `request_no` 从 1 递增，重试单独计数 |
+| `response` | 已结束的模型请求，含 `stop_reason` 与供应商上报的 `usage`。缺失用量为 `null` |
+| `message` | `role` 与 `parts` 保存用户和助手正文、工具调用及工具返回的结果信封。工具按完成顺序写入，可用 `request_no` 和 `call_id` 配对，`call_index` 从 0 开始标明批内顺序，`duration_ms` 为耗时 |
+| `stop` | 轮次失败或取消时记录 `outcome=failed` 或 `cancelled`，进程被强杀时可能没有这一行 |
+
+每行带 Unix 时间戳 `time_ns`。首次请求前的消息（含限额续接带入的历史）标为 `request_no=0`。仅汇总 `response` 行可以得到已知的主会话请求用量。只有 `request` 行时，无法判断模型是否已开始流式返回。记录会遮蔽当前模型密钥、可识别的凭据和敏感文件结果，图片只保留标记，思考内容不写入。正文和工具输出仍可能涉及隐私，分享前请先检查。
+
+诊断文件不进入会话索引，`/resume` 和 `--continue` 不会重放其中的调用。删除已保存的会话会一起清理该会话的诊断文件。没有正式会话的独立文件可在排查后自行移除。诊断文件写入失败时，正式会话仍按原有事务提交。
+
 会话绑定解析后的工作区绝对路径、模型、思考强度及可选受管 worktree 上下文。初始工作区取启动时当前目录、`--cwd` 或 `--worktree` 对应的有效目录，聊天中用 `/project` 切换后按新目录保存会话，经 `/worktree enter` / `/worktree exit` 或 `EnterWorktree` 原地重绑时同步更新 `sessions.cwd` 与 `sessions.worktree_json`；子目录和独立 Git worktree 分别匹配各自路径。已保存的历史无条数上限；跨进程用 `session_locks/<id>.lock` 独占锁互斥，持锁进程被强杀时内核自动释放。首次打开旧库会在原目录生成 0600 的数据库备份，将索引升级到版本 7（增量添加可空列 `sessions.worktree_json`，存量数据零丢失）。旧版程序可能拒绝打开升级后的会话库。恢复带 worktree 元数据的会话时自动还原 `WorktreeContext` 与写边界守卫；若该受管 worktree 目录已不存在，报 `worktree_missing` 并给出名称、路径、分支与原仓库路径。恢复时校验摘要与原始前缀的对应关系，失效时使用完整历史。会话 ID 形如 `s-<16 位 hex>`；恢复时动态 primer（skill 摘要与 worktree 说明）实时重建、不落盘也不重复叠加。
 
 无参 `/resume` 按最近更新时间分页浏览当前工作区的常规会话和关联的 [Buddy 记录](#回看-buddy-和分叉)。每页容量适应终端尺寸，调整后可继续浏览。列表显示标题、更新时间、轮次数和占用状态。搜索按标题、摘要或模型匹配全部历史。按 `←/→` 或 `pageup/pagedown` 翻页，按 `↑/↓` 逐条移动并在页边界跨页，`enter` 恢复，`esc` 返回聊天。

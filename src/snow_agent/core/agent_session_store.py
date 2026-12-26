@@ -924,6 +924,7 @@ class SessionStore:
             finally:
                 conn.close()
             paths = [history_path(self.base_dir, session_id)]
+            paths.extend(paths[0].parent.glob(f"partial-{session_id}-*.jsonl"))
             paths.extend(buddy_history_path(self.base_dir, bid) for bid in buddy_ids)
             failed: tuple[Path, OSError] | None = None
             for path in paths:

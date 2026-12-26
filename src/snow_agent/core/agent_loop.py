@@ -51,7 +51,14 @@ from .agent_progress_state import ProgressSnapshot
 from .agent_prompt import subagent_system_prompt
 from .agent_recovery import PendingRequest, SaveRecovery, schedule_retry, wait_for_retry
 from .agent_request_metrics import RequestTimer
-from .agent_response import ResponseContinuation, continued_reply
+from .agent_response import (
+    CANCELLED,
+    STEER_REQUESTED,
+    ResponseContinuation,
+    continued_reply,
+    next_adapter_event,
+    shutdown_request,
+)
 from .agent_session_codec import new_session_id
 from .agent_subagent_roles import SubagentRoles, plan_roles
 from .agent_subagents import (
@@ -70,6 +77,7 @@ from .agent_tool_results import bounded_tool_result
 from .agent_tool_schemas import HISTORY_SCHEMAS
 from .agent_tools import FileChange, WorkspaceTools
 from .agent_transport_retry import TransportRetries
+from .agent_turn_journal import TurnJournal
 from .agent_usage import ContextUsageSnapshot, SessionUsageTracker, resolve_context_window
 from .agent_workspace_changes import TurnChanges, WorkspaceObserver
 from .errors import SnowError
@@ -87,12 +95,7 @@ from .model_adapter import (
 from .model_adapter import TextDelta as AdapterTextDelta
 from .model_adapter import ThinkingDelta as AdapterThinkingDelta
 from .model_adapter import ToolCall as AdapterToolCall
-from .model_transport import ModelLimitError, _aclose_quietly, context_overflow
-
-#: Module-level sentinel returned instead of an adapter event on cancel;
-#: compared by identity only.
-_CANCELLED = object()
-_STEER_REQUESTED = object()
+from .model_transport import ModelLimitError, context_overflow
 
 
 @dataclass
@@ -111,6 +114,7 @@ class AgentSession:
     """
 
     supports_model_recovery = True
+    supports_turn_journal = True
 
     def __init__(
         self,
@@ -172,6 +176,7 @@ class AgentSession:
         self._base_primer = primer
         self._rule_loader = rule_loader
         self._rules = ""
+        self._journal: TurnJournal | None = None
         self._history: list[NeutralMessage] = []
         self._primer_count = 0
         self._write_primer()
@@ -502,6 +507,11 @@ class AgentSession:
         finally:
             self._running = False
 
+    def _append_message(self, message: NeutralMessage) -> None:
+        if self._journal is not None:
+            self._journal.message(message)
+        self._history.append(message)
+
     async def run_turn(
         self,
         user_text: str,
@@ -512,6 +522,7 @@ class AgentSession:
         save_recovery: SaveRecovery | None = None,
         display_text: str | None = None,
         recovery_owner: str = "turn",
+        journal: TurnJournal | None = None,
     ) -> AsyncIterator[TurnEvent]:
         """Run one turn, rolling back uncommitted history and deliveries on failure."""
         if self._running:
@@ -533,7 +544,7 @@ class AgentSession:
         overflow_size = None
         retried = False
         snapshot = self.conversation_history
-        changes = TurnChanges(self._observer)
+        changes = TurnChanges(self._observer, exclude=journal.path if journal else None)
         self._active_changes = changes
         self._usage_tracker.begin_turn()
         # A fresh event per turn keeps the flag bound to the running loop
@@ -575,9 +586,10 @@ class AgentSession:
                     self.mode, recovery_owner, continuation,
                 ))
 
+        self._journal = journal
         try:
             if self._orphaned_background and pending is None:
-                self._history.append(
+                self._append_message(
                     neutral_user_message(
                         format_orphaned_background_notice(self._orphaned_background)
                     )
@@ -590,9 +602,10 @@ class AgentSession:
                 user = neutral_user_message(user_text)
                 for item in initial_notifications:
                     user = replace(user, progress=self._progress.deliver(start, item))
-                self._history.append(user)
+                self._append_message(user)
             else:
-                self._history.extend(pending.messages)
+                for message in pending.messages:
+                    self._append_message(message)
                 self._progress.resume(pending.messages)
             request_no = sum(m.role == "assistant" for m in pending.messages) if pending else 0
             retry_at = recovery.retry_at if recovery is not None else None
@@ -658,6 +671,8 @@ class AgentSession:
                         )
                         return
                     retried, overflow_size = True, None
+                if journal is not None:
+                    journal.request()
                 timer = RequestTimer()
                 project = self._project()
                 if project is not None:
@@ -676,16 +691,16 @@ class AgentSession:
                 redirected = visible = False
                 try:
                     while True:
-                        event, anext_task = await self._next_adapter_event(
-                            stream, anext_task, cancel_task,
+                        event, anext_task = await next_adapter_event(
+                            self._cancel_event, stream, anext_task, cancel_task,
                             steer_task if assistant_message is None else None,
                         )
-                        if event is _CANCELLED:
+                        if event is CANCELLED:
                             yield await self._cancel_turn(
                                 snapshot, changes, injected_steers, turn_token
                             )
                             return
-                        if event is _STEER_REQUESTED:
+                        if event is STEER_REQUESTED:
                             if self._inbox.has_steers:
                                 redirected = True
                                 break
@@ -707,6 +722,8 @@ class AgentSession:
                         elif isinstance(event, AssistantDone):
                             assistant_message = event.message
                         elif isinstance(event, StreamDone):
+                            if journal is not None:
+                                journal.response(event)
                             done = event
                             self._usage_tracker.record_request(event.usage)
                             continue
@@ -721,7 +738,7 @@ class AgentSession:
                         next_steps=("Retry the task; if it persists, switch models.",),
                     )
                 finally:
-                    await self._shutdown_request(stream, anext_task, cancel_task, steer_task)
+                    await shutdown_request(stream, anext_task, cancel_task, steer_task)
                 if redirected:
                     # Partial response stays local; the loop start joins the steer.
                     continue
@@ -812,7 +829,8 @@ class AgentSession:
                         self.conversation_history, compactor.policy(api_key),
                         self._cancel_event.is_set,
                     )
-                self._history.extend(response)
+                for message in response:
+                    self._append_message(message)
                 # Include this response in the context estimate.
                 self._usage_tracker.update_context(
                     (*request.messages, *response),
@@ -865,6 +883,8 @@ class AgentSession:
                             call = batch[event.index]
                             duration_ms = timer.record_tool(event.start, event.end)
                             bounded = event.result
+                            if journal is not None:
+                                journal.tool(call, bounded, event.index, duration_ms)
                             completed[event.index] = bounded
                             # Settled before the next call is admitted, so nothing
                             # else of this turn runs inside a Bash observation.
@@ -934,53 +954,13 @@ class AgentSession:
             raise
         finally:
             self._running = False
+            self._journal = None
             self._active_changes = None
             self._set_tools_turn_token(None)
             # Exit paths without a terminal event leave a running call unobserved.
             changes.abandon()
             if not committed:
                 self._requeue_background(turn_token)
-
-    # ---- per-request consumption ---------------------------------------------------
-
-    async def _next_adapter_event(
-        self,
-        stream: Any,
-        anext_task: asyncio.Future[Any] | None,
-        cancel_task: asyncio.Future[Any],
-        steer_task: asyncio.Task[None] | None,
-    ) -> tuple[Any, asyncio.Future[Any] | None]:
-        """Return the event or interruption sentinel and any unread stream task."""
-        loop = asyncio.get_running_loop()
-        if self._cancel_event.is_set():
-            return _CANCELLED, anext_task
-        if anext_task is None and steer_task is not None and steer_task.done():
-            return _STEER_REQUESTED, None
-        if anext_task is None:
-            anext_task = loop.create_task(stream.__anext__())
-        waiters = {anext_task, cancel_task}
-        if steer_task is not None:
-            waiters.add(steer_task)
-        done, _pending = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-        if cancel_task in done:
-            return _CANCELLED, anext_task
-        if anext_task in done:
-            return anext_task.result(), None
-        return _STEER_REQUESTED, anext_task
-
-    async def _shutdown_request(
-        self,
-        stream: Any,
-        anext_task: asyncio.Future[Any] | None,
-        cancel_task: asyncio.Future[Any],
-        steer_task: asyncio.Task[None],
-    ) -> None:
-        """Await any pending __anext__ before closing the stream."""
-        tasks = [task for task in (anext_task, cancel_task, steer_task) if task is not None]
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await _aclose_quietly(stream)
 
     # ---- tool execution --------------------------------------------------------------
 
@@ -1063,7 +1043,7 @@ class AgentSession:
             return ()
         notifications = self._background.take_pending_deliveries(turn_token)
         for item in notifications:
-            self._history.append(replace(
+            self._append_message(replace(
                 neutral_user_message(format_background_notification(item)),
                 progress=self._progress.deliver(len(self._history) - self._primer_count, item),
             ))
@@ -1159,6 +1139,6 @@ class AgentSession:
         steers = self._inbox.drain_steers()
         for item in steers:
             self._progress.steer(len(self._history) - self._primer_count)
-            self._history.append(neutral_user_message(item.model_text()))
+            self._append_message(neutral_user_message(item.model_text()))
         injected.extend(steers)
         return steers
