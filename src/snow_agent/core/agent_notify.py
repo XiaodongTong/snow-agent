@@ -2,23 +2,19 @@
 
 On macOS a terminal that posts notifications itself gets the escape sequence
 for one, so clicking it returns to the terminal that sent it. Every other
-terminal posts through ``osascript``, which the system attributes to Script
-Editor; other platforms stay silent. Posting is best-effort: a notification
-that cannot be delivered never affects the run that asked for it.
+terminal, and every other platform, stays silent. Posting is best-effort: a
+notification that cannot be delivered never affects the run that asked for it.
 """
 
 from __future__ import annotations
 
 import base64
 import os
-import subprocess
 import sys
-import threading
 
 from .errors import SnowError
 
 _TITLE = "snow-agent"
-_OSASCRIPT = "/usr/bin/osascript"
 _TTY = "/dev/tty"
 _SUPPORTED = sys.platform == "darwin"
 #: ``TERM_PROGRAM`` of terminals that turn a notification sequence into their
@@ -27,7 +23,6 @@ _RICH_TERMINAL = "iTerm.app"
 _OSC9_TERMINALS = frozenset({"ghostty", "WezTerm", "kitty"})
 #: A multiplexer consumes sequences meant for the terminal behind it.
 _MULTIPLEXER_VARS = ("TMUX", "STY")
-_TIMEOUT_SECONDS = 5.0
 _BODY_LIMIT = 200
 _SUBTITLE_LIMIT = 60
 #: ``SNOW_AGENT_NOTIFY=0`` keeps automation and the test suite silent.
@@ -44,10 +39,6 @@ def _clean(text: str, limit: int) -> str:
     return " ".join(kept.split())[:limit]
 
 
-def _quote(text: str) -> str:
-    return text.replace("\\", "\\\\").replace('"', '\\"')
-
-
 def _encode(text: str) -> str:
     return base64.b64encode(text.encode()).decode("ascii")
 
@@ -56,7 +47,7 @@ def _native_sequence(body: str, subtitle: str) -> str | None:
     """Sequence the hosting terminal turns into a notification of its own.
 
     ``None`` when the terminal is unknown, behind tmux or screen, or simply
-    has no notification sequence; those get ``osascript`` instead.
+    has no notification sequence; those get nothing.
     """
     if any(os.environ.get(name) for name in _MULTIPLEXER_VARS):
         return None
@@ -90,31 +81,12 @@ def _write_tty(sequence: str) -> bool:
     return True
 
 
-def _post(body: str, subtitle: str) -> bool:
-    script = f'display notification "{_quote(body)}" with title "{_TITLE}"'
-    if subtitle:
-        script += f' subtitle "{_quote(subtitle)}"'
-    try:
-        done = subprocess.run(
-            [_OSASCRIPT, "-e", script],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return done.returncode == 0
+def post_notification(body: str, *, subtitle: str = "") -> bool:
+    """Hand one notification to the terminal and tell whether it was written.
 
-
-def post_notification(body: str, *, subtitle: str = "", background: bool = False) -> bool:
-    """Post one system notification and tell whether it was handed over.
-
-    A terminal with its own notification sequence gets it first. Otherwise
-    ``osascript`` posts; ``background`` hands that to a daemon thread for
-    callers running on an event loop. Unsupported platforms and
-    ``SNOW_AGENT_NOTIFY=0`` return ``False`` without starting anything.
+    Only a terminal with its own notification sequence gets one. Unsupported
+    platforms, every other terminal and ``SNOW_AGENT_NOTIFY=0`` return
+    ``False`` without writing anything.
     """
     off = os.environ.get(_DISABLE_ENV, "").strip().lower() in _OFF_VALUES
     if not _SUPPORTED or off:
@@ -123,12 +95,7 @@ def post_notification(body: str, *, subtitle: str = "", background: bool = False
     if not body:
         return False
     sequence = _native_sequence(body, subtitle)
-    if sequence is not None and _write_tty(sequence):
-        return True
-    if not background:
-        return _post(body, subtitle)
-    threading.Thread(target=_post, args=(body, subtitle), daemon=True).start()
-    return True
+    return sequence is not None and _write_tty(sequence)
 
 
 def _workspace_label(workspace: str | None) -> str:
@@ -173,7 +140,7 @@ def notify_chat_turn(
         body = f"Turn failed [{error.code}]" if error is not None else "Turn failed"
     else:
         return False
-    return post_notification(body, subtitle=_workspace_label(workspace), background=True)
+    return post_notification(body, subtitle=_workspace_label(workspace))
 
 
 def notify_chat_goal(status: str, *, workspace: str | None = None) -> bool:
@@ -181,7 +148,7 @@ def notify_chat_goal(status: str, *, workspace: str | None = None) -> bool:
     body = _GOAL_MESSAGES.get(status)
     if body is None:
         return False
-    return post_notification(body, subtitle=_workspace_label(workspace), background=True)
+    return post_notification(body, subtitle=_workspace_label(workspace))
 
 
 __all__ = [
