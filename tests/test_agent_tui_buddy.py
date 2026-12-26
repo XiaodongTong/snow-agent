@@ -107,6 +107,9 @@ def test_buddy_activation_and_decision_model_configuration(snow_config):
     assert mentor.activation_prompt == DEFAULT_ACTIVATION_PROMPT
     assert "complex interactions" in mentor.activation_prompt
     assert "long or dense" in mentor.activation_prompt
+    assert "first principles" in mentor.activation_prompt
+    assert "plain language" in mentor.activation_prompt
+    assert "first principles" in mentor.prompt
     assert "```mermaid" in mentor.prompt
     assert mentor.tools == ("Glob", "Grep", "Read")
     assert "Never modify files" not in mentor.prompt
