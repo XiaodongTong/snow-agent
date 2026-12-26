@@ -83,6 +83,16 @@ def execute_tool_call(
             take_display = getattr(tools, "take_last_display", None)
             if callable(take_display):
                 display = take_display()
+    elif call.truncated:
+        result = {
+            "ok": False,
+            "error": {
+                "code": "tool_arguments_truncated",
+                "message": "Not executed. The output limit cut off the tool arguments. "
+                "Split this operation into smaller tool calls with complete JSON arguments. "
+                "Do not repeat successful calls.",
+            },
+        }
     else:
         result = {
             "ok": False,

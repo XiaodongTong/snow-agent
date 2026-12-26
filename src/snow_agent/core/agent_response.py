@@ -1,41 +1,90 @@
-"""Decide whether a completed model stream advances the current agent step."""
+"""Decide how a finished model stream advances the current agent turn."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .errors import SnowError
 from .model_messages import (
     NeutralMessage,
     StreamDone,
+    ToolCall,
+    ToolCallInvalid,
+    ToolCallPart,
     neutral_user_message,
     normalize_neutral_message,
 )
 
-_CONTINUATIONS = (
-    "The last response reached the output limit without an answer or tool call. "
-    "Continue from the existing results. Keep reasoning brief and give the answer "
-    "or make the next tool call now.",
-    "The output limit was reached again. Continue with just the next necessary "
-    "tool call or a concise answer. Do not repeat completed work.",
+_CONTINUE = (
+    "The previous response reached the output limit. Continue from where you stopped. "
+    "Do not apologize, recap, or repeat completed work. Keep reasoning brief. "
+    "Split the remaining work into smaller tasks and use smaller tool calls."
 )
+_MAX_CONTINUATIONS = 2
 
 
+def _limited_calls(
+    message: NeutralMessage, calls: list[ToolCall | ToolCallInvalid],
+) -> tuple[NeutralMessage, list[ToolCall | ToolCallInvalid]]:
+    """Pair incomplete calls with feedback without replaying partial argument JSON."""
+    by_id = {call.call_id: call for call in calls}
+    paired: list[ToolCall | ToolCallInvalid] = []
+    parts = []
+    for part in message.parts:
+        if isinstance(part, ToolCallPart):
+            call = by_id.pop(part.call_id, None)
+            if not part.call_id or not part.name:
+                # A fragment without an identity cannot have a protocol tool result.
+                continue
+            if (
+                not isinstance(call, ToolCall) or call.name != part.name
+                or part.arguments is None or call.arguments != part.arguments
+            ):
+                call = ToolCallInvalid(part.call_id, part.name, "", truncated=True)
+                part = replace(part, arguments=None, raw_args="{}")
+            paired.append(call)
+        parts.append(part)
+    return replace(message, parts=tuple(parts)), paired
+
+
+def continued_reply(history: Sequence[NeutralMessage], tail: str) -> str:
+    """Join consecutive answer fragments since the last tool or user boundary."""
+    if not history or history[-1].role != "assistant":
+        return tail
+    start = len(history) - 1
+    while start > 0 and history[start - 1].role == "assistant":
+        start -= 1
+    return "".join(m.display_text() for m in history[start:-1]) + tail
+
+
+@dataclass(frozen=True)
 class ResponseContinuation:
-    """Keep the continuation prompt out of stored history and tool pairing."""
+    """State at a paired request boundary, including a possible quota pause."""
 
-    def __init__(self) -> None:
-        self._used = 0
+    consecutive: int = 0
+    needs_prompt: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.consecutive) is not int or not 0 <= self.consecutive <= _MAX_CONTINUATIONS:
+            raise ValueError("Invalid output limit count")
+        if type(self.needs_prompt) is not bool or (self.needs_prompt and not self.consecutive):
+            raise ValueError("Invalid continuation prompt state")
 
     def history(self, history: list[NeutralMessage]) -> list[NeutralMessage]:
-        if not self._used:
+        if not self.needs_prompt:
             return history
-        return [*history, neutral_user_message(_CONTINUATIONS[self._used - 1])]
+        prompt = _CONTINUE
+        if self.consecutive == _MAX_CONTINUATIONS:
+            prompt += " This is the last continuation. Give the next concrete step immediately."
+        return [*history, neutral_user_message(prompt)]
 
     def finish(
-        self, message: Any, done: StreamDone, text: str, has_calls: bool, model_id: str,
-    ) -> tuple[list[NeutralMessage], str] | None:
-        """Return a usable step, request continuation, or fail without committing it."""
+        self, message: Any, done: StreamDone, text: str,
+        calls: list[ToolCall | ToolCallInvalid], model_id: str,
+    ) -> tuple[ResponseContinuation, list[NeutralMessage], str, list[ToolCall | ToolCallInvalid]]:
+        """Return next state, messages, visible text and calls safe to pair."""
         if message is None:
             raise SnowError(
                 "model_stream_interrupted",
@@ -45,22 +94,23 @@ class ResponseContinuation:
             )
         response = normalize_neutral_message(message)
         # Some endpoints supply text only in the final snapshot.
-        if not text.strip() and not has_calls:
+        if not text.strip():
             text = response[-1].display_text()
-        if has_calls or text.strip():
-            self._used = 0
-            return response, text
         if done.output_limited:
-            if self._used < len(_CONTINUATIONS):
-                self._used += 1
-                return None
-            raise SnowError(
-                "model_response_truncated",
-                "The model repeatedly reached its output limit without an answer or tool call.",
-                ("Lower the reasoning effort, split the task, or use a model with a larger "
-                 "output limit.",),
-                details=done.diagnostics(),
-            )
+            if self.consecutive >= _MAX_CONTINUATIONS:
+                raise SnowError(
+                    "model_response_truncated",
+                    "The model reached the output limit in three consecutive responses.",
+                    ("Lower the reasoning effort, split the task, or use a model with a larger "
+                     "output limit.",),
+                    details=done.diagnostics(),
+                )
+            response[-1], calls = _limited_calls(response[-1], calls)
+            if not calls and not text.strip():
+                response = []
+            return ResponseContinuation(self.consecutive + 1, not calls), response, text, calls
+        if calls or text.strip():
+            return ResponseContinuation(), response, text, calls
         raise SnowError(
             "model_empty_response",
             "The model returned no answer or tool call.",

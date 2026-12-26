@@ -552,6 +552,36 @@ def test_incomplete_status_on_completed_frame_continues_to_snapshot_only_text(
     assert session.conversation_history[-1].parts == (TextPart("answer"),)
 
 
+@pytest.mark.parametrize("source", ["started", "snapshot", "done", "conflict"])
+def test_incomplete_responses_call_never_executes_even_with_parseable_arguments(
+    tmp_path, monkeypatch, source,
+):
+    fake = FakeHttp().install(monkeypatch)
+    call = _call("unsafe", "Write", '{"file_path":"unexpected","content":"text"}')
+    call["item"]["status"] = "incomplete"
+    end = {"type": "response.incomplete", "response": {
+        "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
+    }}
+    if source == "started":
+        call["type"] = "response.output_item.added"
+        call["item"]["status"] = "in_progress"
+    if source == "snapshot":
+        end["response"]["output"] = [call["item"]]
+    if source == "conflict":
+        call["item"]["status"] = "completed"
+        end["response"]["output"] = [dict(call["item"], status="in_progress")]
+    frames = [end] if source == "snapshot" else [call, end]
+    fake.responses = [_sse(frames), _sse([_text("ok"), _completed()])]
+    session = AgentSession(OPENAI_ENTRY, WorkspaceTools(tmp_path))
+    events = asyncio.run(_run_all(session.run_turn("task", "key-1")))
+    assert isinstance(events[-1], TurnFinished) and events[-1].reply == "ok"
+    assert not (tmp_path / "unexpected").exists()
+    question, attempted, result = _body(fake, 1)["input"]
+    assert question["role"] == "user" and attempted["arguments"] == "{}"
+    assert result["type"] == "function_call_output" and result["call_id"] == "unsafe"
+    assert "smaller tool calls" in result["output"]
+
+
 def test_agent_session_tool_round_trip_over_responses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -187,7 +187,13 @@ def extract_anthropic_usage(
         output = _clean_int(_attr_or_key(snapshot_usage, "output_tokens"))
     if output is None:
         output = _clean_int(_attr_or_key(start_usage, "output_tokens"))
-    if base is None and read is None and create is None and output is None:
+    reasoning = None
+    for source in (delta_usage, snapshot_usage, start_usage):
+        details = _attr_or_key(source, "output_tokens_details")
+        reasoning = _clean_int(_attr_or_key(details, "thinking_tokens"))
+        if reasoning is not None:
+            break
+    if base is None and read is None and create is None and output is None and reasoning is None:
         return None
     if base is not None or read is not None or create is not None:
         input_tokens = (base or 0) + (read or 0) + (create or 0)
@@ -199,7 +205,7 @@ def extract_anthropic_usage(
         total_tokens=_total_of(input_tokens, output),
         cached_input_tokens=read,
         cache_creation_input_tokens=create,
-        reasoning_tokens=None,
+        reasoning_tokens=reasoning,
         provider_reported=True,
     )
 

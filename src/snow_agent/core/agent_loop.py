@@ -46,12 +46,12 @@ from .agent_images import ImagePart
 from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice, read_api_key
 from .agent_plan import AUTO, MODES, PLAN, mode_of
-from .agent_prompt import subagent_system_prompt
 from .agent_progress import TurnProgress
 from .agent_progress_state import ProgressSnapshot
+from .agent_prompt import subagent_system_prompt
 from .agent_recovery import PendingRequest, SaveRecovery, schedule_retry, wait_for_retry
 from .agent_request_metrics import RequestTimer
-from .agent_response import ResponseContinuation
+from .agent_response import ResponseContinuation, continued_reply
 from .agent_session_codec import new_session_id
 from .agent_subagent_roles import SubagentRoles, plan_roles
 from .agent_subagents import (
@@ -543,9 +543,7 @@ class AgentSession:
         self._set_tools_turn_token(turn_token)
         if self._background is not None and initial_notifications:
             self._background.claim_deliveries(turn_token, initial_notifications)
-        # Steer messages injected at safe step boundaries in this turn; they
-        # ride the single-turn atomic commit: any cancel / failure restores
-        # the pre-turn snapshot and rolls them back with the turn.
+        # Steers roll back with the turn on failure or cancellation.
         injected_steers: list[InboxItem] = []
         committed = False
         loop = asyncio.get_running_loop()
@@ -553,9 +551,8 @@ class AgentSession:
         earlier_files = pending.files if pending is not None else ()
 
         async def files(*, final: bool = True) -> tuple[FileChange, ...]:
-            return (*earlier_files, *(
-                item for item in await changes.refresh(final=final) if item.path not in earlier_paths
-            ))
+            current = await changes.refresh(final=final)
+            return (*earlier_files, *(item for item in current if item.path not in earlier_paths))
 
         earlier_paths = {item.path for item in earlier_files}
 
@@ -575,7 +572,7 @@ class AgentSession:
                     recovery, self.conversation_history[len(snapshot):],
                     saved_files if saved_files is not None else await files(final=False),
                     display_text if display_text is not None else user_text,
-                    self.mode, recovery_owner,
+                    self.mode, recovery_owner, continuation,
                 ))
 
         try:
@@ -601,7 +598,7 @@ class AgentSession:
             retry_at = recovery.retry_at if recovery is not None else None
             report_retry = False
             transport = TransportRetries()
-            continuation = ResponseContinuation()
+            continuation = pending.continuation if pending else ResponseContinuation()
             while True:  # no request limit: until a final answer, cancel or error
                 # ``forced``: a steer ended the recovery wait before its deadline.
                 forced = False
@@ -769,11 +766,10 @@ class AgentSession:
                     )
                     return
                 text = "".join(text_parts)
-                step = None
                 if failure is None:
                     try:
-                        step = continuation.finish(
-                            assistant_message, done, text, bool(batch), self._entry.id
+                        continuation, response, reply, batch = continuation.finish(
+                            assistant_message, done, text, batch, self._entry.id
                         )
                     except SnowError as err:
                         failure = err
@@ -791,18 +787,22 @@ class AgentSession:
                         deferred=(), waiting=True,
                     )
                 retried = False
-                if step is None:
+                if not response:
                     yield UsageUpdated(self._usage_tracker.snapshot())
+                    for ev in self._drain_boundary(injected_steers, turn_token):
+                        yield ev
+                    await save_boundary()
                     continue
                 request_no += 1
-                response, reply = step
                 if reply != text:
                     yield TextDelta(reply)
                 if not batch:
                     index = len(self._history) - self._primer_count + len(response) - 1
                     response[-1] = replace(
                         response[-1], request_metrics=timer.metrics(request_no, request.budget),
-                        progress=self._progress.step(index, response[-1], ()),
+                        progress=self._progress.step(
+                            index, response[-1], (), partial=done.output_limited
+                        ),
                     )
                 view = None
                 if self._depth == 0 and isinstance(self._tools, AgentTools) and any(
@@ -826,15 +826,18 @@ class AgentSession:
                         )
                         return
                     events = self._drain_boundary(injected_steers, turn_token)
-                    if events:
+                    if events or done.output_limited:
                         await save_boundary()
                         for ev in events:
                             yield ev
                         continue
                     finished_files = await files()
                     if self._cancel_event.is_set():
-                        yield await self._cancel_turn(snapshot, changes, injected_steers, turn_token)
+                        yield await self._cancel_turn(
+                            snapshot, changes, injected_steers, turn_token
+                        )
                         return
+                    reply = continued_reply(self._history, reply)
                     yield TurnFinished(reply, finished_files, usage=commit())
                     return
 
@@ -972,12 +975,7 @@ class AgentSession:
         cancel_task: asyncio.Future[Any],
         steer_task: asyncio.Task[None],
     ) -> None:
-        """Cancel pending request tasks and close the model stream.
-
-        The pending ``stream.__anext__()`` task is cancelled and awaited
-        before the stream is closed, so the adapter's ``finally`` blocks run
-        first and ``aclose`` never hits a still-running generator.
-        """
+        """Await any pending __anext__ before closing the stream."""
         tasks = [task for task in (anext_task, cancel_task, steer_task) if task is not None]
         for task in tasks:
             task.cancel()

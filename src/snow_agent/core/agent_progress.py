@@ -192,6 +192,7 @@ class TurnProgress:
 
     def step(
         self, index: int, assistant: NeutralMessage, results: Sequence[NeutralMessage],
+        *, partial: bool = False,
     ) -> ProgressSnapshot:
         """Consume each paired result once. Never inspect a thinking or raw argument part."""
         calls = {p.call_id: p for p in assistant.parts if isinstance(p, ToolCallPart)}
@@ -205,7 +206,7 @@ class TurnProgress:
                     self._tool(ref, part, args)
         if results:
             self.snapshot = replace(self.snapshot, batch=self.snapshot.batch + 1)
-        answered = not results and not calls and any(
+        answered = not partial and not results and not calls and any(
             isinstance(p, TextPart) and p.text.strip() for p in assistant.parts
         )
         return self._publish(answer=index if answered else None)
@@ -242,7 +243,8 @@ class TurnProgress:
                 end = pos + 1
                 while end < len(messages) and messages[end].role == "tool":
                     end += 1
-                self.step(index, msg, messages[pos + 1:end])
+                partial = msg.progress is not None and msg.progress.answer is None
+                self.step(index, msg, messages[pos + 1:end], partial=partial)
             elif msg.role == "user":
                 saved = msg.progress
                 if saved and saved.closed_tools:

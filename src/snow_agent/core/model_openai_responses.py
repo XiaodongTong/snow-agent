@@ -148,7 +148,8 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
         *,
         thinking: ThinkingChoice | None = None,
     ) -> AsyncIterator[
-        TextDelta | ThinkingDelta | ThinkingEnded | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
+        TextDelta | ThinkingDelta | ThinkingEnded | ToolCall | ToolCallInvalid
+        | AssistantDone | StreamDone
     ]:
         request_kwargs: dict[str, Any] = {
             "model": self._entry.model,
@@ -214,6 +215,8 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                         # separate.
                         in_summary = True
                         yield ThinkingDelta(summary)
+                elif kind == "response.output_item.added":
+                    output.start_item(_field(event, "output_index"), _field(event, "item"))
                 elif kind == "response.output_item.done":
                     output.finish_item(_field(event, "output_index"), _field(event, "item"))
                 elif kind == "response.failed":
@@ -253,11 +256,12 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                 await _aclose_quietly(sdk_stream)
             await _aclose_quietly(client)
 
-        neutral_parts, parsed_events = output.parts(reasoning_parts)
+        done = StreamDone(usage=captured_usage, status=status, stop_reason=reason or status)
+        neutral_parts, parsed_events = output.parts(reasoning_parts, limited=done.output_limited)
         yield AssistantDone(self._assistant_message(neutral_parts))
         for event in parsed_events:
             yield event
-        yield StreamDone(usage=captured_usage, status=status, stop_reason=reason or status)
+        yield done
 
 
 class _ResponseOutput:
@@ -265,11 +269,16 @@ class _ResponseOutput:
 
     def __init__(self) -> None:
         self.items: dict[int, Any] = {}
+        self.started_calls: dict[int, Any] = {}
         self.text: dict[int, list[str]] = {}
         self._next = 0
 
     def add_text(self, index: int | None, delta: str) -> None:
         self.text.setdefault(self._next if index is None else index, []).append(delta)
+
+    def start_item(self, index: int | None, item: Any) -> None:
+        if _field(item, "type") == "function_call":
+            self.started_calls[self._next if index is None else index] = item
 
     def finish_item(self, index: int | None, item: Any) -> None:
         if index is None:
@@ -284,18 +293,25 @@ class _ResponseOutput:
         # The final snapshot and item.done describe the same output. Some
         # endpoints only supply encrypted state in one of them.
         for index, item in enumerate(output):
-            if index not in self.items or _reasoning_item(item) is not None:
+            if (
+                index not in self.items or _reasoning_item(item) is not None
+                or (_field(item, "type") == "function_call"
+                    and _field(item, "status") in ("incomplete", "in_progress"))
+            ):
                 self.items[index] = item
 
     def parts(
-        self, reasoning_parts: list[str]
+        self, reasoning_parts: list[str], *, limited: bool = False,
     ) -> tuple[list[NeutralPart], list[ToolCall | ToolCallInvalid]]:
         neutral_parts: list[NeutralPart] = []
         if reasoning_parts:
             neutral_parts.append(ThinkingPart(thinking="".join(reasoning_parts), signature=None))
         parsed_events: list[ToolCall | ToolCallInvalid] = []
-        for index in sorted(self.items.keys() | self.text.keys()):
-            item = self.items.get(index)
+        indices = self.items.keys() | self.text.keys()
+        if limited:
+            indices.update(self.started_calls)
+        for index in sorted(indices):
+            item = self.items.get(index, self.started_calls.get(index))
             kind = _field(item, "type")
             if kind == "reasoning":
                 payload = _reasoning_item(item)
@@ -323,7 +339,14 @@ class _ResponseOutput:
                 name=str(_field(item, "name") or ""),
                 raw_args=str(_field(item, "arguments") or ""),
             )
-            event = _parsed_call_event(call)
+            # Only a finished item can authorize execution. A parseable prefix
+            # of an incomplete item is not evidence the call was finished.
+            incomplete = (
+                index not in self.items
+                or _field(item, "status") in ("incomplete", "in_progress")
+                or (limited and not call.raw_args.strip())
+            )
+            event = _parsed_call_event(call, incomplete=incomplete)
             parsed_events.append(event)
             neutral_parts.append(
                 ToolCallPart(
