@@ -1,0 +1,241 @@
+"""Live sessions across a real creator, independent host and inline terminals."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from snow_agent.core import agent_live as live
+from snow_agent.core.agent_session_store import SessionStore
+from test_agent_first_run_e2e import LocalEndpoints, PtyCli, _chat_env, _press, _sse_delta
+
+pytestmark = pytest.mark.e2e
+
+
+class Endpoint(LocalEndpoints):
+    def __init__(self):
+        self.release = threading.Event()
+        super().__init__()
+
+    def chat_stream_chunks(self, body):
+        user = [m["content"] for m in body["messages"] if m["role"] == "user"][-1]
+        yield _sse_delta({"content": f"started {user}\n\n"})
+        if user.startswith("hold"):
+            self.release.wait(25)
+        yield _sse_delta({"content": f"result {user}"})
+        yield _sse_delta({}, finish_reason="stop")
+        yield "data: [DONE]\n\n"
+
+
+@pytest.fixture
+def provider(tmp_path, monkeypatch):
+    model = Endpoint()
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    for key, value in _chat_env(tmp_path / "config", model).items():
+        monkeypatch.setenv(key, value)
+    try:
+        yield model
+    finally:
+        model.release.set()
+        model.stop()
+
+
+def command(cwd: Path, *args, stdin=None):
+    result = subprocess.run(
+        [sys.executable, "-m", "snow_agent", "agent", "sessions", *args, "--json"],
+        cwd=cwd,
+        input=stdin,
+        capture_output=True,
+        text=True,
+        timeout=12,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    return json.loads(result.stdout)
+
+
+def until(predicate):
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.04)
+    raise AssertionError("Timed out waiting for session state")
+
+
+def test_first_turn_background_exit_reconnect_and_reap(tmp_path, provider):
+    sid = command(tmp_path, "create", stdin="hold one")["session_id"]
+    assert live.endpoint(sid).stat().st_mode & 0o777 == 0o600
+    assert not SessionStore().get_session_meta(sid)
+    row = command(tmp_path, "list", "--cwd", str(tmp_path))["sessions"][0]
+    assert row["live"] == "running" and row["session_id"] == sid
+    assert not command(tmp_path, "list", "--cwd", str(tmp_path.parent))["sessions"]
+    until(lambda: "started hold one" in live.request(sid, "show")["preview"])
+    assert "started hold one" in command(tmp_path, "show", sid)["session"]["preview"]
+    for exit_by in ("ctrl_d", "slash_exit", "eof"):
+        cli = PtyCli(["agent", "chat", "--session", sid], env={}, cwd=tmp_path)
+        try:
+            cli.wait_for("started hold one", timeout=10)
+            if exit_by == "ctrl_d":
+                _press(cli, "\x04", gap=0.15)
+                cli.wait_for("Task still running", timeout=10)
+                _press(cli, "y", gap=0.15)
+            elif exit_by == "slash_exit":
+                _press(cli, "/exit", "\r", gap=0.15)
+                cli.wait_for("Task still running", timeout=10)
+                _press(cli, "y", gap=0.15)
+            else:
+                cli.close_master()
+            assert cli.wait_exit() == 0
+        finally:
+            cli.close()
+        assert live.status(sid)["live"] == "running"
+    assert command(tmp_path, "send", sid, "two")["accepted"]
+    provider.release.set()
+    until(lambda: not live.endpoint(sid).exists())
+    saved = command(tmp_path, "show", sid)
+    assert [t["reply_preview"] for t in saved["turns"]] == [
+        "started hold one result hold one",
+        "started two result two",
+    ]
+    assert not saved["session"]["active"] and len(provider.chat_requests) == 2
+    assert not (tmp_path / "config" / "tasks.sqlite3").exists()
+
+
+def test_background_exit_modal_ctrl_c_stops_and_exits(tmp_path, provider):
+    sid = command(tmp_path, "create", stdin="hold cancel")["session_id"]
+    until(lambda: "started hold cancel" in live.request(sid, "show")["preview"])
+    cli = PtyCli(["agent", "chat", "--session", sid], env={}, cwd=tmp_path)
+    try:
+        cli.wait_for("started hold cancel", timeout=10)
+        _press(cli, "\x04", gap=0.15)
+        cli.wait_for("Task still running", timeout=10)
+        # Esc cancels the dialog and keeps running.
+        _press(cli, "\x1b", gap=0.15)
+        assert live.status(sid)["live"] == "running"
+        # Opening again and pressing Ctrl+C stops the task and exits.
+        _press(cli, "\x04", gap=0.15)
+        cli.wait_for("Task still running", timeout=10)
+        _press(cli, "\x03", gap=0.15)
+        assert cli.wait_exit() == 0
+    finally:
+        cli.close()
+    until(lambda: not live.endpoint(sid).exists())
+
+
+def test_switch_during_local_turn_via_resume_and_follow_up(tmp_path, provider):
+    sid = command(tmp_path, "create", stdin="hold remote")["session_id"]
+    until(lambda: "started hold remote" in live.request(sid, "show")["preview"])
+    cli = PtyCli(["agent", "chat"], env={}, cwd=tmp_path)
+    try:
+        cli.wait_for("Message Snow", timeout=10)
+        _press(cli, "hold local", "\r", gap=0.15)
+        cli.wait_for("started hold local", timeout=10)
+        _press(cli, "/resume " + sid, "\r", gap=0.15)
+        cli.wait_for("started hold remote", timeout=10)
+        _press(cli, "followup", "\r", gap=0.15)
+        cli.wait_for("1 queued", timeout=10)
+        provider.release.set()
+        cli.wait_for("result followup", timeout=10)
+        assert "result hold local" not in cli.screen_text()
+        _press(cli, "/exit", "\r", gap=0.15)
+        assert cli.wait_exit() == 0
+        until(lambda: not live.endpoint(sid).exists())
+        assert SessionStore().load_session(sid).turn_count == 2
+        assert len(provider.chat_requests) == 3
+    finally:
+        cli.close()
+
+
+def test_multiple_clients_stop_and_paging(tmp_path, provider):
+    first = live.create("hold first", cwd=str(tmp_path))["session_id"]
+    second = live.create("hold second", cwd=str(tmp_path))["session_id"]
+    page = command(tmp_path, "list", "--limit", "1")
+    after = page["pagination"]["next_cursor"]
+    rest = command(tmp_path, "list", "--limit", "1", "--cursor", after)
+    assert {s["session_id"] for s in page["sessions"] + rest["sessions"]} == {first, second}
+    a, b = live.Attachment(first), live.Attachment(first)
+    try:
+        a.close()
+        assert command(tmp_path, "stop", first)["accepted"]
+        until(lambda: live.status(first)["live"] == "cancelled")
+        assert command(tmp_path, "send", first, "retry")["accepted"]
+        until(lambda: live.status(first)["turn_count"] == 1)
+        assert live.status(first)["live"] == "finished"
+        assert command(tmp_path, "stop", second)["accepted"]
+        until(lambda: not live.endpoint(second).exists())
+    finally:
+        b.close()
+    until(lambda: not live.endpoint(first).exists())
+
+
+def test_watch_replays_answer_then_returns_without_stopping_owner(tmp_path, provider):
+    sid = live.create("hold watch", cwd=str(tmp_path))["session_id"]
+    until(lambda: live.request(sid, "show")["preview"])
+    with subprocess.Popen(
+        [sys.executable, "-m", "snow_agent", "agent", "sessions", "watch", sid],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as watcher:
+        try:
+            assert watcher.stdout.readline().strip() == "started hold watch"
+        finally:
+            provider.release.set()
+        rest, _ = watcher.communicate(timeout=10)
+        assert watcher.returncode == 0 and "result hold watch" in rest
+    until(lambda: not live.endpoint(sid).exists())
+    assert len(provider.chat_requests) == 1
+
+
+def test_waiting_for_quota_shows_retry_and_stop_releases_host(tmp_path, provider):
+    provider.chat_error = lambda: (
+        429,
+        {"Retry-After": "45"},
+        {"error": {"code": "rate_limit_exceeded", "message": "Tokens per min (TPM)"}},
+    )
+    sid = live.create("waiting", cwd=str(tmp_path))["session_id"]
+    try:
+        until(lambda: live.status(sid)["live"] == "waiting")
+        cli = PtyCli(["agent", "chat", "--session", sid], env={}, cwd=tmp_path)
+        try:
+            cli.wait_for("retry at", timeout=10)
+            _press(cli, "\x04", gap=0.15)
+            cli.wait_for("Task still running", timeout=10)
+            _press(cli, "y", gap=0.15)
+            assert cli.wait_exit() == 0
+        finally:
+            cli.close()
+        assert live.status(sid)["live"] == "waiting"
+    finally:
+        live.request(sid, "stop")
+    until(lambda: not live.endpoint(sid).exists())
+
+
+def test_switch_between_two_hosts_via_resume_from_another_directory(tmp_path, provider):
+    sid = command(tmp_path, "create", "--config", "config/models.yaml", "hold A")["session_id"]
+    other = command(tmp_path, "create", "hold B")["session_id"]
+    elsewhere = tmp_path / "another"
+    elsewhere.mkdir()
+    cli = PtyCli(["agent", "chat", "--session", sid], env={}, cwd=elsewhere)
+    try:
+        cli.wait_for("started hold A", timeout=10)
+        _press(cli, "/resume " + other, "\r", gap=0.15)
+        cli.wait_for("started hold B", timeout=10)
+        assert live.status(sid)["live"] == "running"
+        _press(cli, "/exit", "\r", gap=0.15)
+        cli.wait_for("Task still running", timeout=10)
+        _press(cli, "y", gap=0.15)
+        assert cli.wait_exit() == 0
+        assert live.status(other)["live"] == "running"
+    finally:
+        cli.close()
+    provider.release.set()
+    for target in (sid, other):
+        until(lambda target=target: not live.endpoint(target).exists())
+        assert SessionStore().load_session(target).turn_count == 1

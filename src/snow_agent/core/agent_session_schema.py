@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -185,6 +186,26 @@ def _too_new(db_path: Path, version: int) -> SnowError:
         ),
         details={"stored_version": version, "supported_version": SESSION_SCHEMA_VERSION},
     )
+
+
+def enable_session_wal(conn: sqlite3.Connection) -> None:
+    """Retry only the journal-mode transition, before any application write.
+
+    Simultaneous first connections can both hold read locks while upgrading
+    to WAL. SQLite can return BUSY immediately without invoking busy_timeout
+    in this case. A new statement observes the winner's persistent WAL mode.
+    """
+    deadline = time.monotonic() + 30
+    delay = 0.005
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            return
+        except sqlite3.OperationalError as exc:
+            if str(exc) != "database is locked" or time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(0.1, delay * 2)
 
 
 def initialize_session_schema(conn: sqlite3.Connection, db_path: Path) -> None:

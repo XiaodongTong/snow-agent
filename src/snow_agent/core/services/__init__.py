@@ -68,7 +68,15 @@ from .search import (
     agent_search_remove,
     agent_search_set_default,
 )
-from .sessions import agent_sessions_delete, agent_sessions_list, agent_sessions_show
+from .sessions import (
+    agent_sessions_create,
+    agent_sessions_delete,
+    agent_sessions_list,
+    agent_sessions_send,
+    agent_sessions_show,
+    agent_sessions_stop,
+    agent_sessions_watch,
+)
 
 __all__ = [
     "add_command",
@@ -85,9 +93,13 @@ __all__ = [
     "agent_search_list",
     "agent_search_remove",
     "agent_search_set_default",
+    "agent_sessions_create",
     "agent_sessions_delete",
     "agent_sessions_list",
+    "agent_sessions_send",
     "agent_sessions_show",
+    "agent_sessions_stop",
+    "agent_sessions_watch",
     "agent_setup_provider",
     "agent_worktree_list",
     "agent_worktree_prune",

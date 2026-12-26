@@ -544,19 +544,24 @@ def test_sessions_command_lists_current_and_all_workspaces(
             await pilot.pause()
             app._input.text = "/sessions"
             await pilot.press("enter")
-            await pilot.pause()
-            text = transcript(app)
-            assert "Saved sessions · 1" in text
-            assert sid[:10] in text
-            assert "elsewhere" not in text
-            assert "● " in next(line for line in text.splitlines() if sid[:10] in line)
+            await wait_until(lambda: bool(screen_query(app, "#session-picker-options")), pilot)
+            options = app.screen.query_one("#session-picker-options", Static)
+            content = str(options.content)
+            assert "first question" in content
+            assert "elsewhere" not in content
+            assert "● " in content
+            await pilot.press("escape")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+
             app._input.text = "/sessions all"
             await pilot.press("enter")
-            await pilot.pause()
-            text = transcript(app)
-            assert "Saved sessions · 2" in text
-            assert "elsewhere" in text
-            assert f"Workspace · {other}" in text
+            await wait_until(lambda: bool(screen_query(app, "#session-picker-options")), pilot)
+            options = app.screen.query_one("#session-picker-options", Static)
+            content = str(options.content)
+            assert "first question" in content
+            assert "elsewhere" in content
+            await pilot.press("escape")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
 
     try:
         asyncio.run(scenario())

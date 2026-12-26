@@ -44,10 +44,12 @@ from .buddy_model_flow import BuddyModelFlow
 from .command_output import format_queue_preview, format_usage_detail
 from .commands import CHAT_COMMANDS, side_command
 from .connect_flow import ConnectFlow
+from .decision_setup import _default_decision_catalog_loader
 from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
 from .goal_commands import goal_info_line, goal_steering_lines, run_goal_command
 from .inline_resize import InlineResizeCoordinator, sync_app_cursor
 from .input import ChatInput
+from .live_chat import BackgroundExitScreen, LiveScreen
 from .model_flow import ModelFlow
 from .palette import (
     SNOW_INLINE_THEME_NAME,
@@ -59,7 +61,6 @@ from .pickers import (
     HistorySearchScreen,
 )
 from .plan_mode import PlanModeHost
-from .decision_setup import _default_decision_catalog_loader
 from .presentation import (
     intensity_label,
     model_label,
@@ -239,6 +240,7 @@ class AgentTuiApp(App[None]):
         self,
         *,
         runtime: Any = None,
+        attachment: Any = None,
         entries: Any = (),
         entry: Any = None,
         tools: Any = None,
@@ -263,6 +265,8 @@ class AgentTuiApp(App[None]):
         search_remover: Callable[[str], dict[str, Any]] = _default_search_remover,
     ) -> None:
         super().__init__()
+        self.attachment = attachment
+        self.hidden_output: list[str] | None = None
         self.register_theme(build_textual_inline_theme())
         self.theme = SNOW_INLINE_THEME_NAME
         if runtime is not None:
@@ -494,6 +498,9 @@ class AgentTuiApp(App[None]):
 
     def on_mount(self) -> None:
         self._chat.attach_loop()
+        if self.attachment:
+            self._session_commands.open_live(self.attachment)
+            return
         self._writer.width = max(1, self.size.width)
         self._input.focus()
         self._update_status()
@@ -608,6 +615,12 @@ class AgentTuiApp(App[None]):
         ``transcript_text`` test sink) only fills when there is no live driver
         to print to, i.e. in headless pilot runs.
         """
+        if self.hidden_output is not None:
+            self.hidden_output.append(chunk)
+            return
+        self.print_visible(chunk)
+
+    def print_visible(self, chunk: str) -> None:
         driver = self._driver
         if driver is None or self.is_headless or self._closed or not self._running:
             self._transcript_chunks.append(chunk)
@@ -728,7 +741,9 @@ class AgentTuiApp(App[None]):
             views.append("final-only")
         if self._writer.tool_detail:
             views.append("tool-detail")
-        active_buddies = [b.name for b in self._buddies if b.name.casefold() in self._active_buddies]
+        active_buddies = [
+            b.name for b in self._buddies if b.name.casefold() in self._active_buddies
+        ]
         if active_buddies:
             views.append("✦ " + " · ✦ ".join(active_buddies))
         thinking = self.current_thinking
@@ -918,7 +933,9 @@ class AgentTuiApp(App[None]):
         buddy = buddy_by_name(self._buddies, name)
         if buddy is None:
             configured = ", ".join(item.name for item in self._buddies) or "none"
-            self._writer.post_line(f"No configured Buddy named {name!r}. Available: {configured}.", "note")
+            self._writer.post_line(
+                f"No configured Buddy named {name!r}. Available: {configured}.", "note"
+            )
             return
         key = buddy.name.casefold()
         selected = self._active_buddies ^ {key}
@@ -1046,7 +1063,7 @@ class AgentTuiApp(App[None]):
         handle_worktree_command(self, argument)
 
     def _command_sessions(self, argument: str) -> None:
-        self._session_commands.list_saved(argument)
+        self._session_commands.resume(argument)
 
     def _command_retry(self, argument: str) -> None:
         self._input.set_draft("")
@@ -1227,6 +1244,12 @@ class AgentTuiApp(App[None]):
         self._plan.toggle()
 
     async def action_chat_ctrl_c(self) -> None:
+        if isinstance(self.screen, BackgroundExitScreen):
+            self.screen.action_stop_and_exit()
+            return
+        if isinstance(self.screen, LiveScreen):
+            self.screen.handle_ctrl_c()
+            return
         if len(self.screen_stack) > 1:
             self.cancel_exit_window()
             # Use the same binding chain as Esc, including any focused

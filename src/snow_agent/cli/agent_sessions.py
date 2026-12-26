@@ -10,10 +10,12 @@ conversation history, not delegated tasks.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from datetime import datetime, timezone
 
 from ..core import services
+from .agent import _run_prompt
 from .parser import ParsedInvocation
 from .render import emit_json, success_envelope
 
@@ -66,6 +68,8 @@ def _cmd_agent_sessions_list(parsed: ParsedInvocation) -> int:
         return 0
     for session in sessions:
         marker = "[active] " if session.get("active") else ""
+        if session.get("live"):
+            marker = f"[{session['live']}] "
         title = _title_label(session)
         line = (
             f"  {session['session_id']}  {_format_moment(session.get('updated_at'))}"
@@ -100,7 +104,11 @@ def _cmd_agent_sessions_show(parsed: ParsedInvocation) -> int:
     print(f"model: {session.get('model_id')}")
     if session.get("thinking"):
         print(f"thinking: {session['thinking'].get('label')}")
-    if session.get("active"):
+    if session.get("live"):
+        print(f"live: {session['live']} · {session.get('tool') or session['model_id']}")
+        if session.get("preview"):
+            _stream(session["preview"] + "\n")
+    elif session.get("active"):
         print("active: true (held by another running process)")
     recovery = result.get("recovery")
     if recovery is not None:
@@ -137,7 +145,50 @@ def _cmd_agent_sessions_delete(parsed: ParsedInvocation) -> int:
     return 0
 
 
+def _stream(text: str) -> None:
+    # Never interpret terminal escapes originating in a model response.
+    print("".join(c for c in text if c.isprintable() or c in "\n\t"), end="", flush=True)
+
+
+def _cmd_live(parsed: ParsedInvocation) -> int:
+    op = parsed.path[-1]
+    json_mode = parsed.options.get("--json")
+    if op == "create":
+        result = services.agent_sessions_create(
+            _run_prompt(parsed) or "", cwd=parsed.options.get("--cwd"),
+            model=parsed.options.get("--model"), config=parsed.options.get("--config"),
+        )
+    else:
+        sid = str(parsed.arguments["SESSION_ID"])
+        if op == "send":
+            result = services.agent_sessions_send(
+                sid, _run_prompt(parsed) or "", steer=bool(parsed.options.get("--steer")),
+            )
+        elif op == "watch":
+            try:
+                emit = None if json_mode else _stream
+                result = asyncio.run(services.agent_sessions_watch(sid, emit))
+            except KeyboardInterrupt:
+                return 130
+        else:
+            result = services.agent_sessions_stop(sid)
+    if json_mode:
+        emit_json(success_envelope(result))
+    elif op == "watch":
+        print(f"\n{result['outcome']} · {sid}")
+    elif op == "create":
+        print(f"Started {result['session_id']} · {result['model_id']}")
+        print(f"  snow agent chat --session {result['session_id']}")
+    else:
+        print(f"{op} accepted · {result['session_id']}")
+    return 0
+
+
 HANDLERS: dict[tuple[str, ...], Callable[[ParsedInvocation], int]] = {
+    ("agent", "sessions", "create"): _cmd_live,
+    ("agent", "sessions", "send"): _cmd_live,
+    ("agent", "sessions", "watch"): _cmd_live,
+    ("agent", "sessions", "stop"): _cmd_live,
     ('agent', 'sessions', 'list'): _cmd_agent_sessions_list,
     ('agent', 'sessions', 'show'): _cmd_agent_sessions_show,
     ('agent', 'sessions', 'delete'): _cmd_agent_sessions_delete,

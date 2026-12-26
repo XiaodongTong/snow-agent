@@ -19,6 +19,7 @@ from typing import Any
 
 import yaml
 
+from . import agent_live
 from .agent_background import find_orphaned_background_commands, format_orphaned_background_notice
 from .agent_buddy_context import BuddyTurn
 from .agent_buddy_store import append_buddy_turn
@@ -49,6 +50,8 @@ from .agent_session_store import (
     SessionRecord,
     SessionStore,
     TurnRecord,
+    decode_cursor,
+    encode_cursor,
 )
 from .agent_summary import Checkpoint
 from .agent_worktree import (
@@ -139,11 +142,33 @@ def agent_sessions_list(
     """One page of saved built-in agent sessions (offline, read-only)."""
     page_size = _limit_value(limit, low=1, high=100, flag="--limit")
     store = SessionStore()
-    result = store.list_sessions(cwd=cwd, limit=page_size or 20, cursor=cursor)
-    return {
-        "sessions": [session_to_public_dict(item) for item in result["sessions"]],
-        "pagination": result["pagination"],
-    }
+    live = agent_live.discover(cwd)
+    limit = page_size or 20
+    result = store.list_sessions(cwd=cwd, limit=limit, cursor=cursor)
+    rows = {(item.updated_at, item.seq): session_to_public_dict(item)
+            for item in result["sessions"]}
+    target = str(Path(cwd).resolve()) if cwd is not None else None
+    boundary = decode_cursor(cursor, target) if cursor else None
+    # First turns have no SQLite seq yet. Use negative tie-breaks so they
+    # share the saved listing's keyset cursor without claiming a database row.
+    for sid, info in live.items():
+        if not info["turn_count"] and store.get_session_meta(sid) is None:
+            key = (info["created_at"], -1 - (int(sid[2:], 16) >> 1))
+            if not boundary or key < boundary:
+                rows[key] = _unsaved(info)
+    keys = sorted(rows, reverse=True)
+    pagination = result["pagination"]
+    if len(keys) > limit:
+        pagination.update(has_more=True, next_cursor=encode_cursor(*keys[limit - 1], target))
+    sessions = [rows[key] for key in keys[:limit]]
+    for row in sessions:
+        if info := live.get(row["session_id"]):
+            row.update(active=True, live=info["live"], tool=info["tool"], queued=info["queued"])
+    return {"sessions": sessions, "pagination": pagination}
+
+
+def _unsaved(info: dict) -> dict:
+    return dict(info, active=True, message_count=0, summary=None, updated_at=info["created_at"])
 
 
 def agent_sessions_show(
@@ -156,6 +181,10 @@ def agent_sessions_show(
     validate_session_id(session_id)
     page = _limit_value(limit, low=1, high=500, flag="--limit")
     store = SessionStore()
+    info = agent_live.status(session_id, preview=True)
+    if info and not info["turn_count"] and store.get_session_meta(session_id) is None:
+        return {"session": _unsaved(info), "turns": [],
+                **({"messages": []} if include_messages else {})}
     result = store.show_session(
         session_id, include_messages=include_messages, limit=page
     )
@@ -163,6 +192,9 @@ def agent_sessions_show(
         "session": session_to_public_dict(result["session"]),
         "turns": [turn_to_public_dict(turn) for turn in result["turns"]],
     }
+    if info:
+        payload["session"].update(live=info["live"], tool=info["tool"], queued=info["queued"],
+                                  preview=info["preview"])
     if "recovery" in result:
         payload["recovery"] = result["recovery"]
     if include_messages:

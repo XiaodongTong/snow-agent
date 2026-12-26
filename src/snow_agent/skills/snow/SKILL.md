@@ -3,7 +3,8 @@ name: snow
 description: >-
   Use for task_config.yaml, default delegation models, plan access and fallback
   ({{DELEGATION_AGENT_PROSE}}), or explicit requests to delegate work,
-  hand off background tasks or manage delegated tasks.
+  hand off background tasks, manage delegated tasks, or create and inspect
+  independent Snow chat sessions.
 ---
 
 # snow
@@ -16,6 +17,22 @@ authorize the caller to stage or commit files manually.
 
 The local `snow` / `snow-agent` CLI has two names for the same entrypoint.
 Discover its flags and workflows with layered `--help`.
+
+## Independent local chats
+
+When the user explicitly asks for a separate conversation, use
+`snow agent sessions create "PROMPT" --json` in the requested workspace.
+Return the session_id and `/resume ID` to the user. The new chat runs in
+Auto with a fresh context and shares workspace files. Include any needed
+instructions in the prompt. Use the same Snow installation and configuration
+directory as the current chat.
+
+Use `snow agent sessions list --json` and `snow agent sessions show ID --json`
+to check progress. Add `--messages` for saved messages when requested.
+Use `snow agent sessions send ID "TEXT"` for an authorized follow-up,
+`--steer` for a correction, and `snow agent sessions stop ID` only when asked
+to interrupt execution. Leaving via `ctrl+d` or `/exit` and pressing `y`
+keeps the chat working in the background.
 
 ## Default delegation models (task_config.yaml)
 
