@@ -10,7 +10,8 @@ import socket
 import stat
 import subprocess
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,8 @@ from .errors import SnowError
 from .runtime_exec import module_command
 
 MAX_LINE = 16 * 1024 * 1024
+# Commands may carry several individually validated 5 MiB PNGs as base64.
+MAX_COMMAND = 64 * 1024 * 1024
 
 
 def directory(*, create: bool = False) -> Path:
@@ -67,7 +70,14 @@ def create(
     """Wait only for startup. Prompt and readiness travel over a private socketpair."""
     if not isinstance(prompt, str) or not prompt.strip():
         raise SnowError("invalid_task_input", "Provide a non-empty prompt.")
-    data = encode({"prompt": prompt, "cwd": cwd, "model": model, "config": config})
+    with start_host(prompt=prompt, cwd=cwd, model=model, config=config) as result:
+        return result
+
+
+@contextmanager
+def start_host(**spec: Any) -> Iterator[dict]:
+    """Keep the creator socket open until the first terminal has subscribed."""
+    data = encode(spec)
     if len(data) >= MAX_LINE:
         raise SnowError("invalid_task_input", "Prompt exceeds the local message limit.")
     try:
@@ -75,7 +85,7 @@ def create(
             channel.settimeout(15)
             channel.sendall(data)
             with channel.makefile("rb") as stream:
-                return decode(stream.readline(MAX_LINE))
+                yield decode(stream.readline(MAX_LINE))
     except (OSError, ValueError) as exc:
         raise SnowError("session_start_failed", "Could not start the session host.") from exc
 
@@ -103,15 +113,16 @@ def _startup_channel() -> socket.socket:
 def request(sid: str, op: str, **fields: Any) -> dict:
     path = endpoint(sid)
     line = encode(dict(op=op, **fields))
-    if len(line) >= MAX_LINE:
+    limit = MAX_COMMAND if op == "command" else MAX_LINE
+    if len(line) >= limit:
         raise SnowError("invalid_task_input", "Message exceeds the local message limit.")
     try:
         with socket.socket(socket.AF_UNIX) as sock:
-            sock.settimeout(2)
+            sock.settimeout(15 if op == "command" else 2)
             sock.connect(str(path))
             sock.sendall(line)
             with sock.makefile("rb") as stream:
-                return decode(stream.readline(MAX_LINE))
+                return decode(stream.readline(limit))
     except (FileNotFoundError, ConnectionRefusedError) as exc:
         raise SnowError(
             "session_not_live",

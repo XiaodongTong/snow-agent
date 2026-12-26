@@ -209,12 +209,15 @@ class SideQuestions:
         if not self.host._closed and buddy.name.casefold() in self.host._active_buddies:
             self.submit("", evidence, buddy=buddy, automatic=True)
 
+    def join(self, key, buddy, question, automatic):
+        self.submit("/btw", question, buddy=buddy, automatic=automatic, subscription=key)
+
     def submit(
         self, command: str, question: str, *, buddy: BuddyConfig | None = None,
-        automatic: bool = False,
+        automatic: bool = False, subscription: str | None = None,
     ) -> None:
         host = self.host
-        if not automatic:
+        if not automatic and not subscription:
             host._input.set_draft("")
         palette = default_transcript_palette()
         collector = BlockCollector(palette, clock=monotonic)
@@ -228,7 +231,7 @@ class SideQuestions:
         writer.final_only = host._writer.final_only
         if buddy is None:
             writer.begin_turn(f"{command} {question}".rstrip())
-        if not question:
+        if not question and not automatic:
             if buddy is None:
                 collector.emit(f"  └ Usage: {command} <question>")
             host._turn_tail.show_independent(block)
@@ -274,8 +277,13 @@ class SideQuestions:
             self._dirty = True
 
         try:
-            task = (host._chat.runtime.ask_buddy(buddy, question, observe, automatic=automatic)
-                    if buddy is not None else host._chat.runtime.ask_side(question, observe))
+            runtime = host._chat.runtime
+            if subscription:
+                task = runtime.join_side(subscription, observe)
+            elif buddy is not None:
+                task = runtime.ask_buddy(buddy, question, observe, automatic=automatic)
+            else:
+                task = runtime.ask_side(question, observe)
         except SnowError as err:
             writer.post_line(err.message, "error")
             host._turn_tail.show_independent(block)
@@ -296,6 +304,15 @@ class SideQuestions:
                     self._dirty |= part.tick()
         if self._dirty:
             self.refresh()
+
+    def detach(self) -> None:
+        for task in self.active:
+            task.remove_done_callback(self._finish)
+        self.active.clear()
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+        self.refresh()
 
     def _finish(self, task: asyncio.Task[RuntimeOutcome]) -> None:
         block, writer = self.active.pop(task)

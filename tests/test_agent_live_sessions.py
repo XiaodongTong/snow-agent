@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -139,7 +140,10 @@ def test_switch_during_local_turn_via_resume_and_follow_up(tmp_path, provider):
         _press(cli, "/resume " + sid, "\r", gap=0.15)
         cli.wait_for("started hold remote", timeout=10)
         _press(cli, "followup", "\r", gap=0.15)
-        cli.wait_for("1 queued", timeout=10)
+        cli.wait_for("queued · followup", timeout=10)
+        assert live.status(sid)["queued"] == 1
+        (original,) = set(live.discover(str(tmp_path))) - {sid}
+        assert live.status(original)["live"] == "running"
         provider.release.set()
         cli.wait_for("result followup", timeout=10)
         assert "result hold local" not in cli.screen_text()
@@ -147,6 +151,8 @@ def test_switch_during_local_turn_via_resume_and_follow_up(tmp_path, provider):
         assert cli.wait_exit() == 0
         until(lambda: not live.endpoint(sid).exists())
         assert SessionStore().load_session(sid).turn_count == 2
+        until(lambda: not live.endpoint(original).exists())
+        assert SessionStore().load_session(original).turn_count == 1
         assert len(provider.chat_requests) == 3
     finally:
         cli.close()
@@ -239,3 +245,116 @@ def test_switch_between_two_hosts_via_resume_from_another_directory(tmp_path, pr
     for target in (sid, other):
         until(lambda target=target: not live.endpoint(target).exists())
         assert SessionStore().load_session(target).turn_count == 1
+
+
+@pytest.mark.parametrize("exit_by", ["eof", "ctrl_d"])
+def test_plain_chat_survives_terminal_and_can_be_attached_before_commit(
+    tmp_path, provider, exit_by,
+):
+    cli = PtyCli(["agent", "chat"], env={}, cwd=tmp_path)
+    try:
+        cli.wait_for("Message Snow", timeout=10)
+        _press(cli, "hold primary", "\r", gap=0.15)
+        cli.wait_for("started hold primary", timeout=10)
+        (sid,) = live.discover(str(tmp_path))
+        if exit_by == "eof":
+            cli.close_master()
+        else:
+            _press(cli, "\x04", gap=0.15)
+            cli.wait_for("Task still running", timeout=10)
+            _press(cli, "y", gap=0.15)
+        assert cli.wait_exit() == 0
+    finally:
+        cli.close()
+    assert live.status(sid)["live"] == "running"
+    second = PtyCli(["agent", "chat", "--session", sid], env={}, cwd=tmp_path)
+    try:
+        second.wait_for("started hold primary", timeout=10)
+        provider.release.set()
+        second.wait_for("result hold primary", timeout=10)
+        _press(second, "/exit", "\r", gap=0.15)
+        assert second.wait_exit() == 0
+    finally:
+        second.close()
+    until(lambda: not live.endpoint(sid).exists())
+    assert SessionStore().load_session(sid).turn_count == 1
+    assert len(provider.chat_requests) == 1
+
+
+def test_created_session_full_chat_and_plan_card_reattach(tmp_path, provider):
+    from test_agent_chat_inline_e2e import PlanQuestionEndpoints
+
+    with (tmp_path / "config" / "models.yaml").open("a") as config:
+        config.write("      - id: other-model\n")
+    sid = live.create("hold created", cwd=str(tmp_path))["session_id"]
+    cli = PtyCli(["agent", "chat", "--session", sid], env={}, cwd=tmp_path)
+    try:
+        cli.wait_for("started hold created", timeout=10)
+        provider.release.set()
+        cli.wait_for("result hold created", timeout=10)
+        _press(cli, "/model e2e/other-model", "\r", gap=0.15)
+        cli.wait_for("Switched to e2e/other-model.", timeout=10)
+        assert live.status(sid)["model_id"] == "e2e/other-model"
+        _press(cli, "/buddy", "\r", gap=0.15)
+        cli.wait_for("enabled", timeout=10)
+        _press(cli, "/ask explain", "\r", gap=0.15)
+        cli.wait_for("result explain", timeout=10)
+        _press(cli, "/buddy", "\r", gap=0.15)
+        cli.wait_for("disabled", timeout=10)
+        provider.chat_requests.clear()
+        provider.chat_stream_chunks = PlanQuestionEndpoints.chat_stream_chunks.__get__(provider)
+        _press(cli, "\x1b[Z", gap=0.2)
+        cli.wait_for("· plan", timeout=10)
+        _press(cli, "which storage", "\r", gap=0.15)
+        cli.wait_for("❯ SQLite", timeout=10)
+        cli.close_master()
+        assert cli.wait_exit() == 0
+    finally:
+        cli.close()
+    assert live.status(sid)["live"] == "running"
+    cli = PtyCli(["agent", "chat", "--session", sid], env={}, cwd=tmp_path)
+    try:
+        cli.wait_for("❯ SQLite", timeout=10)
+        assert len(provider.chat_requests) == 1
+        assert provider.chat_requests[0]["model"] == "other-model"
+        _press(cli, "\x1b[B", "\r", gap=0.2)
+        cli.wait_for("Chose Redis.", timeout=10)
+        _press(cli, "/exit", "\r", gap=0.15)
+        assert cli.wait_exit() == 0
+    finally:
+        cli.close()
+    until(lambda: not live.endpoint(sid).exists())
+    assert SessionStore().load_session(sid).turn_count == 2
+
+
+def test_new_and_resume_both_keep_original_hosts_and_queues(tmp_path, provider):
+    cli = PtyCli(["agent", "chat"], env={}, cwd=tmp_path)
+    try:
+        cli.wait_for("Message Snow", timeout=10)
+        _press(cli, "hold first", "\r", gap=0.15)
+        cli.wait_for("started hold first", timeout=10)
+        (first,) = live.discover(str(tmp_path))
+        _press(cli, "queued in A", "\r", gap=0.15)
+        until(lambda: live.status(first)["queued"] == 1)
+        _press(cli, "/new", "\r", gap=0.15)
+        until(lambda: len(live.discover(str(tmp_path))) == 2)
+        (second,) = set(live.discover(str(tmp_path))) - {first}
+        # The PTY sends no cursor reports. Wait for the fallback scroll before Enter.
+        cli.wait_for_raw(re.compile(rb"\x1b\[39A\r"))
+        _press(cli, "hold second", "\r", gap=0.15)
+        cli.wait_for("started hold second", timeout=10)
+        before = len(cli.raw_output())
+        _press(cli, "/resume " + first, "\r", gap=0.15)
+        cli.wait_for("started hold first", after=before, timeout=10)
+        cli.wait_for("queued · queued in A", after=before, timeout=10)
+        cli.close_master()
+        assert cli.wait_exit() == 0
+        for sid in (first, second):
+            assert live.status(sid)["live"] == "running"
+    finally:
+        cli.close()
+    provider.release.set()
+    until(lambda: not live.discover(str(tmp_path)))
+    assert SessionStore().load_session(first).turn_count == 2
+    assert SessionStore().load_session(second).turn_count == 1
+    assert len(provider.chat_requests) == 3

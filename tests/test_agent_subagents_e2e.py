@@ -157,7 +157,7 @@ class CancellationEndpoints(LocalEndpoints):
 
 @pytest.mark.skipif(os.name != "posix", reason="the PTY harness is POSIX-only")
 @pytest.mark.parametrize("action", ["ctrl+c", "/new", "/resume", "/exit"])
-def test_chat_cancels_old_background_descendants_by_real_controls(tmp_path, action):
+def test_chat_preserves_descendants_until_explicit_stop(tmp_path, action):
     endpoints = CancellationEndpoints()
     cli = None
     try:
@@ -186,8 +186,13 @@ def test_chat_cancels_old_background_descendants_by_real_controls(tmp_path, acti
             cli.wait_for("cancellation acknowledged", timeout=10)
         elif action == "/exit":
             _press(cli, "/exit", "\r")
+            cli.wait_for("Task still running", timeout=10)
+            _press(cli, "\x03")
             assert cli.wait_exit(timeout=10) == 0
         else:
+            sessions = run_cli(env, workspace, "agent", "sessions", "list")
+            rows = json.loads(sessions.stdout)["sessions"]
+            original, = [row["session_id"] for row in rows if row.get("live") == "background"]
             switch = f"/resume {saved_id}" if saved_id else action
             _press(cli, switch, "\r")
             cli.wait_for("saved conversation" if saved_id else "kept on disk", timeout=10)
@@ -196,6 +201,10 @@ def test_chat_cancels_old_background_descendants_by_real_controls(tmp_path, acti
             newest = endpoints.chat_requests[-1]["messages"]
             assert "Background Subagent Completed" not in repr(newest)
             assert not any("start children" in str(message) for message in newest)
+            for pid in pids:
+                os.kill(pid, 0)
+            stopped = run_cli(env, workspace, "agent", "sessions", "stop", original)
+            assert stopped.returncode == 0, stopped.stdout + stopped.stderr
         for pid in pids:
             _wait_pid_gone(pid)
         if action != "/exit":

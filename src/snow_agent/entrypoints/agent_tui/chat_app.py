@@ -49,7 +49,7 @@ from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
 from .goal_commands import goal_info_line, goal_steering_lines, run_goal_command
 from .inline_resize import InlineResizeCoordinator, sync_app_cursor
 from .input import ChatInput
-from .live_chat import BackgroundExitScreen, LiveScreen
+from .live_chat import BackgroundExitScreen
 from .model_flow import ModelFlow
 from .palette import (
     SNOW_INLINE_THEME_NAME,
@@ -240,7 +240,6 @@ class AgentTuiApp(App[None]):
         self,
         *,
         runtime: Any = None,
-        attachment: Any = None,
         entries: Any = (),
         entry: Any = None,
         tools: Any = None,
@@ -265,8 +264,6 @@ class AgentTuiApp(App[None]):
         search_remover: Callable[[str], dict[str, Any]] = _default_search_remover,
     ) -> None:
         super().__init__()
-        self.attachment = attachment
-        self.hidden_output: list[str] | None = None
         self.register_theme(build_textual_inline_theme())
         self.theme = SNOW_INLINE_THEME_NAME
         if runtime is not None:
@@ -365,7 +362,10 @@ class AgentTuiApp(App[None]):
             total_turns=self._total_turns,
             startup_notes=self._startup_notes,
         )
+        self.can_background_exit = self._chat.hosted
         self._side = SideQuestions(self)
+        if self._chat.hosted:
+            self._chat.runtime.on_side = self._side.join
         self._restore_buddies()
         self._plan = PlanModeHost(self)
         self._chat.on_interaction = self._plan.open_request
@@ -498,9 +498,6 @@ class AgentTuiApp(App[None]):
 
     def on_mount(self) -> None:
         self._chat.attach_loop()
-        if self.attachment:
-            self._session_commands.open_live(self.attachment)
-            return
         self._writer.width = max(1, self.size.width)
         self._input.focus()
         self._update_status()
@@ -615,9 +612,6 @@ class AgentTuiApp(App[None]):
         ``transcript_text`` test sink) only fills when there is no live driver
         to print to, i.e. in headless pilot runs.
         """
-        if self.hidden_output is not None:
-            self.hidden_output.append(chunk)
-            return
         self.print_visible(chunk)
 
     def print_visible(self, chunk: str) -> None:
@@ -870,7 +864,21 @@ class AgentTuiApp(App[None]):
         self._exit_timer = None
         self._update_status()
 
+    def _exit_choice(self, choice: str) -> None:
+        if choice == "stop":
+            self._chat.runtime.stop_session()
+        if choice in ("background", "stop"):
+            self.request_exit(immediate=True)
+        else:
+            self._input.focus()
+
     def request_exit(self, immediate: bool = False) -> None:
+        if self._chat.hosted and not immediate and (
+            self.turn_running or self._chat.has_running_subagents
+            or self._chat.background_running_count or self._chat.goal_running or self._side.active
+        ):
+            self.push_screen(BackgroundExitScreen(self.cancel_exit_window), self._exit_choice)
+            return
         if self._buddy_event_unsubscribe is not None:
             self._buddy_event_unsubscribe()
             self._buddy_event_unsubscribe = None
@@ -1000,6 +1008,15 @@ class AgentTuiApp(App[None]):
 
     def _on_buddy_runtime_event(self, event: Any) -> None:
         if isinstance(event, SessionSwitched):
+            if self._chat.hosted:
+                self._writer.finish_turn()
+                self._turn_tail.flush()
+                self._turn_tail.end_capture()
+                self._active_since = self._bg_since = None
+                self._config_path = self._chat.runtime.config_path
+                self._entries = self._chat.runtime.entries
+                self._default_model_id = self._chat.runtime.default_model_id
+                self._side.detach()
             workspace = Path(event.info.cwd).expanduser().resolve()
             if workspace != self._workspace.expanduser().resolve():
                 # another workspace has its own input history
@@ -1010,7 +1027,7 @@ class AgentTuiApp(App[None]):
             self._restore_buddies()
             self._session_changed()
             return
-        if not isinstance(event, TurnCommitted) or not event.reply.strip():
+        if self._chat.hosted or not isinstance(event, TurnCommitted) or not event.reply.strip():
             return
         for buddy in self._buddies:
             if buddy.on_main_reply and buddy.name.casefold() in self._active_buddies:
@@ -1156,17 +1173,29 @@ class AgentTuiApp(App[None]):
         self._writer.post_line(message, "note")
 
     def submit_message(self, text: str) -> None:
-        self._chat.submit(text)
+        try:
+            self._chat.submit(text)
+        except SnowError as err:
+            self._input.set_draft(text)
+            self.paste_notice(err.message)
 
     def submit_steer(self, text: str) -> None:
         """Steer the running turn, or resume a paused model request with it."""
-        self._chat.submit_steer(
-            text, resume_if_paused=self._resume_on_submit() or self.request_paused
-        )
+        try:
+            self._chat.submit_steer(
+                text, resume_if_paused=self._resume_on_submit() or self.request_paused
+            )
+        except SnowError as err:
+            self._input.set_draft(text)
+            self.paste_notice(err.message)
 
     def submit_queue(self, text: str) -> None:
         """Queue the draft behind the current turn; a paused inbox stays paused."""
-        self._chat.submit_queue(text, resume_if_paused=self._resume_on_submit())
+        try:
+            self._chat.submit_queue(text, resume_if_paused=self._resume_on_submit())
+        except SnowError as err:
+            self._input.set_draft(text)
+            self.paste_notice(err.message)
 
     def promote_queued(self) -> bool:
         """ctrl+p: promote the oldest queued item to steer; never the draft."""
@@ -1246,9 +1275,6 @@ class AgentTuiApp(App[None]):
     async def action_chat_ctrl_c(self) -> None:
         if isinstance(self.screen, BackgroundExitScreen):
             self.screen.action_stop_and_exit()
-            return
-        if isinstance(self.screen, LiveScreen):
-            self.screen.handle_ctrl_c()
             return
         if len(self.screen_stack) > 1:
             self.cancel_exit_window()

@@ -40,6 +40,7 @@ from ...core.agent_runtime import (
     RuntimeSnapshot,
     RuntimeSpec,
     SessionInfo,
+    SessionSwitched,
     StateChanged,
     SteersSettled,
     SubmitResult,
@@ -55,6 +56,7 @@ from ...core.agent_worktree import EnsuredWorktree, WorktreeContext
 from ...core.errors import SnowError
 
 if TYPE_CHECKING:
+    from ...core.chat_connection import ChatConnection
     from .turn_tail import TurnTail
 
 
@@ -78,7 +80,7 @@ class ChatSession:
         thinking: ThinkingChoice | None = None,
         session_factory: Callable[..., Any] | None = None,
         *,
-        runtime: AgentRuntime | None = None,
+        runtime: AgentRuntime | ChatConnection | None = None,
         presentation: TurnPresentation,
         changed: Callable[[], None],
         exit_chat: Callable[[], None],
@@ -117,6 +119,7 @@ class ChatSession:
                 )
             )
         self.runtime = runtime
+        self.hosted = getattr(runtime, "hosted", False)
         self._presentation = presentation
         self._transcript = transcript
         self._changed = changed
@@ -432,7 +435,8 @@ class ChatSession:
         return self.runtime.stop_all_background_commands(by_user=by_user)
 
     def check_switch_allowed(self, action: str = "switch sessions") -> None:
-        self.runtime.check_switch_allowed(action)
+        if not self.hosted:
+            self.runtime.check_switch_allowed(action)
 
     def request_switch_to_new(
         self,
@@ -473,6 +477,9 @@ class ChatSession:
 
     def request_exit(self, *, immediate: bool = False) -> None:
         self._exit_pending = True
+        if self.hosted:
+            self._exit_chat()
+            return
         if self.turn_running:
             self.runtime.stop_for_exit()
         if immediate or not self.turn_running:
@@ -499,6 +506,9 @@ class ChatSession:
                     show_bg(event.background_delivery)
             else:
                 self._presentation.begin_turn(event.user_text)
+        elif isinstance(event, SessionSwitched):
+            self._announce_runs.clear()
+            self._turn_started_at = None
         elif isinstance(event, SteersSettled):
             self._presentation.settle_steers()
         elif isinstance(event, TurnEventObserved):

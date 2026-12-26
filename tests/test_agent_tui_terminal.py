@@ -139,8 +139,7 @@ def test_launch_types_the_chat_workspace_after_the_app_closes(
     """The final workspace is typed once the app and the runtime are closed."""
     from types import SimpleNamespace
 
-    from snow_agent.core import agent_models
-    from snow_agent.core.agent_runtime import AgentRuntime
+    from snow_agent.core import agent_models, chat_connection
     from snow_agent.core.exit_cwd import exit_cwd_command
     from snow_agent.entrypoints.agent_tui import chat_app
 
@@ -161,7 +160,7 @@ def test_launch_types_the_chat_workspace_after_the_app_closes(
 
     monkeypatch.setattr(tui, "_terminal_is_interactive", lambda: True)
     monkeypatch.setattr(agent_models, "load_models_config", lambda path: object())
-    monkeypatch.setattr(AgentRuntime, "open", staticmethod(lambda spec: runtime))
+    monkeypatch.setattr(chat_connection, "ChatConnection", lambda spec: runtime)
     monkeypatch.setattr(chat_app, "AgentTuiApp", FakeApp)
     assert tui.launch([]) == 3
     assert _typed(state) == exit_cwd_command(final).encode()
