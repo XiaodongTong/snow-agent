@@ -164,7 +164,8 @@ class OpenAIModelAdapter(ModelAdapter):
         *,
         thinking: ThinkingChoice | None = None,
     ) -> AsyncIterator[
-        TextDelta | ThinkingDelta | ThinkingEnded | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
+        TextDelta | ThinkingDelta | ThinkingEnded | ToolCall | ToolCallInvalid
+        | AssistantDone | StreamDone
     ]:
         tool_schemas = _openai_tools(tools)
         request_kwargs: dict[str, Any] = {
@@ -268,7 +269,9 @@ class OpenAIModelAdapter(ModelAdapter):
         calls = aggregator.finish()
         parsed_events: list[ToolCall | ToolCallInvalid] = []
         for call in calls:
-            event = _parsed_call_event(call)
+            event = _parsed_call_event(
+                call, incomplete=finish_reason == "length" and not call.raw_args.strip()
+            )
             parsed_events.append(event)
             neutral_parts.append(
                 ToolCallPart(
@@ -368,12 +371,14 @@ def _openai_tools(tools: Sequence[dict]) -> list[dict[str, Any]]:
 
 
 def _parsed_call_event(
-    call: _AggregatedCall,
+    call: _AggregatedCall, *, incomplete: bool = False,
 ) -> ToolCall | ToolCallInvalid:
     """Parse aggregated arguments; unparseable JSON yields the invalid event."""
+    if incomplete:
+        return ToolCallInvalid(call.call_id, call.name, call.raw_args, truncated=True)
     try:
         arguments = json.loads(call.raw_args) if call.raw_args.strip() else {}
-    except ValueError:
+    except (ValueError, RecursionError):
         return ToolCallInvalid(call_id=call.call_id, name=call.name, raw_args=call.raw_args)
     if not isinstance(arguments, dict):
         return ToolCallInvalid(call_id=call.call_id, name=call.name, raw_args=call.raw_args)

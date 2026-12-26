@@ -90,6 +90,21 @@ def strip_sgr(text: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
+def test_replay_joins_output_limited_fragments_once():
+    from snow_agent.core.agent_session_store import ReplayTurn
+    from snow_agent.core.model_messages import NeutralMessage, TextPart
+
+    writer, recorder = make_writer()
+    turn = ReplayTurn((
+        NeutralMessage("user", (TextPart("question"),)),
+        NeutralMessage("assistant", (TextPart("first line\nsecond "),)),
+        NeutralMessage("assistant", (TextPart("line"),)),
+    ), (), None)
+    writer.replay_session("id", [turn], total_turns=1, model_id="model")
+    output = strip_sgr(recorder.text)
+    assert output.count("first line") == output.count("second line") == 1
+
+
 def run_scenario(writer: TranscriptWriter) -> None:
     """One representative transcript: banner, turn, tools, answer, outcome."""
     writer.banner("snow-agent 0.2.18", "test")

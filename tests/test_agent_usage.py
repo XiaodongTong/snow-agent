@@ -494,7 +494,9 @@ def test_anthropic_stream_merges_start_and_delta_usage(
                 {
                     "type": "message_delta",
                     "delta": {"stop_reason": "end_turn"},
-                    "usage": {"output_tokens": 77},
+                    "usage": {
+                        "output_tokens": 77, "output_tokens_details": {"thinking_tokens": 75},
+                    },
                 }
             ),
             _sse({"type": "message_stop"}),
@@ -508,6 +510,8 @@ def test_anthropic_stream_merges_start_and_delta_usage(
     assert done.usage is not None
     assert done.usage.input_tokens == 165
     assert done.usage.output_tokens == 77
+    assert done.usage.reasoning_tokens == 75
+    assert done.diagnostics()["reasoning_tokens"] == 75
     assert done.usage.total_tokens == 242
     assert done.usage.cached_input_tokens == 40
     assert done.usage.cache_creation_input_tokens == 25

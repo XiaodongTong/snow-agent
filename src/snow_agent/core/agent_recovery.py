@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .agent_inbox import SessionInbox
+from .agent_response import ResponseContinuation
 from .agent_session_codec import deserialize_message, serialize_message
 from .agent_tools import FileChange
 from .errors import SnowError
@@ -162,6 +163,7 @@ class PendingRequest:
     user_text: str
     mode: str
     owner: str = "turn"
+    continuation: ResponseContinuation = ResponseContinuation()
 
 
 SaveRecovery = Callable[[PendingRequest | None], None]
@@ -176,6 +178,7 @@ def encode_pending(request: PendingRequest) -> str:
             "user_text": request.user_text,
             "mode": request.mode,
             "owner": request.owner,
+            "continuation": asdict(request.continuation),
         },
         ensure_ascii=False,
     )
@@ -197,7 +200,8 @@ def decode_pending(payload: str) -> PendingRequest:
             raise ValueError
         files = tuple(FileChange(**item) for item in data["files"])
         return PendingRequest(
-            recovery, messages, files, data["user_text"], data["mode"], data["owner"]
+            recovery, messages, files, data["user_text"], data["mode"], data["owner"],
+            ResponseContinuation(**data.get("continuation", {})),
         )
     except (AttributeError, KeyError, TypeError, ValueError) as err:
         raise SnowError("session_corrupt", "The saved model request could not be read.") from err

@@ -47,6 +47,7 @@ from ...core.agent_events import (
 )
 from ...core.agent_inbox import InboxItem
 from ...core.agent_plan import PLAN_TOOL
+from ...core.agent_response import continued_reply
 from ...core.agent_session_store import ReplayTurn
 from ...core.agent_tools import FileChange
 from ...core.model_messages import TextPart, ThinkingPart, ToolCallPart, ToolResultPart
@@ -320,7 +321,7 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
             # A saved partial turn has paired tools but no final answer.
             self._show_event(TurnFailed("incomplete_turn", "No final answer recorded.", (), files))
         else:
-            self._show_event(TurnFinished(reply, files))
+            self._show_event(TurnFinished(continued_reply(turn.messages, reply), files))
         # Detail redraw rebuilds messages, but timing belongs only to the transcript.
         if turn.transcript and "Total time: " in turn.transcript:
             footer = _TIME_FOOTER.search(_TRANSCRIPT_SGR.sub("", turn.transcript))
@@ -357,9 +358,7 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
 
     def _show_reply(self, reply: str, files: Any) -> None:
         reply = reply or ""
-        # The loop's reply carries only the last model request's text, i.e.
-        # everything streamed since the last tool call, so the streamed text
-        # is the baseline and the remainder is the unstreamed tail.
+        # Consecutive answer fragments share one streamed baseline.
         baseline = "" if self.final_only else self._streamed
         if reply.startswith(baseline):
             remainder = reply[len(baseline) :]

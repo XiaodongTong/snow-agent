@@ -195,7 +195,8 @@ class AnthropicModelAdapter(ModelAdapter):
         *,
         thinking: ThinkingChoice | None = None,
     ) -> AsyncIterator[
-        TextDelta | ThinkingDelta | ThinkingEnded | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
+        TextDelta | ThinkingDelta | ThinkingEnded | ToolCall | ToolCallInvalid
+        | AssistantDone | StreamDone
     ]:
         from anthropic.lib.streaming._messages import accumulate_event
         from anthropic.types.parsed_message import ParsedMessage
@@ -246,6 +247,7 @@ class AnthropicModelAdapter(ModelAdapter):
         started_indices: set[int] = set()
         raw_tool_json: dict[int, str] = {}
         invalid_tool_indices: set[int] = set()
+        closed_tools: set[int] = set()
         try:
             sdk_stream = await client.messages.create(**request_kwargs)
             finished = False
@@ -353,10 +355,13 @@ class AnthropicModelAdapter(ModelAdapter):
                     if getattr(block, "type", None) == "thinking":
                         yield ThinkingEnded()
                     elif getattr(block, "type", None) == "tool_use":
+                        closed_tools.add(event.index)
                         raw = raw_tool_json.get(event.index, "")
                         try:
-                            arguments = json.loads(raw) if raw.strip() else {}
-                        except ValueError:
+                            arguments = (
+                                json.loads(raw) if raw.strip() else getattr(block, "input", {})
+                            )
+                        except (ValueError, RecursionError):
                             arguments = None
                         if not isinstance(arguments, dict):
                             invalid_tool_indices.add(event.index)
@@ -414,6 +419,15 @@ class AnthropicModelAdapter(ModelAdapter):
                 await _aclose_quietly(sdk_stream)
             await _aclose_quietly(client)
 
+        stop_reason = stop_reason or getattr(snapshot, "stop_reason", None)
+        if stop_reason == "max_tokens":
+            # The SDK can expose a partially parsed object before block_stop.
+            # Do not let that object or an empty start placeholder authorize a call.
+            for index, raw in raw_tool_json.items():
+                if index not in closed_tools or (
+                    not raw.strip() and not getattr(snapshot.content[index], "input", None)
+                ):
+                    invalid_tool_indices.add(index)
         neutral_parts = _anthropic_snapshot_to_parts(snapshot, raw_tool_json, invalid_tool_indices)
         captured_usage = extract_anthropic_usage(
             start_usage,
@@ -421,9 +435,7 @@ class AnthropicModelAdapter(ModelAdapter):
             getattr(snapshot, "usage", None),
         )
         yield AssistantDone(self._assistant_message(neutral_parts))
-        yield StreamDone(
-            usage=captured_usage, stop_reason=stop_reason or getattr(snapshot, "stop_reason", None)
-        )
+        yield StreamDone(usage=captured_usage, stop_reason=stop_reason)
 
 
 def _anthropic_snapshot_to_parts(

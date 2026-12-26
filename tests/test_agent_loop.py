@@ -2051,14 +2051,14 @@ def test_anthropic_empty_without_output_limit_rolls_back_immediately(
     assert len(fake.requests) == 1 and not session.conversation_history
 
 
-def test_truncated_thinking_then_tool_resets_continuations(tmp_path, monkeypatch):
+def test_truncated_thinking_then_normal_tool_resets_continuations(tmp_path, monkeypatch):
     thought = NeutralMessage("assistant", (ThinkingPart("private"), TextPart("  ")))
     empty = [
         AdapterThinkingDelta("private"), AdapterTextDelta("  "),
         AssistantDone(thought), StreamDone(stop_reason="length"),
     ]
     call = AdapterToolCall("one", "Glob", {"pattern": "*.md"})
-    tool = [*_tool_request(call), StreamDone(stop_reason="length")]
+    tool = [*_tool_request(call), StreamDone(stop_reason="tool_calls")]
     script = [empty, empty, tool, empty, empty, _final("done")]
     session, fake, _ = _make_session(tmp_path, monkeypatch, script)
     events = _collect(session)
@@ -2067,6 +2067,126 @@ def test_truncated_thinking_then_tool_resets_continuations(tmp_path, monkeypatch
     assert len(fake.requests) == 6
     assert fake.requests[3]["history"][-1]["role"] == "tool"
     assert "private" not in repr(session.conversation_history)
+
+
+def _cut_text(text):
+    return [*_final(text)[:-1], StreamDone(stop_reason="length")]
+
+
+def test_partial_answers_continue_in_context_and_join_without_internal_prompts(
+    tmp_path, monkeypatch,
+):
+    session, fake, _ = _make_session(tmp_path, monkeypatch, [
+        _cut_text("The re"), _cut_text("sult is "), _final("42."),
+    ])
+    events = _collect(session)
+    assert isinstance(events[-1], TurnFinished)
+    assert events[-1].reply == "The result is 42."
+    assert "".join(e.text for e in events if isinstance(e, TextDelta)) == events[-1].reply
+    assert events[-1].usage.session_requests == 3
+    for index, prefix in enumerate(("The re", "sult is "), 1):
+        messages = fake.requests[index]["history"]
+        assert messages[-2]["content"] == prefix
+        assert messages[-1]["role"] == "user"
+        assert "smaller tasks" in messages[-1]["content"]
+        assert ("last continuation" in messages[-1]["content"]) == (index == 2)
+        assert sum("output limit" in (m["content"] or "") for m in messages) == 1
+    assert [m.display_text() for m in session.conversation_history] == [
+        "task", "The re", "sult is ", "42.",
+    ]
+    assert not session.conversation_history[1].progress.can_finish
+    assert session.progress_snapshot.can_finish
+
+
+def test_third_limit_stops_even_with_text_and_complete_tool_calls(tmp_path, monkeypatch):
+    first = AdapterToolCall("a", "Write", {"file_path": "one", "content": "ok"})
+    last = AdapterToolCall("b", "Write", {"file_path": "two", "content": "no"})
+    session, fake, _ = _make_session(tmp_path, monkeypatch, [
+        _cut_text("partial"), [*_tool_request(first), StreamDone(stop_reason="length")],
+        [*_tool_request(last), StreamDone(stop_reason="length")], _final("unexpected"),
+    ])
+    events = _collect(session)
+    failed = events[-1]
+    assert isinstance(failed, TurnFailed) and failed.code == "model_response_truncated"
+    assert len(fake.requests) == 3 and fake.requests[-1]["history"][-1]["role"] == "tool"
+    assert [e.call_id for e in events if isinstance(e, ToolCallStarted)] == ["a"]
+    assert failed.files == (FileChange("one", "created"),)
+    assert not (tmp_path / "two").exists()
+    assert not session.conversation_history and "partial" not in repr(failed)
+
+
+@pytest.mark.parametrize("last_cut", [True, False])
+def test_limit_streak_and_partial_answer_survive_quota_recovery(tmp_path, monkeypatch, last_cut):
+    last = _cut_text("third") if last_cut else _final("complete")
+    session, fake, _ = _make_session(tmp_path, monkeypatch, [
+        _cut_text("one "), _cut_text("two "), _limited("budget"), last,
+    ])
+    saved = []
+    paused = _collect_visible(session.run_turn("task", "k", save_recovery=saved.append))
+    assert paused[-1].code == "model_quota_exhausted"
+    pending = agent_recovery.decode_pending(agent_recovery.encode_pending(saved[-1]))
+    events = _collect_visible(session.run_turn("task", "k", pending=pending))
+    assert fake.requests[2]["history"] == fake.requests[3]["history"]
+    assert len(fake.requests) == 4
+    if last_cut:
+        assert events[-1].code == "model_response_truncated"
+    else:
+        assert events[-1].reply == "one two complete"
+
+
+@pytest.mark.parametrize("raw", ["", '{"file_path":"bad","content":"fragment'])
+def test_chat_length_preserves_complete_sibling_and_rejects_cut_arguments(
+    tmp_path, monkeypatch, raw,
+):
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    calls = [
+        {"index": 0, "id": "a", "type": "function", "function": {
+            "name": "Write", "arguments": '{"file_path":"good","content":"ok"}',
+        }},
+        {"index": 1, "id": "b", "type": "function", "function": {
+            "name": "Write", "arguments": raw,
+        }},
+    ]
+    fake.responses = [
+        _openai_sse([{"choices": [{
+            "delta": {"content": "step", "tool_calls": calls}, "finish_reason": "length",
+        }]}]),
+        _openai_sse([{"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]}]),
+    ]
+    session = AgentSession(OPENAI_ENTRY, WorkspaceTools(tmp_path))
+    events = _collect(session)
+    assert events[-1].reply == "done" and (tmp_path / "good").read_text() == "ok"
+    assert not (tmp_path / "bad").exists()
+    assert [e.error_code for e in events if isinstance(e, ToolCallFinished)] == [
+        None, "tool_arguments_truncated",
+    ]
+    messages = _openai_json(fake.requests[1])["messages"]
+    assert [m["role"] for m in messages] == ["user", "assistant", "tool", "tool"]
+    assert messages[1]["content"] == "step"
+    assert messages[-1]["tool_call_id"] == "b"
+    assert "smaller tool calls" in messages[-1]["content"]
+    assert "fragment" not in str(messages)
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_anthropic_max_tokens_rejects_unclosed_or_invalid_arguments(
+    tmp_path, monkeypatch, closed,
+):
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    raw = '{"file_path":"bad","content":"partial"}'
+    frames = _anthropic_tool_call_frames("Write", raw[:-2] if closed else raw)
+    fake.responses = [
+        frames[:4 if closed else 3] + _anthropic_empty()[1:], _anthropic_text_frames(),
+    ]
+    session = AgentSession(ANTHROPIC_ENTRY, WorkspaceTools(tmp_path))
+    events = _collect(session)
+    assert events[-1].reply == "hi" and not (tmp_path / "bad").exists()
+    assert [e.error_code for e in events if isinstance(e, ToolCallFinished)] == [
+        "tool_arguments_truncated",
+    ]
+    result, = json.loads(fake.requests[1].content)["messages"][-1]["content"]
+    assert result["type"] == "tool_result" and result["is_error"]
+    assert "smaller tool calls" in result["content"]
 
 
 @pytest.mark.parametrize("recovers", [True, False])

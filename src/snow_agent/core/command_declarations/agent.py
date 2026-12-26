@@ -769,8 +769,8 @@ AGENT_RUN = _leaf(
         ),
         (
             "model_response_truncated",
-            "The output limit was reached without text or tool calls after two"
-            " continuations. Lower --reasoning or split the task.",
+            "Three consecutive responses reached the output limit. Lower --reasoning"
+            " or split the task. See details.stop_reason and details.output_tokens.",
         ),
         (
             "model_empty_response",

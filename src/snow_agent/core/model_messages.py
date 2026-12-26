@@ -85,11 +85,12 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class ToolCallInvalid:
-    """A tool call whose argument JSON did not parse; never executed."""
+    """A tool call with invalid or incomplete arguments. Never executed."""
 
     call_id: str
     name: str
     raw_args: str
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -133,6 +134,8 @@ class StreamDone:
             "stop_reason": reason,
             "output_tokens": self.usage.output_tokens if self.usage else None,
         }
+        if self.usage and self.usage.reasoning_tokens is not None:
+            fields["reasoning_tokens"] = self.usage.reasoning_tokens
         if self.status is not None:
             fields["status"] = (
                 self.status if self.status in ("completed", "incomplete") else "unknown"
