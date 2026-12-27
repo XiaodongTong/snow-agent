@@ -85,6 +85,7 @@ class _ChoiceCard(InlineCardScreen):
         # Prefilled text keeps its caret at the end (the suggested plan path is
         # adopted or edited); select-on-focus would make typing replace it.
         self._field = Input(id="choice-field", classes="card-field", select_on_focus=False)
+        self._field.cursor_blink = False
         self._hint = Static("", id="choice-hint", classes="card-hint", markup=False)
         with Vertical(classes="inline-card"):
             with Horizontal(classes="card-header"):

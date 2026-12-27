@@ -570,6 +570,18 @@ def test_setup_wizard_field_validation_focuses_offender(tmp_path: Path) -> None:
             await wait_for_stage(app, pilot, "#custom-id")
             custom_id = app.query_one("#custom-id", Input)
             assert custom_id.has_focus
+            assert custom_id.cursor_blink is False
+            assert "custom name" in custom_id.placeholder.lower()
+            assert custom_id.region.height == 2
+            assert custom_id.styles.border.top[0] == ""
+            assert custom_id.styles.border.bottom[0] == "solid"
+            labels = [str(w.content) for w in app.query("#setup-body .field-label")]
+            assert any("Provider name (ID)" in text for text in labels)
+            assert "Protocol" in labels
+            protocol_current = app.query_one("#custom-protocol SelectCurrent")
+            assert protocol_current.styles.border.top[0] == ""
+            assert protocol_current.styles.border.bottom[0] == "solid"
+            assert protocol_current.styles.border.bottom[1] != custom_id.styles.border.bottom[1]
             # enter with an empty id: the error names the field and keeps it
             await pilot.press("enter")
             await pilot.pause()

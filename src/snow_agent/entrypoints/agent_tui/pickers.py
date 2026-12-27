@@ -84,7 +84,7 @@ class _ModelScreen(InlineCardScreen):
         border-bottom: solid $border-blurred;
     }
     .model-page .card-field {
-        margin: 0 0 1 0;
+        margin: 0;
     }
     .model-page PickerList {
         height: 1fr;
@@ -463,7 +463,9 @@ class HistorySearchScreen(InlineCardScreen):
             with Horizontal(classes="card-header"):
                 yield Static("Input history", classes="card-title", markup=False)
                 yield status
-            yield Input(placeholder="Search…", id="history-query", classes="card-field")
+            query = Input(placeholder="Search…", id="history-query", classes="card-field")
+            query.cursor_blink = False
+            yield query
             yield PickerList(id="history-options", counter=status, noun="matches")
             yield Static(
                 "↑/↓ select · enter restore · esc cancel", classes="card-hint", markup=False

@@ -15,6 +15,7 @@ from textual.widgets import Static
 
 from ...core.agent_models import ModelEntry
 from .decision_setup import DecisionOutcome, DecisionSetupFlow, _default_decision_catalog_loader
+from .inline_card import inline_input_css
 from .presentation import heading, muted
 from .provider_setup import (
     ProviderSetupFlow,
@@ -65,15 +66,26 @@ def _setup_flow_css(host: str) -> str:
         color: $warning;
         display: none;
     }}
-    {host} Input {{
-        border: none;
-        background: $panel;
-        padding: 0 1;
-        height: 1;
+    .field-label {{
         margin-top: 1;
     }}
+    {inline_input_css(f"{host} Input", margin="1 0 0 0")}
+    {host} #custom-id {{
+        margin-top: 0;
+    }}
     {host} Select {{
-        margin-top: 1;
+        margin-top: 0;
+    }}
+    {host} Select SelectCurrent {{
+        border: none;
+        border-bottom: solid $border-blurred;
+        background: transparent;
+        padding: 0;
+        height: 2;
+    }}
+    {host} Select:focus SelectCurrent,
+    {host} Select SelectCurrent:focus {{
+        border-bottom: solid $accent;
     }}
     {host} Button {{
         margin-top: 1;
@@ -139,10 +151,6 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | DecisionOut
     ProviderSetupScreen #setup-body PickerList {
         height: 1fr;
         min-height: 1;
-    }
-    ProviderSetupScreen Input {
-        background: transparent;
-        padding: 0;
     }
     #search-key-status, #decision-status {
         color: $error;

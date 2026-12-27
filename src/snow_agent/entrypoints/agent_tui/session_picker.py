@@ -14,7 +14,7 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Input, Static
 
-from .inline_card import InlineCardScreen
+from .inline_card import InlineCardScreen, inline_input_css
 from .palette import SNOW_COLORS
 from .presentation import fitted_row, heading, muted
 from .status import SPINNER_FRAMES, STATUS_TICK_SECONDS
@@ -110,12 +110,6 @@ class SessionPickerScreen(ModalScreen[str | None]):
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
-    #session-picker-search {
-        border: none;
-        background: transparent;
-        padding: 0;
-        height: 1;
-    }
     #session-picker-options {
         height: 1fr;
         text-wrap: nowrap;
@@ -127,7 +121,7 @@ class SessionPickerScreen(ModalScreen[str | None]):
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
-    """
+    """ + inline_input_css("#session-picker-search")
 
     BINDINGS = [
         Binding("escape", "cancel", "Cancel"),

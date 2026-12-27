@@ -15,6 +15,33 @@ from textual.widgets.option_list import Option
 
 from .presentation import fitted_row, heading
 
+def inline_input_css(selector: str, *, margin: str = "0") -> str:
+    """Restrained underline input style shared by inline pickers and setup forms."""
+    return f"""
+{selector} {{
+    border: none;
+    border-bottom: solid $border-blurred;
+    background: transparent;
+    color: $foreground;
+    padding: 0;
+    height: 2;
+    margin: {margin};
+}}
+{selector}:focus {{
+    border-bottom: solid $accent;
+    background-tint: transparent;
+}}
+{selector}:focus > .input--placeholder {{
+    color: $text-muted;
+}}
+{selector}:focus > .input--cursor {{
+    color: $accent;
+    background: ansi_black;
+    text-style: reverse;
+}}
+"""
+
+
 CARD_CSS = """
 Screen.inline-modal {
     height: auto;
@@ -51,14 +78,7 @@ Screen.inline-modal {
     height: auto;
     color: $text-muted;
 }
-.card-field {
-    border: none;
-    background: transparent;
-    padding: 0;
-    height: 1;
-    margin: 1 0;
-}
-"""
+""" + inline_input_css(".card-field", margin="1 0 0 0")
 
 
 class InlineCardScreen(ModalScreen[Any]):

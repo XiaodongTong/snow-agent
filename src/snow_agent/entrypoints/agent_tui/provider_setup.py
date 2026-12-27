@@ -463,14 +463,16 @@ class ProviderSetupFlow(Vertical):
         body.remove_children()
         title = "Select a model provider"
         body.mount(Static(title, classes="stage-title", markup=False))
-        body.mount(
-            Input(placeholder="Filter providers…", id="provider-filter", value=self._provider_query)
+        filter_input = Input(
+            placeholder="Filter providers…", id="provider-filter", value=self._provider_query
         )
+        filter_input.cursor_blink = False
+        body.mount(filter_input)
         status = Static("", id="provider-status", classes="hint", markup=False)
         option_list = PickerList(id="provider-list", counter=status, noun="providers")
         body.mount(option_list, status)
         self._rebuild_provider_options(self._provider_query)
-        self._focus_stage(self.query_one("#provider-filter", Input))
+        self._focus_stage(filter_input)
 
     @staticmethod
     def _custom_matches(needle: str) -> bool:
@@ -613,23 +615,30 @@ class ProviderSetupFlow(Vertical):
         draft = self._provider_draft()
         body.mount(Static("Custom endpoint", classes="stage-title"))
         body.mount(
-            Input(
-                placeholder="provider id, e.g. my-vllm",
-                id="custom-id",
-                value=draft.get("custom_id", ""),
+            Static(
+                "Provider name (ID) · a-z 0-9 . _ -",
+                classes="hint field-label",
+                markup=False,
             )
         )
-        body.mount(
-            Select(
-                [("openai", "openai"), ("anthropic", "anthropic")],
-                value=draft.get("protocol", "openai"),
-                allow_blank=False,
-                id="custom-protocol",
-            )
+        custom_id = Input(
+            placeholder="Type a custom name, e.g. my-vllm",
+            id="custom-id",
+            value=draft.get("custom_id", ""),
         )
+        custom_id.cursor_blink = False
+        body.mount(custom_id)
+        body.mount(Static("Protocol", classes="hint field-label", markup=False))
+        protocol = Select(
+            [("openai", "openai"), ("anthropic", "anthropic")],
+            value=draft.get("protocol", "openai"),
+            allow_blank=False,
+            id="custom-protocol",
+        )
+        body.mount(protocol)
         if not self._in_chat:
             body.mount(Button("Continue", id="custom-next", variant="primary"))
-        self._focus_stage(self.query_one("#custom-id", Input))
+        self._focus_stage(custom_id)
 
     def _submit_custom_endpoint(self) -> None:
         provider_id = self._input_value("custom-id")
@@ -675,8 +684,10 @@ class ProviderSetupFlow(Vertical):
                 )
             )
             base_prefill = draft.get("base_url", "") or provider.api_base
-        body.mount(Input(value=base_prefill, placeholder="https://…/v1", id="base-url"))
-        self._focus_stage(self.query_one("#base-url", Input))
+        base_url = Input(value=base_prefill, placeholder="https://…/v1", id="base-url")
+        base_url.cursor_blink = False
+        body.mount(base_url)
+        self._focus_stage(base_url)
 
     def _submit_base_url(self) -> None:
         base_url = self._input_value("base-url")
