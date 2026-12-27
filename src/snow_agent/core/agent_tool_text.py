@@ -169,14 +169,17 @@ def _bash(data: dict[str, Any]) -> str:
             text += f"Exit code: {exit_code}{why}"
         if data.get("timed_out"):
             text += "\nCommand timed out and was terminated."
-    # Only a note about lost output says something the text itself cannot;
-    # the other notes (exit code, timeout, hand-off) repeat the lines above.
-    lost = [
-        f"({sentence.strip().rstrip('.')})"
-        for sentence in str(data.get("note") or "").split(". ")
-        if "skipped" in sentence or "clipped" in sentence
-    ]
-    return "\n".join([text, *lost])
+    # A finished shell can leave children behind even on exit code zero.
+    # Keep its diagnostics. Hand-off and timeout already have their own text.
+    notes = []
+    for sentence in str(data.get("note") or "").split(". "):
+        if not sentence or sentence.startswith("A negative exit_code"):
+            continue
+        if data.get("backgrounded") or data.get("timed_out"):
+            if "skipped" not in sentence and "clipped" not in sentence:
+                continue
+        notes.append(f"({sentence.strip().rstrip('.')})")
+    return "\n".join([text, *notes])
 
 
 def _webfetch(data: dict[str, Any]) -> str:

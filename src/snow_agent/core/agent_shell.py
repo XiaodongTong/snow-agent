@@ -13,13 +13,10 @@ original fds stay owned by the ``Popen`` io wrappers and are closed
 exactly once by the worker thread when the call ends - even if a reader
 thread is still alive, it holds only its copy.
 
-Invariant: nothing started by the call outlives the call. On every exit
-mode - normal exit, timeout, interrupt - the whole process group gets
-SIGTERM, then SIGKILL after a short grace, and members that survive the
-main process (background children left behind by a finished command) are
-terminated the same way right after it exits, so ``sleep 300 & echo
-started`` returns immediately and leaves no ``sleep`` behind. An
-already-empty group returns without any delay. Known limitation: a process
+On completion, foreground and background commands clean up their process
+group with SIGTERM, then SIGKILL after a short grace. If the shell exits
+leaving children in the group, the final result reports the cleanup.
+An already-empty group returns without any delay. Known limitation: a process
 that escaped the group with ``setsid`` cannot be killed this way; if it
 still holds an output pipe, the drains stop via their stop flag and the
 call still returns bounded.
@@ -132,6 +129,13 @@ _BUDGET_MARK = "\n[... output truncated to fit the result budget ...]\n"
 #: it off; long enough for a command that fails at once to report its exit.
 BACKGROUND_HANDOFF_SECONDS = 1
 
+_PROCESS_GROUP_HELP = (
+    " When the shell exits, remaining children in its process group are terminated,"
+    " even with nohup or &. For managed background work, run the program directly"
+    " with background: true and no trailing &. A process detached with setsid is"
+    " outside Snow's process group and must be managed separately."
+)
+
 BASH_SCHEMA: dict[str, Any] = {
     "type": "function",
     "name": "Bash",
@@ -142,6 +146,7 @@ BASH_SCHEMA: dict[str, Any] = {
         " Commands still running at timeout continue in the background."
         " Snow automatically notifies you of the final result without polling."
         " The 24-hour runtime limit includes foreground and background time."
+        + _PROCESS_GROUP_HELP
     ),
     "parameters": {
         "type": "object",
@@ -217,6 +222,7 @@ class RunBashLimits:
             " stderr and exit code. Large outputs keep the head and tail. Commands"
             " still running after the foreground wait continue in the background."
             " Snow waits for results automatically. Use TaskStop for unneeded commands."
+            + _PROCESS_GROUP_HELP
         )
         properties = schema["parameters"]["properties"]
         properties["timeout"]["description"] = (
@@ -543,33 +549,41 @@ class BashTool:
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             proc.wait(timeout=_TERM_GRACE_SECONDS)
 
-    def _terminate_survivors(self, proc: subprocess.Popen[bytes]) -> None:
-        """Kill process-group members that survived the finished command.
-
-        Nothing started by a Bash call outlives the call: after the main
-        process exited - normally, on timeout or via interrupt - leftover
-        group members (background children) get SIGTERM, a short grace,
-        then SIGKILL. An already-empty group returns without any delay.
-        """
+    def _terminate_survivors(self, proc: subprocess.Popen[bytes]) -> str | None:
+        """Report only signals actually sent and distinguish unconfirmed cleanup."""
         try:
             os.killpg(proc.pid, 0)
         except OSError:
-            return
-        self._terminate_group(proc)
-        for _attempt in range(20):
-            try:
-                os.killpg(proc.pid, 0)
-            except OSError:
-                return
-            time.sleep(_POLL_SECONDS)
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        for _attempt in range(20):
-            try:
-                os.killpg(proc.pid, 0)
-            except OSError:
-                return
-            time.sleep(_POLL_SECONDS)
+            return None
+        sent: list[str] = []
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, sig)
+                sent.append(sig.name)
+            signals = f" ({', then '.join(sent)})" if sent else ""
+            unconfirmed = (
+                "Snow could not confirm termination of the shell's remaining"
+                f" child processes{signals}."
+            )
+            for remaining in reversed(range(20)):
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    if not sent:  # The group disappeared before we could signal it.
+                        return None
+                    return (
+                        "Snow terminated remaining child processes in the shell's"
+                        f" process group on exit{signals}."
+                    )
+                except PermissionError:
+                    # macOS can return EPERM while the signalled group is exiting.
+                    # Retry the probe within the existing grace period.
+                    if not sent or not remaining:
+                        return unconfirmed
+                except OSError:
+                    return unconfirmed
+                time.sleep(_POLL_SECONDS)
+        return unconfirmed
 
     def _reap_child(self, proc: subprocess.Popen[bytes]) -> None:
         """Boundedly reap the direct child so ``exit_code`` is always set."""
@@ -765,10 +779,7 @@ class BashTool:
                         from_handoff=background_timeout is not None,
                         turn_token=turn_token,
                     )
-        # Nothing started by this call outlives it: terminate whatever is
-        # still in the group, reap the child, then give the drains a short
-        # bounded window to see EOF.
-        self._terminate_survivors(proc)
+        cleanup_note = self._terminate_survivors(proc)
         self._reap_child(proc)
         for reader in readers:
             reader.join(timeout=_READER_JOIN_SECONDS)
@@ -784,6 +795,8 @@ class BashTool:
         for stream in (proc.stdout, proc.stderr):
             with contextlib.suppress(OSError):
                 stream.close()
+        with self._lock:
+            interrupted = self._interrupted
         return self._envelope(
             proc,
             out_buffer,
@@ -791,6 +804,7 @@ class BashTool:
             timed_out,
             effective_timeout,
             hard_limit=hard_limit,
+            cleanup_note=None if interrupted else cleanup_note,
         )
 
     def _handoff_to_background(
@@ -914,6 +928,7 @@ class BashTool:
         *,
         hard_limit: bool = False,
         include_exit: bool = True,
+        cleanup_note: str | None = None,
     ) -> dict[str, Any]:
         """Build the bounded result ``data`` for a finished (or live) command."""
         out_head, out_tail, out_skipped = out_buffer.snapshot()
@@ -941,14 +956,6 @@ class BashTool:
                 f" buffer; {err.skipped} middle bytes were skipped and are"
                 " marked in the text."
             )
-        clipped = _fit_envelope(data, out, err)
-        if clipped:
-            data["truncated"] = True
-            notes.append(
-                "Output exceeded the"
-                f" {MAX_BASH_ENVELOPE_BYTES}-byte result-envelope budget and"
-                " was clipped."
-            )
         if include_exit and timed_out:
             if hard_limit:
                 notes.append(
@@ -962,6 +969,8 @@ class BashTool:
                     " process group was terminated (SIGTERM, then SIGKILL for"
                     " survivors)."
                 )
+        elif cleanup_note:
+            notes.append(cleanup_note)
         exit_code = proc.returncode
         if include_exit and isinstance(exit_code, int) and exit_code < 0:
             notes.append(
@@ -969,5 +978,13 @@ class BashTool:
                 f" signal N (here {-exit_code})."
             )
         if notes:
+            data["note"] = " ".join(notes)
+        if _fit_envelope(data, out, err):
+            data["truncated"] = True
+            notes.append(
+                "Output exceeded the"
+                f" {MAX_BASH_ENVELOPE_BYTES}-byte result-envelope budget and"
+                " was clipped."
+            )
             data["note"] = " ".join(notes)
         return data

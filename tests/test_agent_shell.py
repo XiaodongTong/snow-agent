@@ -20,6 +20,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -41,7 +42,8 @@ from snow_agent.core.agent_shell import (
     _StreamBuffer,
     _StreamText,
 )
-from snow_agent.core.agent_tool_results import serialized_bytes
+from snow_agent.core.agent_tool_results import result_json, serialized_bytes
+from snow_agent.core.agent_tool_text import tool_result_text
 from snow_agent.core.agent_tools import WorkspaceTools
 
 #: The agent loop replaces oversized tool results wholesale above this bound.
@@ -151,6 +153,11 @@ def test_bash_defaults_and_schema_teach_background_handoff() -> None:
     assert "notifies" in desc or "notify" in desc
     assert "poll" in desc
     assert "24-hour" in desc or "24 hour" in desc
+    for schema in (BASH_SCHEMA, RunBashLimits.from_env().schema()):
+        help_text = schema["description"]
+        assert "process group" in help_text and "terminated" in help_text
+        assert "nohup" in help_text and "setsid" in help_text
+        assert "background: true" in help_text and "no trailing &" in help_text
 
 
 def test_bash_exceeding_foreground_wait_hands_off_to_background(workspace: Path) -> None:
@@ -340,6 +347,7 @@ def test_bash_hard_timeout_kills_process_group_and_notifies(
         assert notif.timed_out is True
         assert isinstance(notif.exit_code, int) and notif.exit_code < 0
         assert notif.note and "hard runtime limit" in notif.note
+        assert "remaining child processes" not in notif.note
         _assert_pid_gone(child_pid)
     finally:
         tools.close()
@@ -586,7 +594,7 @@ def test_bash_dup_failure_fails_io_error_and_cleans_up(
     assert proc.stderr.closed
 
 
-# ---- nothing outlives the call -------------------------------------------------------
+# ---- process group cleanup ----------------------------------------------------------
 
 
 def test_bash_background_child_does_not_outlive_call(workspace: Path) -> None:
@@ -597,7 +605,10 @@ def test_bash_background_child_does_not_outlive_call(workspace: Path) -> None:
     )
     elapsed = time.monotonic() - started
     data = ok(result)
-    assert data == {
+    assert "terminated remaining child processes" in data["note"]
+    assert "SIGTERM" in data["note"]
+    assert data["note"].rstrip(".") in tool_result_text("Bash", result_json(result))
+    assert {key: value for key, value in data.items() if key != "note"} == {
         "exit_code": 0,
         "stdout": "started\n",
         "stderr": "",
@@ -608,6 +619,57 @@ def test_bash_background_child_does_not_outlive_call(workspace: Path) -> None:
     _assert_pid_gone(int((workspace / "child.pid").read_text()))
 
 
+def test_nohup_cleanup_reaches_model_with_clipped_output_and_nonzero_exit(workspace: Path) -> None:
+    tools = make_tools(workspace)
+    # Even the note must fit the budget when the output alone almost fills it.
+    command = (
+        "nohup sleep 30 > child.log 2>&1 & echo $! > child.pid; "
+        f"printf '%{MAX_BASH_ENVELOPE_BYTES - 160}s' x; echo started; exit 1"
+    )
+    result = tools.execute("Bash", {"command": command, "background": True})
+    data = ok(result)
+    assert data["exit_code"] == 1 and data["truncated"]
+    assert serialized_bytes(result) <= MAX_BASH_ENVELOPE_BYTES
+    text = tool_result_text("Bash", result_json(result))
+    assert "started" in text and "Exit code: 1" in text
+    assert "clipped" in text and "terminated remaining child processes" in text
+    _assert_pid_gone(int((workspace / "child.pid").read_text()))
+
+
+def test_waited_child_needs_no_cleanup_note(workspace: Path) -> None:
+    result = make_tools(workspace).execute("Bash", {"command": "echo hi & wait"})
+    assert ok(result)["stdout"] == "hi\n"
+    assert "note" not in ok(result)
+
+
+def test_cleanup_reports_escalation_for_child_ignoring_sigterm(workspace: Path) -> None:
+    command = (
+        "(trap '' TERM; touch ready; exec sleep 30) & echo $! > child.pid; "
+        "while [ ! -f ready ]; do sleep 0.02; done"
+    )
+    data = ok(make_tools(workspace).execute("Bash", {"command": command}))
+    assert "SIGTERM, then SIGKILL" in data["note"]
+    _assert_pid_gone(int((workspace / "child.pid").read_text()))
+
+
+def test_cleanup_rechecks_transient_permission_error_after_signal(workspace, monkeypatch):
+    bash = BashTool(workspace)
+    proc = Mock(pid=123)
+    killpg = Mock(side_effect=[None, None, PermissionError(), ProcessLookupError()])
+    monkeypatch.setattr(agent_shell.os, "killpg", killpg)
+    note = bash._terminate_survivors(proc)
+    assert note and "terminated" in note and "SIGTERM" in note
+    assert [call.args[1] for call in killpg.call_args_list] == [0, signal.SIGTERM, 0, 0]
+
+    # The child exited by itself between the initial probe and SIGTERM.
+    killpg.side_effect = [None, ProcessLookupError(), ProcessLookupError()]
+    assert bash._terminate_survivors(proc) is None
+
+    killpg.side_effect = [None, None, OSError()]
+    note = bash._terminate_survivors(proc)
+    assert note and "could not confirm" in note and "SIGTERM" in note
+
+
 def test_bash_setsid_escapee_holding_pipe_returns_bounded(workspace: Path) -> None:
     """A setsid-escaped process holding the pipe cannot be killed, but the
     call still returns bounded instead of blocking on its pipes."""
@@ -615,9 +677,12 @@ def test_bash_setsid_escapee_holding_pipe_returns_bounded(workspace: Path) -> No
     escapee = (
         'python3 -c "import os, signal, time;'
         " signal.signal(signal.SIGTERM, signal.SIG_IGN); os.setsid();"
-        ' time.sleep(20)"'
+        " open('ready', 'w').close(); time.sleep(20)\""
     )
-    command = f"{escapee} & echo $! > child.pid; echo started"
+    command = (
+        f"{escapee} & echo $! > child.pid; "
+        "while [ ! -f ready ]; do sleep 0.02; done; echo started"
+    )
     started = time.monotonic()
     result = tools.execute("Bash", {"command": command, "timeout": 10})
     elapsed = time.monotonic() - started
@@ -630,6 +695,7 @@ def test_bash_setsid_escapee_holding_pipe_returns_bounded(workspace: Path) -> No
     with contextlib.suppress(ProcessLookupError):  # cleanup the survivor
         os.kill(pid, signal.SIGKILL)
     _assert_pid_gone(pid)
+    assert "note" not in data
 
 
 def test_bash_non_utf8_output_is_replaced_not_fatal(workspace: Path) -> None:
@@ -660,6 +726,7 @@ def test_bash_interrupt_stops_command_and_children(workspace: Path) -> None:
     data = ok(outcome["result"])
     assert data["timed_out"] is False
     assert data["exit_code"] < 0
+    assert "remaining child processes" not in data["note"]
     _assert_pid_gone(int((workspace / "self.pid").read_text()))
     _assert_pid_gone(int((workspace / "child.pid").read_text()))
 

@@ -307,7 +307,7 @@ class _RunningCommand:
         from_handoff: bool = False,
         owner_turn_token: object | None,
         build_envelope: Callable[..., dict[str, Any]],
-        terminate_survivors: Callable[[subprocess.Popen[bytes]], None],
+        terminate_survivors: Callable[[subprocess.Popen[bytes]], str | None],
         reap_child: Callable[[subprocess.Popen[bytes]], None],
     ) -> None:
         self.command_id = command_id
@@ -425,7 +425,7 @@ class BackgroundCommandManager:
         from_handoff: bool = False,
         owner_turn_token: object | None,
         build_envelope: Callable[..., dict[str, Any]],
-        terminate_survivors: Callable[[subprocess.Popen[bytes]], None],
+        terminate_survivors: Callable[[subprocess.Popen[bytes]], str | None],
         reap_child: Callable[[subprocess.Popen[bytes]], None],
     ) -> BackgroundCommandInfo:
         """Adopt a running process group that exceeded its foreground wait."""
@@ -481,7 +481,7 @@ class BackgroundCommandManager:
                 except subprocess.TimeoutExpired:
                     continue
         finally:
-            entry.terminate_survivors(proc)
+            cleanup_note = entry.terminate_survivors(proc)
             entry.reap_child(proc)
             for reader in entry.readers:
                 reader.join(timeout=_READER_JOIN_SECONDS)
@@ -493,9 +493,11 @@ class BackgroundCommandManager:
                 if stream is not None:
                     with contextlib.suppress(OSError):
                         stream.close()
-            self._finalize(entry, timed_out=timed_out)
+            self._finalize(entry, timed_out=timed_out, cleanup_note=cleanup_note)
 
-    def _finalize(self, entry: _RunningCommand, *, timed_out: bool) -> None:
+    def _finalize(
+        self, entry: _RunningCommand, *, timed_out: bool, cleanup_note: str | None
+    ) -> None:
         ended_at = time.monotonic()
         duration_ms = max(0, int((ended_at - entry.started_at) * 1000))
         with self._lock:
@@ -509,6 +511,7 @@ class BackgroundCommandManager:
                 timed_out=effective_timed_out,
                 timeout=entry.hard_timeout_seconds,
                 hard_limit=True,
+                cleanup_note=cleanup_note if terminate_reason is None else None,
             )
             note_parts: list[str] = []
             if effective_timed_out and entry.from_handoff:

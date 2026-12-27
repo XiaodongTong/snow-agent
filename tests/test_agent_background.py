@@ -516,7 +516,9 @@ models:
         call_id="c_run_bg",
         name="Bash",
         arguments={
-            "command": "echo $$ > run.pid; sleep 1.4; echo ready > late.txt; echo run-bg-ok",
+            "command": (
+                "echo $$ > run.pid; sleep 1.4; sleep 30 & echo $! > late.txt; echo run-bg-ok"
+            ),
             "timeout": 1,
         },
     )
@@ -547,6 +549,8 @@ models:
         p.text for m in adapter.requests[2] for p in m.parts if isinstance(p, TextPart)
     )
     assert "run-bg-ok" in third_req
+    assert third_req.count("terminated remaining child processes") == 1
+    _assert_pid_gone(int((ws / "late.txt").read_text()))
     _assert_pid_gone(int((ws / "run.pid").read_text().strip()))
 
 
