@@ -25,6 +25,7 @@ from ...core.agent_usage import resolve_context_windows
 from ...core.errors import SnowError
 from .commands import CHAT_COMMANDS, KEY_HELP
 from .inline_card import CARD_CSS, InlineCardScreen, PickerList, PickerOption
+from .palette import SNOW_COLORS
 from .presentation import SEPARATOR, heading, model_name, muted
 
 #: Thinking-picker cancellation: ``None`` cannot separate "confirmed the
@@ -123,15 +124,20 @@ def _tab_labels(labels: list[str], active: int, width: int) -> Text:
     return line
 
 
+class _ModelFilter(Input):
+    def check_consume_key(self, key: str, character: str | None) -> bool:
+        # Let the picker handle a typed star, without changing paste handling.
+        return character != "*" and super().check_consume_key(key, character)
+
+
 class ModelPickerScreen(_ModelScreen):
-    """Browse frequent models and provider tabs with the filter always focused."""
+    """Browse frequent models and provider tabs with a searchable list."""
 
     BINDINGS = [
         Binding("escape", "cancel", "Cancel"),
-        Binding("tab", "switch_tab(1)", "Next tab", priority=True),
-        Binding("shift+tab", "switch_tab(-1)", "Previous tab", priority=True),
-        Binding("right", "pin(True)", "Pin", priority=True),
-        Binding("left", "pin(False)", "Unpin", priority=True),
+        Binding("right", "switch_tab(1)", "Next tab", priority=True),
+        Binding("left", "switch_tab(-1)", "Previous tab", priority=True),
+        Binding("ctrl+f,asterisk", "toggle_star", "Toggle favorite", priority=True),
     ]
 
     def __init__(
@@ -176,7 +182,8 @@ class ModelPickerScreen(_ModelScreen):
                 yield Static("Select model", classes="card-title", markup=False)
                 yield status
             yield Static("", id="model-tabs", markup=False)
-            search = Input(
+            search = _ModelFilter(
+                select_on_focus=False,
                 placeholder="Search all providers by name or ID…",
                 id="picker-search",
                 classes="card-field",
@@ -200,6 +207,11 @@ class ModelPickerScreen(_ModelScreen):
         self.query_one("#model-tabs", Static).update(
             _tab_labels(self._labels, self._active, self.app.size.width - 2)
         )
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "switch_tab":
+            return not self._editing_filter
+        return super().check_action(action, parameters)
 
     def action_switch_tab(self, delta: int) -> None:
         self._cancel_exit_window()
@@ -229,7 +241,9 @@ class ModelPickerScreen(_ModelScreen):
         ]
 
     def _pin_marker(self, model_id: str) -> Text | None:
-        return heading(" ⬆︎") if model_id in self._favorites.pinned else None
+        if model_id in self._favorites.pinned:
+            return Text(" ★", style=f"not bold {SNOW_COLORS['favorite']}")
+        return None
 
     def _populate(self, query: str, preferred: str | None = None) -> None:
         option_list = self.query_one("#model-picker-options", PickerList)
@@ -290,28 +304,34 @@ class ModelPickerScreen(_ModelScreen):
     def on_option_list_option_highlighted(self) -> None:
         self._update_hint()
 
+    @property
+    def _editing_filter(self) -> bool:
+        return isinstance(self.focused, Input) and bool(self.focused.value)
+
+    def on_descendant_focus(self) -> None:
+        self._update_hint()
+
     def _update_hint(self, message: str = "") -> None:
         model_id = self._selected_id()
-        items = ["tab switch"]
+        items = ["tab list" if self._editing_filter else "←/→ switch"]
         if message:
             items.append(message)
         elif model_id in self._favorites.pinned:
-            items.append("← unpin")
-        elif self._active and model_id:
+            items.append("ctrl+f / * unstar")
+        elif model_id and model_id != FOLLOW_CHAT_ID:
             if len(self._favorites.pinned) >= FREQUENT_MODEL_LIMIT:
-                items.append(f"{FREQUENT_MODEL_LIMIT} pinned · unpin one first")
+                items.append(f"{FREQUENT_MODEL_LIMIT} starred · unstar one first")
             else:
-                items.append("→ pin")
+                items.append("ctrl+f / * star")
         items.extend(["↑/↓ select", "enter confirm", "esc cancel"])
         self.query_one("#model-hint", Static).update(SEPARATOR.join(items))
 
-    def action_pin(self, pinned: bool) -> None:
+    def action_toggle_star(self) -> None:
         self._cancel_exit_window()
         model_id = self._selected_id()
-        if not model_id or model_id == FOLLOW_CHAT_ID or (pinned and not self._active):
+        if not model_id or model_id == FOLLOW_CHAT_ID:
             return
-        if pinned == (model_id in self._favorites.pinned):
-            return
+        pinned = model_id not in self._favorites.pinned
         try:
             pins = self._set_pin(model_id, pinned)
         except SnowError as err:

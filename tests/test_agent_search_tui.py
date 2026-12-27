@@ -82,7 +82,7 @@ async def open_search(app: Any, pilot: Any, *keys: str) -> None:
     await pilot.pause()
     await pilot.press("enter")
     await wait_until(lambda: bool(screen_query(app, "#provider-list")), pilot)
-    await pilot.press("tab")
+    await pilot.press("right")
     assert "[Web Search]" in str(app.screen.query_one("#connect-tabs", Static).content)
     assert app.screen.focused.id == "search-provider-options"
     if keys:
@@ -473,12 +473,16 @@ def test_tabs_keep_independent_drafts_and_focus_across_resize(tmp_path: Path) ->
             await open_search(app, pilot, "down", "enter")
             await type_text(pilot, "masked-draft")
             await pilot.press("shift+tab")
+            assert app.screen.focused.id == "connect-tabs"
+            await pilot.press("left")
             assert app.screen.focused.id == "provider-filter"
             await type_text(pilot, "kimi")
+            await pilot.press("left")
+            assert app.screen.focused.cursor_position == 3
             await pilot.press("down")
             options = app.screen.query_one("#provider-list", OptionList)
             selected = options.highlighted
-            await pilot.press("tab")
+            await pilot.press("tab", "right")
             await pilot.resize_terminal(40, 14)
             await pilot.pause()
             assert app.screen.outer_size == app.size
@@ -491,7 +495,7 @@ def test_tabs_keep_independent_drafts_and_focus_across_resize(tmp_path: Path) ->
             assert key_input(app).region.bottom <= app.size.height
             await pilot.press("escape")
             assert app.screen.focused.highlighted == 1
-            await pilot.press("shift+tab")
+            await pilot.press("left")
             assert app.screen.focused.value == "kimi"
             assert options.highlighted == selected
             await pilot.press("escape")

@@ -670,7 +670,7 @@ def test_model_buddy_sets_then_reverts_the_buddy_model(tmp_path, snow_config):
             assert picker.get_option_at_index(picker.highlighted).id == FOLLOW_CHAT_ID
 
             # Another model is confirmed through the thinking page on its starting level.
-            await pilot.press("tab", "tab")
+            await pilot.press("right", "right")
             assert [option.id for option in picker.options] == [second.id]
             assert "Current" not in str(picker.options[0].prompt)
             await pick_highlighted(pilot, picker)
@@ -781,7 +781,7 @@ def test_model_buddy_asks_for_the_name_with_several_buddies(tmp_path, snow_confi
             await pilot.press("enter")
             await wait_until(lambda: bool(screen_query(app, "#model-picker-options")), pilot)
             assert not screen_query(app, "#buddy-picker-options")
-            await pilot.press("tab", "tab", "enter")
+            await pilot.press("right", "right", "enter")
             thinking = app.screen.query_one("#thinking-picker-options", OptionList)
             await focus_and_enter(pilot, thinking)
             await wait_until(

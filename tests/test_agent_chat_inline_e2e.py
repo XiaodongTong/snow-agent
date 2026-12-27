@@ -777,14 +777,18 @@ providers:
         )
         # Switch to the second provider, pin, then select from Favorites.
         settled = len(_plain(cli))
-        _press(cli, "\t", "\t", gap=0.2)
+        _press(cli, "\x1b[C", "\x1b[C", gap=0.2)
         _wait_plain_after(cli, "[other]", settled)
         _wait_plain_after(cli, "❯ second-model", settled)
+        _press(cli, "\x06", gap=0.2)
+        settled = _wait_plain_after(cli, "ctrl+f / * unstar", settled)
+        _press(cli, "*", gap=0.2)
+        settled = _wait_plain_after(cli, "ctrl+f / * star", settled)
+        _press(cli, "*", gap=0.2)
+        settled = _wait_plain_after(cli, "ctrl+f / * unstar", settled)
         _press(cli, "\x1b[C", gap=0.2)
-        settled = _wait_plain_after(cli, "← unpin", settled)
-        _press(cli, "\t", gap=0.2)
         settled = _wait_plain_after(cli, "[Favorites]", settled)
-        _wait_plain_after(cli, "❯ second-model ⬆︎", settled)
+        _wait_plain_after(cli, "❯ second-model ★", settled)
         _press(cli, "\r", gap=0.4)
         _wait_plain_after(cli, "Thinking intensity", settled)
         settled = len(_plain(cli))
@@ -1957,23 +1961,24 @@ def test_inline_resume_uses_viewport_and_pages_with_terminal_arrows(tmp_path: Pa
         viewport = vt.viewport_lines()
         assert viewport[0].startswith(" Resume session")
         assert "←/→ page" in viewport[-1]
-        assert "Saved conversation 05" in viewport[-2]
+        assert "Saved conversation 06" in viewport[-2]
         assert all("s-0000" not in line and "Message Snow" not in line for line in viewport)
 
         _press(cli, "\x1b[C")
-        cursor = _wait_vt(cli, vt, cursor, lambda: "14/17 · page 2/2" in vt.viewport_lines()[0])
-        assert "❯   Saved conversation 04" in vt.viewport_lines()[2]
+        cursor = _wait_vt(cli, vt, cursor, lambda: "13/17 · page 2/2" in vt.viewport_lines()[0])
+        assert "❯   Saved conversation 05" in vt.viewport_lines()[3]
         _press(cli, "\x1b[A")
-        cursor = _wait_vt(cli, vt, cursor, lambda: "13/17 · page 1/2" in vt.viewport_lines()[0])
+        cursor = _wait_vt(cli, vt, cursor, lambda: "12/17 · page 1/2" in vt.viewport_lines()[0])
+        assert "❯   Saved conversation 06" in vt.viewport_lines()[-2]
         _press(cli, "\x1b[B")
-        cursor = _wait_vt(cli, vt, cursor, lambda: "14/17 · page 2/2" in vt.viewport_lines()[0])
+        cursor = _wait_vt(cli, vt, cursor, lambda: "13/17 · page 2/2" in vt.viewport_lines()[0])
         _press(cli, "\x1b[D")
         cursor = _wait_vt(cli, vt, cursor, lambda: "1/17 · page 1/2" in vt.viewport_lines()[0])
 
         vt.resize(95, 13)
         _set_pty_winsz(fd, 95, 13)
         cursor = _wait_vt(
-            cli, vt, cursor, lambda: "Saved conversation 08" in vt.viewport_lines()[-2]
+            cli, vt, cursor, lambda: "Saved conversation 09" in vt.viewport_lines()[-2]
         )
         assert "←/→ page" in vt.viewport_lines()[-1]
         _press(cli, _ESC)
@@ -1986,7 +1991,7 @@ def test_inline_resume_uses_viewport_and_pages_with_terminal_arrows(tmp_path: Pa
         _submit(cli, "/resume")
         cursor = _wait_vt(cli, vt, cursor, lambda: "1/17 · page 1/2" in vt.viewport_lines()[0])
         _press(cli, "\x1b[C")
-        cursor = _wait_vt(cli, vt, cursor, lambda: "11/17 · page 2/2" in vt.viewport_lines()[0])
+        cursor = _wait_vt(cli, vt, cursor, lambda: "10/17 · page 2/2" in vt.viewport_lines()[0])
         _press(cli, "\r")
         cursor = _wait_vt(
             cli, vt, cursor,
@@ -1996,7 +2001,7 @@ def test_inline_resume_uses_viewport_and_pages_with_terminal_arrows(tmp_path: Pa
         resumed_viewport = vt.viewport_lines()
         assert resumed_viewport[0].startswith("── resumed ")
         assert "Original chat reply" not in "\n".join(resumed_viewport)
-        assert "❯ Saved conversation 07" in resumed_viewport
+        assert "❯ Saved conversation 08" in resumed_viewport
         assert vt.full_text().count("Original chat reply") == 1
         _submit(cli, "/exit")
         assert cli.wait_exit(timeout=10) == 0
@@ -2205,7 +2210,7 @@ def test_inline_masked_key_caret_tracks_paste_arrows_and_resize(
             cli.send_and_wait("\r", "Step 1/2")
             cli.send_and_wait("\r", "Step 2/2")
         else:
-            cli.send_and_wait("\t", "[Web Search]")
+            cli.send_and_wait("\x1b[C", "[Web Search]")
             cli.send_and_wait("\r", "enter save")
         cli.wait_for_raw(_key_caret("A"))
 

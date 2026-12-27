@@ -11,11 +11,11 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Container
 from textual.screen import ModalScreen
-from textual.widgets import Static
+from textual.widgets import Input, Static
 
 from ...core.agent_models import ModelEntry
 from .decision_setup import DecisionOutcome, DecisionSetupFlow, _default_decision_catalog_loader
-from .inline_card import inline_input_css
+from .inline_card import PickerList, inline_input_css
 from .presentation import heading, muted
 from .provider_setup import (
     ProviderSetupFlow,
@@ -94,10 +94,14 @@ def _setup_flow_css(host: str) -> str:
     """
 
 
+class _ProviderTabs(Static, can_focus=True):
+    """A focus stop for switching away from unfinished forms without losing drafts."""
+
+
 class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | DecisionOutcome | None]):
     """Keep each provider type's current step mounted while switching tabs."""
 
-    #: The tab labels in ``tab`` order; ``initial`` names the one opened first.
+    #: The tab labels in navigation order; ``initial`` names the one opened first.
     TABS = ("LLM", "Web Search", "Decision model")
 
     SCOPED_CSS = False
@@ -122,6 +126,9 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | DecisionOut
     }
     #connect-tabs {
         width: 1fr;
+    }
+    #connect-tabs:focus {
+        text-style: underline;
     }
     #connect-switch-hint {
         width: auto;
@@ -167,8 +174,8 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | DecisionOut
 
     BINDINGS = [
         Binding("escape", "wizard_back", "Back or cancel"),
-        Binding("tab", "switch_type(1)", "Next provider type", priority=True),
-        Binding("shift+tab", "switch_type(-1)", "Previous provider type", priority=True),
+        Binding("right", "switch_type(1)", "Next provider type", priority=True),
+        Binding("left", "switch_type(-1)", "Previous provider type", priority=True),
     ]
 
     def __init__(
@@ -220,9 +227,9 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | DecisionOut
         yield Static("Connect your providers", id="connect-title", markup=False)
         with Container(id="connect-navigation"):
             labels = self._labels()
-            hint = Text("Press Tab to switch")
+            hint = Text("←/→ switch")
             self._navigation_width = labels.cell_len + 4 + hint.cell_len
-            yield Static(labels, id="connect-tabs", markup=False)
+            yield _ProviderTabs(labels, id="connect-tabs", markup=False)
             yield Static(hint, id="connect-switch-hint", markup=False)
         for index, (_, pane) in enumerate(self._tabs):
             pane.display = index == self._active
@@ -237,6 +244,29 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | DecisionOut
     def on_resize(self) -> None:
         self.set_class(self.size.width < self._navigation_width, "narrow")
         self.set_class(self.size.height < 18, "short")
+
+    def _can_switch(self) -> bool:
+        field = self.focused
+        return isinstance(field, (_ProviderTabs, PickerList)) or (
+            isinstance(field, Input) and field.id == "provider-filter" and not field.value
+        )
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "switch_type":
+            return self._can_switch()
+        return super().check_action(action, parameters)
+
+    def on_descendant_focus(self) -> None:
+        self._update_hint()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "provider-filter":
+            self._update_hint()
+
+    def _update_hint(self) -> None:
+        self.query_one("#connect-switch-hint", Static).update(
+            "←/→ switch" if self._can_switch() else "tab focus"
+        )
 
     def action_switch_type(self, delta: int) -> None:
         _, current = self._tabs[self._active]

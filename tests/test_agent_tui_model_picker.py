@@ -140,6 +140,17 @@ def test_model_picker_search_and_current_marking(tmp_path: Path) -> None:
             assert "1" in status
             assert picker.get_option_at_index(picker.highlighted).id == second.id
 
+            await pilot.press("left")
+            assert search.cursor_position == 4 and "[Search all]" in str(tabs.content)
+            await pilot.press("asterisk")
+            assert search.value == "zhipu" and "★" in str(picker.options[0].prompt)
+            await pilot.press("ctrl+f", "right")
+            assert search.cursor_position == 5 and "★" not in str(picker.options[0].prompt)
+            await pilot.press("tab")
+            assert picker.has_focus and "[Search all]" in str(tabs.content)
+            await pilot.press("shift+tab")
+            assert search.has_focus and search.value == "zhipu"
+
             # empty search result: enter must not select or dismiss
             search.value = "nothing-matches"
             await pilot.pause()
@@ -169,7 +180,7 @@ def test_model_picker_keyboard_nav_and_thinking_direct_select_keeps_history(
             search = app.screen.query_one("#picker-search", Input)
             assert search.has_focus
             # Backwards from Favorites wraps to the last provider.
-            await pilot.press("shift+tab")
+            await pilot.press("left")
             await pilot.pause()
             assert search.has_focus
             assert picker.get_option_at_index(picker.highlighted).id == second.id
@@ -208,7 +219,7 @@ def test_thinking_cancel_returns_to_picker_and_applies_nothing(tmp_path: Path) -
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             picker = await open_model_picker(pilot, app)
-            await pilot.press("tab", "tab")
+            await pilot.press("right", "right")
             picker.highlighted = next(
                 index
                 for index, option in enumerate(picker.options)
@@ -246,7 +257,7 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
             await pilot.pause()
             startup = transcript_lines(app)
             picker = await open_model_picker(pilot, app)
-            await pilot.press("tab", "tab")
+            await pilot.press("right", "right")
             picker.highlighted = next(
                 index
                 for index, option in enumerate(picker.options)
@@ -355,7 +366,7 @@ def test_flat_model_switches_without_thinking_page(tmp_path: Path) -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             picker = await open_model_picker(pilot, app)
-            await pilot.press("tab", "tab")
+            await pilot.press("right", "right")
             picker.highlighted = next(
                 index
                 for index, option in enumerate(picker.options)
@@ -564,15 +575,15 @@ def test_model_picker_hides_provider_prefix_and_keeps_distinct_model_suffix(
             assert prompts[0].startswith("❯ MiniMax-M3.1-Flash")
             assert "minimax-cn-coding-plan/" not in prompts[0]
             assert "MiniMax-M3.1-Flash ·" not in prompts[0]
-            await pilot.press("shift+tab")
+            await pilot.press("left")
             alias = str(picker.options[0].prompt)
             assert alias.startswith("❯ claude-3.7 · anthropic/claude-3.7")
             assert "openrouter/" not in alias
-            await pilot.press("right")
+            await pilot.press("asterisk")
             await pilot.resize_terminal(36, 16)
             await pilot.pause()
-            assert "… ⬆︎" in str(picker.options[0].prompt)
-            await pilot.press("tab")
+            assert "… ★" in str(picker.options[0].prompt)
+            await pilot.press("right")
 
             # Filtering still matches by provider id and full entry id.
             search = app.screen.query_one("#picker-search", Input)
@@ -723,32 +734,38 @@ def test_frequent_pins_persist_and_unpin_restores_usage_order(tmp_path: Path) ->
         async with app.run_test(size=(80, 24)) as pilot:
             picker = await open_model_picker(pilot, app)
             hint = app.screen.query_one("#model-hint", Static)
-            await pilot.press("down", "right")
-            assert "pin" not in str(hint.content)
-            assert all("⬆︎" not in str(row.prompt) for row in picker.options)
-            await pilot.press("shift+tab")
-            assert "→ pin" in str(hint.content)
-            await pilot.press("right")
-            assert "← unpin" in str(hint.content)
-            assert str(picker.options[0].prompt).startswith("❯ glm-4.7 ⬆︎")
+            await pilot.press("down")
+            assert "ctrl+f / * star" in str(hint.content)
+            assert all("★" not in str(row.prompt) for row in picker.options)
+            # A frequent model can be starred in place and stays highlighted.
+            await pilot.press("asterisk")
+            assert [row.id for row in picker.options] == [second.id, first.id]
+            assert picker.highlighted == 0 and "★" in str(picker.options[0].prompt)
+            await pilot.press("ctrl+f")
+            assert picker.highlighted == 1 and "★" not in str(picker.options[1].prompt)
             await pilot.press("left")
-            assert "→ pin" in str(hint.content)
-            assert "⬆︎" not in str(picker.options[0].prompt)
-            await pilot.press("right", "ctrl+c")
+            assert "ctrl+f / * star" in str(hint.content)
+            await pilot.press("ctrl+f")
+            assert "ctrl+f / * unstar" in str(hint.content)
+            assert str(picker.options[0].prompt).startswith("❯ glm-4.7 ★")
+            await pilot.press("asterisk")
+            assert "ctrl+f / * star" in str(hint.content)
+            assert "★" not in str(picker.options[0].prompt)
+            await pilot.press("asterisk", "ctrl+c")
             picker = await open_model_picker(pilot, app)
             assert [row.id for row in picker.options] == [second.id, first.id]
             pinned, automatic = (str(row.prompt) for row in picker.options)
-            assert pinned.startswith("  glm-4.7 ⬆︎")
+            assert pinned.startswith("  glm-4.7 ★")
             assert automatic.startswith("❯ gpt-6-luna")
             assert pinned.index("glm-4.7") == automatic.index("gpt-6-luna")
             await pilot.press("up")
             hint = app.screen.query_one("#model-hint", Static)
-            assert "← unpin" in str(hint.content)
-            await pilot.press("left")
+            assert "ctrl+f / * unstar" in str(hint.content)
+            await pilot.press("ctrl+f")
             assert [row.id for row in picker.options] == [first.id, second.id]
             assert picker.highlighted == 1
-            assert "pin" not in str(hint.content)
-            assert "⬆︎" not in str(picker.options[1].prompt)
+            assert "ctrl+f / * star" in str(hint.content)
+            assert "★" not in str(picker.options[1].prompt)
             assert app.current_entry.id == first.id
             assert (tmp_path / "models.yaml").read_bytes() == before
 
@@ -776,40 +793,40 @@ def test_many_tabs_long_provider_list_and_pin_capacity(tmp_path: Path) -> None:
             picker = await open_model_picker(pilot, app)
             tabs = app.screen.query_one("#model-tabs", Static)
             assert "[Favorites]" in str(tabs.content) and "…" in str(tabs.content)
-            await pilot.press("tab", "tab")
+            await pilot.press("right", "right")
             assert "[Gateway (p1)]" in str(tabs.content)
             assert [row.id for row in picker.options] == ["p1/same"]
-            await pilot.press("shift+tab", "shift+tab", "shift+tab")
+            await pilot.press("left", "left", "left")
             assert "[hub]" in str(tabs.content)
             assert picker.option_count == 120
             await pilot.press("pagedown", "pagedown", "up", "up")
             assert picker.highlighted > 1
             position = picker.scroll_y, picker.highlighted
-            await pilot.press("right")
+            await pilot.press("asterisk")
             assert (picker.scroll_y, picker.highlighted) == position
-            await pilot.press("left")
+            await pilot.press("ctrl+f")
             search = app.screen.query_one("#picker-search", Input)
             search.value = "model-11"
             await pilot.pause()
             assert search.has_focus
             assert picker.option_count == 11
-            await pilot.press("tab")
+            await pilot.press("tab", "right")
             assert "[Search all]" in str(tabs.content)
             assert picker.option_count == 11
-            await pilot.press("shift+tab")
+            await pilot.press("left")
             for _ in range(6):
-                await pilot.press("right", "down")
-            await pilot.press("right")
+                await pilot.press("asterisk", "down")
+            await pilot.press("asterisk")
             hint = app.screen.query_one("#model-hint", Static)
-            assert "Unpin one" in str(hint.content)
-            assert "⬆︎" not in str(picker.options[6].prompt)
+            assert "Unstar one" in str(hint.content)
+            assert "★" not in str(picker.options[6].prompt)
             pinned = [row.id for row in picker.options[:6]]
             search.value = ""
             await pilot.pause()
-            await pilot.press("tab")
+            await pilot.press("right")
             assert [row.id for row in picker.options] == pinned
-            assert all("⬆︎" in str(row.prompt) for row in picker.options)
-            await pilot.press("left")
+            assert all("★" in str(row.prompt) for row in picker.options)
+            await pilot.press("ctrl+f")
             assert [row.id for row in picker.options] == pinned[1:]
 
     asyncio.run(scenario())

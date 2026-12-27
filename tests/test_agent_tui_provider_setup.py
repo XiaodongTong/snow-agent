@@ -962,7 +962,7 @@ def test_setup_wizard_and_model_picker_tolerate_corrupted_catalog(
         async with chat_app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             picker = await open_model_picker(pilot, chat_app)
-            await pilot.press("tab")
+            await pilot.press("right")
             picker.highlighted = next(
                 index
                 for index, option in enumerate(picker.options)
@@ -1073,14 +1073,16 @@ def _make_connect_app(
 
 
 
+async def wait_for_field(app: Any, pilot: Any, field_id: str) -> None:
+    """Each wizard step assigns focus after the new controls have rendered."""
+    await wait_until(lambda: getattr(app.screen.focused, "id", None) == field_id, pilot)
+
+
 async def open_connect_wizard(pilot: Any, app: Any) -> None:
     """Type /connect through the menu and wait for the wizard's provider page."""
     await type_text(pilot, "/connect")
     await pilot.press("enter")
-    await wait_until(
-        lambda: bool(screen_query(app, "#provider-list")), pilot
-    )
-
+    await wait_for_field(app, pilot, "provider-filter")
 
 
 def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
@@ -1118,7 +1120,7 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
             assert "/connect" in menu_text
             await type_text(pilot, "nnect")
             await pilot.press("enter")
-            await wait_until(lambda: bool(screen_query(app, "#provider-list")), pilot)
+            await wait_for_field(app, pilot, "provider-filter")
             assert len(app.screen_stack) == 2
             assert app.screen.outer_size == app.size
             assert app.screen.query_one("#provider-list").size.height > app.size.height // 2
@@ -1127,7 +1129,7 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
             hint = app.screen.query_one("#connect-switch-hint", Static)
             assert str(title.content) == "Connect your providers"
             assert str(tabs.content).split() == ["[LLM]", "Web", "Search", "Decision", "model"]
-            assert str(hint.content) == "Press Tab to switch"
+            assert str(hint.content) == "←/→ switch"
             assert hint.styles.color.hex == "#60FDFF"
             assert not hint.rich_style.bold
             assert title.region.bottom <= tabs.region.y == hint.region.y
@@ -1135,15 +1137,15 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
 
             # provider (extended zhipu row) → base URL → masked key → models
             await select_extended_provider(app.screen, pilot, "zhip", "zhipu")
-            await wait_until(lambda: bool(app.screen.query("#base-url")), pilot)
+            await wait_for_field(app, pilot, "base-url")
             await pilot.pause()
             await pilot.press("enter")
-            await wait_until(lambda: bool(app.screen.query("#api-key")), pilot)
+            await wait_for_field(app, pilot, "api-key")
             key_input = app.screen.query_one("#api-key", Input)
             assert key_input.password is True
             key_input.value = key_marker
             await pilot.press("enter")
-            await wait_until(lambda: bool(app.screen.query("#model-list")), pilot)
+            await wait_for_field(app, pilot, "model-list")
             await pilot.press("enter")  # glm-4.6 (no thinking): save, switch, return
 
             await wait_until(lambda: len(app.screen_stack) == 1, pilot)
@@ -1164,9 +1166,9 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
             picker = await open_model_picker(pilot, app)
             tabs = app.screen.query_one("#model-tabs", Static)
             assert "[Favorites]   OpenAI China   Zhipu GLM" in str(tabs.content)
-            await pilot.press("tab")
+            await pilot.press("right")
             assert [option.id for option in picker.options] == ["openai-cn/gpt-test"]
-            await pilot.press("tab")
+            await pilot.press("right")
             assert "[Zhipu GLM]" in str(tabs.content)
             assert any(option.id == "zhipu/glm-4.6" for option in picker.options)
             assert all(not option.disabled for option in picker.options)
@@ -1229,10 +1231,10 @@ def test_connect_reselecting_current_model_posts_already_current_note(
             session = app.created_sessions[0]
             await open_connect_wizard(pilot, app)
             await select_extended_provider(app.screen, pilot, "zhip", "zhipu")
-            await wait_until(lambda: bool(app.screen.query("#base-url")), pilot)
+            await wait_for_field(app, pilot, "base-url")
             await pilot.pause()
             await pilot.press("enter")
-            await wait_until(lambda: bool(app.screen.query("#api-key")), pilot)
+            await wait_for_field(app, pilot, "api-key")
             app.screen.query_one("#api-key", Input).value = "refreshed-key"
             await pilot.press("enter")
             await wait_until(
@@ -1284,10 +1286,10 @@ def test_connect_cancel_and_fetch_error_return_to_chat_without_changes(
             filter_input.value = "zhip"
             await pilot.pause()
             await pilot.press("enter")
-            await wait_until(lambda: bool(app.screen.query("#base-url")), pilot)
+            await wait_for_field(app, pilot, "base-url")
             await pilot.pause()
             await pilot.press("enter")
-            await wait_until(lambda: bool(app.screen.query("#api-key")), pilot)
+            await wait_for_field(app, pilot, "api-key")
             app.screen.query_one("#api-key", Input).value = "doomed-key"
             await pilot.press("enter")
 
@@ -1299,12 +1301,12 @@ def test_connect_cancel_and_fetch_error_return_to_chat_without_changes(
             assert "doomed-key" not in chat_text
 
             await pilot.press("ctrl+c")
-            await wait_until(lambda: bool(app.screen.query("#base-url")), pilot)
+            await wait_for_field(app, pilot, "base-url")
             await pilot.press("enter")
-            await wait_until(lambda: bool(app.screen.query("#api-key")), pilot)
+            await wait_for_field(app, pilot, "api-key")
             assert app.screen.query_one("#api-key", Input).value == ""
             await pilot.press("ctrl+c")
-            await wait_until(lambda: bool(app.screen.query("#base-url")), pilot)
+            await wait_for_field(app, pilot, "base-url")
             await pilot.press("ctrl+c")
             await wait_until(lambda: bool(app.screen.query("#provider-list")), pilot)
             await pilot.press("ctrl+c")
@@ -1766,22 +1768,34 @@ def test_connect_background_discovery_preserves_other_tab_focus(
         async with app.run_test(size=(100, 26)) as pilot:
             await open_connect_wizard(pilot, app)
             await pilot.press("enter")
+            await wait_for_field(app, pilot, "custom-id")
+            await pilot.press("right")
+            assert app.screen.focused.id == "custom-id"
             await type_text(pilot, "custom")
+            await pilot.press("left")
+            assert app.screen.focused.cursor_position == 5
+            await pilot.press("tab")
+            assert app.screen.focused.id == "custom-protocol"
+            await pilot.press("shift+tab")
+            assert app.screen.focused.id == "custom-id"
+            assert app.screen.focused.value == "custom"
             await pilot.press("down", "enter")
+            await wait_for_field(app, pilot, "base-url")
             app.screen.query_one("#base-url", Input).value = "https://example.test/v1"
             await pilot.press("enter")
+            await wait_for_field(app, pilot, "api-key")
             app.screen.query_one("#api-key", Input).value = "model-key"
             await pilot.press("enter")
             await wait_until(started.is_set, pilot)
-            await pilot.press("tab", "enter")
+            await pilot.press("tab", "right", "enter")
             await type_text(pilot, "partial")
             release.set()
             await wait_until(lambda: bool(app.screen.query("#model-list")), pilot)
             await pilot.pause()
             assert app.screen.focused.id == "search-key-input"
-            await pilot.press("shift+tab")
+            await pilot.press("shift+tab", "left")
             assert app.screen.focused.id == "model-list"
-            await pilot.press("tab", "x")
+            await pilot.press("right", "x")
             assert app.screen.focused.value == "partialx"
             await pilot.press("ctrl+c", "ctrl+c")
             assert app._input.has_focus and not app._exit_window_open
@@ -1823,7 +1837,7 @@ def test_decision_tab_only_offers_typed_models_and_isolates_selection(
         async with app.run_test(size=(96, 26)) as pilot:
             initial = app.current_entry
             await open_connect_wizard(pilot, app)
-            await pilot.press("shift+tab")
+            await pilot.press("left")
             assert "[Decision model]" in str(app.screen.query_one("#connect-tabs", Static).content)
             assert app.screen.focused.option_count == 2
             # An unreachable directory leaves the bundled providers and says so.
@@ -1832,7 +1846,7 @@ def test_decision_tab_only_offers_typed_models_and_isolates_selection(
             await pilot.press("enter")
             assert app.screen.focused.id == "decision-key" and app.screen.focused.password
             app.screen.focused.value = "decision-key-test"
-            await pilot.press("tab", "shift+tab")
+            await pilot.press("tab", "right", "left")
             assert app.screen.focused.value == "decision-key-test"
             await pilot.press("enter")
             await wait_until(lambda: getattr(app.screen.focused, "id", "") == "decision-options", pilot)
@@ -1852,7 +1866,7 @@ def test_decision_tab_only_offers_typed_models_and_isolates_selection(
             assert app.current_entry == initial and tuple(app._entries) == (initial,)
             assert "decision-key-test" not in transcript(app)
             await open_connect_wizard(pilot, app)
-            await pilot.press("tab", "tab", "enter", "enter")
+            await pilot.press("right", "right", "enter", "enter")
             await wait_until(lambda: len(calls) == 2, pilot)
             assert calls[1] == calls[0] and checked == ["jev-1.16"]
             await pilot.press("ctrl+c", "escape", "ctrl+c")
@@ -1890,7 +1904,7 @@ def test_decision_tab_empty_or_failed_listing_never_falls_back(tmp_path, snow_co
     async def scenario():
         async with app.run_test(size=(96, 26)) as pilot:
             await open_connect_wizard(pilot, app)
-            await pilot.press("shift+tab", "enter")
+            await pilot.press("left", "enter")
             assert "Leave blank to use the key from openai-cn/gpt-test" in str(
                 app.screen.query_one("#decision-detail", Static).content)
             status = app.screen.query_one("#decision-status", Static)
@@ -1980,12 +1994,12 @@ def test_decision_model_command_opens_the_decision_tab_directly(
             assert path.read_bytes() == original and app.current_entry == initial
             assert app._input.has_focus and "decision-key-test" not in transcript(app)
 
-            # The wizard keeps its tabs: tab from Decision model lands on the LLM page, which starts.
+            # Right from Decision model opens the LLM page and starts its provider list.
             app.execute_command("/decision-model")
             await wait_until(
                 lambda: getattr(app.screen.focused, "id", "") == "decision-options", pilot
             )
-            await pilot.press("tab")
+            await pilot.press("right")
             assert "[LLM]" in str(app.screen.query_one("#connect-tabs", Static).content)
             await wait_until(lambda: bool(screen_query(app, "#provider-list")), pilot)
             await pilot.press("ctrl+c")
@@ -2069,7 +2083,7 @@ def test_decision_tab_lists_directory_providers_and_saves_their_endpoint(
     async def scenario():
         async with app.run_test(size=(96, 26)) as pilot:
             await open_connect_wizard(pilot, app)
-            await pilot.press("shift+tab")
+            await pilot.press("left")
             options = app.screen.query_one("#decision-options", OptionList)
             detail = app.screen.query_one("#decision-detail", Static)
             status = app.screen.query_one("#decision-status", Static)

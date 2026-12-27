@@ -519,7 +519,7 @@ class SessionStore:
             if pinned:
                 if len(pins) >= FREQUENT_MODEL_LIMIT:
                     raise SnowError(
-                        "model_pins_full", f"Unpin one of the {FREQUENT_MODEL_LIMIT} models first."
+                        "model_pins_full", f"Unstar one of the {FREQUENT_MODEL_LIMIT} models first."
                     )
                 pins += (model_id,)
             else:

@@ -254,7 +254,7 @@ def test_chat_search_picker_masks_keys_and_ctrl_c_backs_out_one_card_at_a_time(
         cli.wait_for("/workspace")
         cli.send_and_wait("/connect", "❯ /connect")
         cli.send_and_wait("\r", "[LLM]")
-        cli.send_and_wait("\t", "enter add or replace key")
+        cli.send_and_wait("\x1b[C", "enter add or replace key")
         cli.send_and_wait("\x1b[B", "❯ Tavily")
         before = len(cli.raw_output())
         cli.send("\r")
@@ -270,7 +270,7 @@ def test_chat_search_picker_masks_keys_and_ctrl_c_backs_out_one_card_at_a_time(
 
         cli.send_and_wait("/connect", "❯ /connect")
         cli.send_and_wait("\r", "[LLM]")
-        cli.send_and_wait("\t", "Configured · Default")
+        cli.send_and_wait("\x1b[C", "Configured · Default")
         cli.send_and_wait("\x1b[B", "❯ Tavily")
         cli.send_and_wait("\r", "enter save")
         discarded = "discarded-pty-key"
@@ -284,7 +284,7 @@ def test_chat_search_picker_masks_keys_and_ctrl_c_backs_out_one_card_at_a_time(
 
         cli.send_and_wait("/connect", "❯ /connect")
         cli.send_and_wait("\r", "[LLM]")
-        cli.send_and_wait("\t", "[Web Search]")
+        cli.send_and_wait("\x1b[C", "[Web Search]")
         cli.send_and_wait("\x03", "❯ Message Snow")
         cli.send_and_wait("\x03", "Press ctrl+c again to quit.")
         assert cli.proc.poll() is None

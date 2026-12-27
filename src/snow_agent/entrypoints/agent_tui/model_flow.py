@@ -78,7 +78,7 @@ class ModelFlow:
             try:
                 return store.set_model_pin(path, available, model_id, pinned=pinned)
             except (OSError, sqlite3.Error, ValueError) as err:
-                raise SnowError("model_pin_failed", "Could not save model pins.") from err
+                raise SnowError("model_pin_failed", "Could not save model favorites.") from err
 
         return ModelPickerScreen(
             self._model_groups(),

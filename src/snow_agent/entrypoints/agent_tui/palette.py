@@ -31,6 +31,7 @@ SNOW_COLORS: dict[str, str] = {
     "border": "#4B566C",
     "quote": "#76849B",
     "success": "#6FB887",
+    "favorite": "#E5C07B",
     "warning": "#D49A45",
     "error": "#E06C75",
 }

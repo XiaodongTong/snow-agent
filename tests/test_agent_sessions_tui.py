@@ -684,25 +684,25 @@ def test_resume_browses_every_workspace_page_and_filters_older_sessions(
             search = app.screen.query_one("#session-picker-search", Input)
             assert app.screen.size.height == 14
             assert options.region.width == 178
-            assert len(str(options.content).splitlines()) == 11
+            assert len(str(options.content).splitlines()) == options.region.height == 10
             assert f"讨论 {long_title}" in str(options.content)
             assert "Other workspace chat" not in str(options.content)
-            assert str(status.content) == "1/103 · page 1/10"
+            assert str(status.content) == "1/103 · page 1/11"
             assert app.screen.focused is search
 
             await pilot.press("right")
-            assert str(status.content) == "12/103 · page 2/10"
-            assert "❯   Saved chat 92" in str(options.content)
+            assert str(status.content) == "11/103 · page 2/11"
+            assert "❯   Saved chat 93" in str(options.content)
             await pilot.press("left")
-            assert str(status.content) == "1/103 · page 1/10"
-            await pilot.press(*(["down"] * 11))
-            assert str(status.content) == "12/103 · page 2/10"
+            assert str(status.content) == "1/103 · page 1/11"
+            await pilot.press(*(["down"] * 10))
+            assert str(status.content) == "11/103 · page 2/11"
             await pilot.press("up")
-            assert str(status.content) == "11/103 · page 1/10"
+            assert str(status.content) == "10/103 · page 1/11"
             await pilot.resize_terminal(100, 11)
             await pilot.pause()
-            assert str(status.content) == "11/103 · page 2/13"
-            assert len(str(options.content).splitlines()) == 8
+            assert str(status.content) == "10/103 · page 2/15"
+            assert len(str(options.content).splitlines()) == options.region.height == 7
 
             search.value = oldest
             await pilot.pause()

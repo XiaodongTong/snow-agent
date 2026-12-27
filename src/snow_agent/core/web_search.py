@@ -134,7 +134,7 @@ def _setup_steps() -> list[str]:
         f"Run 'snow-agent agent search list' to see the supported search providers ({ids}).",
         "Configure one: snow-agent agent search add --provider ID --api-key-stdin"
         " (the key on standard input), or --api-key-file PATH.",
-        "Inside agent chat, run '/connect', press tab for Web Search and select a provider.",
+        "Inside agent chat, run '/connect', press → for Web Search and select a provider.",
     ]
 
 

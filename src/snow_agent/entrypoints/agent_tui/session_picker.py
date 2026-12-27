@@ -192,8 +192,8 @@ class SessionPickerScreen(ModalScreen[str | None]):
 
     @property
     def _page_size(self) -> int:
-        # Header, filter and footer each occupy one viewport row.
-        return max(1, self.app.size.height - 3)
+        # Reserve the header, two-row filter and footer.
+        return max(1, self.app.size.height - 4)
 
     def _render_page(self) -> None:
         options = self.query_one("#session-picker-options", Static)
