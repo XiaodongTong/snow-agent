@@ -16,6 +16,7 @@ from . import agent_goal as goal
 from . import agent_live as live
 from . import agent_runtime as rt
 from .agent_models import load_models_config
+from .agent_notify import can_notify
 from .agent_session_store import SessionStore
 from .chat_wire import COMMANDS, pack, unpack
 from .errors import SnowError
@@ -43,7 +44,7 @@ class Binding:
         try:
             self.sock.settimeout(5)
             self.sock.connect(str(live.endpoint(sid)))
-            self.sock.sendall(live.encode({"op": "chat"}))
+            self.sock.sendall(live.encode({"op": "chat", "notify": can_notify()}))
             hello = _greeting(self.sock)
             self.sock.setblocking(False)
             self.snapshot = unpack(hello["snapshot"])
@@ -146,6 +147,7 @@ class ChatConnection:
     persistent = True
     hosted = True
     on_side = None
+    on_notify = None
 
     def __init__(self, spec: rt.RuntimeSpec):
         self.binding = _connect(spec)
@@ -297,6 +299,13 @@ class ChatConnection:
                     if not binding.truncated:
                         event = replace(event, save_transcript=save)
                 await self.emit(event)
+                if (
+                    data.get("notify")
+                    and not binding.replaying
+                    and self.binding is binding
+                    and self.on_notify
+                ):
+                    self.on_notify(event)
         except (OSError, ValueError, SnowError):
             if self.binding is binding:
                 await self.emit(rt.RuntimeNote(self.session_id, "Chat host disconnected.", "error"))

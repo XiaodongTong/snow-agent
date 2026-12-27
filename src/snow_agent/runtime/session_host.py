@@ -197,7 +197,7 @@ class SessionHost:
             if not isinstance(req, dict) or self.stopping:
                 return
             if req.get("op") == "chat":
-                self.chat.attach(writer)
+                self.chat.attach(writer, notify=req.get("notify") is True)
                 await writer.drain()
                 await reader.read(1)
             elif req.get("op") == "attach":
@@ -304,7 +304,7 @@ class SessionHost:
                     self.stopping = True
             finally:
                 path.unlink(missing_ok=True)
-                for writer in self.clients | self.chat.writers:
+                for writer in self.clients | self.chat.writers.keys():
                     writer.close()
 
     def terminate(self) -> None:

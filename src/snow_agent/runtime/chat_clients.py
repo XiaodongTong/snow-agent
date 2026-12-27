@@ -11,6 +11,7 @@ from ..core import agent_live as live
 from ..core import agent_runtime as rt
 from ..core.agent_buddies import buddy_by_name, load_active_buddies, load_buddies
 from ..core.agent_models import load_models_config, select_model
+from ..core.agent_notify import ChatNotifications
 from ..core.chat_wire import COMMANDS, pack, unpack
 from ..core.errors import SnowError
 
@@ -19,7 +20,8 @@ class ChatClients:
     def __init__(self, runtime: rt.AgentRuntime, changed: asyncio.Event):
         self.runtime = runtime
         self.changed = changed
-        self.writers: set[asyncio.StreamWriter] = set()
+        self.writers: dict[asyncio.StreamWriter, bool] = {}
+        self.notifications = ChatNotifications()
         self.replay: deque[bytes] = deque()
         self.tasks: set[asyncio.Task] = set()
         self.sides: dict[str, asyncio.Task] = {}
@@ -29,10 +31,11 @@ class ChatClients:
         self.last_snapshot = None
         runtime.subscribe(self.observe)
 
-    def publish(self, data: dict, *, remember: bool = False) -> None:
+    def publish(self, data: dict, *, remember: bool = False, notify: bool = False) -> None:
         self.seq += 1
         line = live.encode(dict(data, seq=self.seq))
         if len(line) >= live.MAX_LINE:
+            notify = False
             line = live.encode(
                 {
                     "seq": self.seq,
@@ -47,10 +50,16 @@ class ChatClients:
             while self.size > live.MAX_LINE // 2:
                 self.size -= len(self.replay.popleft())
                 self.truncated = True
-        for writer in tuple(self.writers):
+        # Only the first eligible live subscriber gets the flag. Replay always
+        # contains the original event, including for terminal Goal states.
+        for writer, eligible in tuple(self.writers.items()):
             if writer.is_closing() or writer.transport.get_write_buffer_size() > live.MAX_LINE:
                 writer.transport.abort()
                 self.remove(writer)
+            elif notify and eligible:
+                marked = live.encode(dict(data, seq=self.seq, notify=True))
+                writer.write(marked if len(marked) < live.MAX_LINE else line)
+                notify = False
             else:
                 writer.write(line)
 
@@ -74,7 +83,8 @@ class ChatClients:
                 rt.TurnPersistenceFailed,
             ),
         )
-        self.publish({"event": pack(event)}, remember=remember)
+        notify = self.notifications.observe(event, goal_running=self.runtime.goal_running)
+        self.publish({"event": pack(event)}, remember=remember, notify=notify)
         if isinstance(event, rt.TurnCommitted):
             # Admission belongs to the host: zero or several attached terminals
             # must produce the same single follow-up.
@@ -132,7 +142,7 @@ class ChatClients:
 
         task.add_done_callback(finish)
 
-    def attach(self, writer: asyncio.StreamWriter) -> None:
+    def attach(self, writer: asyncio.StreamWriter, *, notify: bool = False) -> None:
         runtime = self.runtime
         # Snapshot and replay cut are atomic with respect to runtime events.
         writer.write(
@@ -152,11 +162,11 @@ class ChatClients:
         for start in self.side_starts.values():
             writer.write(live.encode(start))
         writer.write(live.encode({"ready": True}))
-        self.writers.add(writer)
+        self.writers[writer] = notify
         self.changed.set()
 
     def remove(self, writer):
-        self.writers.discard(writer)
+        self.writers.pop(writer, None)
         self.changed.set()
 
     def stop_session(self):

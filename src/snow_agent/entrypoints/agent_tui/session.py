@@ -25,7 +25,7 @@ from ...core.agent_goal import (
 )
 from ...core.agent_inbox import Delivery, InboxItem
 from ...core.agent_models import ModelEntry, ModelsConfig, ThinkingChoice
-from ...core.agent_notify import notify_chat_goal, notify_chat_turn
+from ...core.agent_notify import ChatNotifications, notify_chat_goal, notify_chat_turn
 from ...core.agent_plan import InteractionRequest
 from ...core.agent_recovery import PendingRequest, Recovery
 from ...core.agent_runtime import (
@@ -129,7 +129,9 @@ class ChatSession:
         self._exit_pending = False
         self._turn_started_at: float | None = None
         self._sync_turn_started_at()
-        self._announce_runs: set[int] = set()
+        self._local_notifications = None if self.hosted else ChatNotifications()
+        if self.hosted:
+            runtime.on_notify = self._notify
         self._usage_override: ContextUsageSnapshot | None = None
         self._thinking_override: ThinkingChoice | None = None
         self._unsubscribe = self.runtime.subscribe(self._on_runtime_event)
@@ -500,20 +502,27 @@ class ChatSession:
 
     async def shutdown(self) -> None:
         self._exit_pending = True
+        if self.hosted:
+            self.runtime.on_notify = None
         self._unsubscribe()
         await self.runtime.close()
 
     # ---- runtime event adapter -----------------------------------------------------
 
     def _on_runtime_event(self, event: RuntimeEvent) -> Any:
+        result = self._present_runtime_event(event)
+        if self._local_notifications and self._local_notifications.observe(
+            event, goal_running=self.goal_running
+        ):
+            self._notify(event)
+        return result
+
+    def _present_runtime_event(self, event: RuntimeEvent) -> Any:
         if isinstance(event, TurnStarted):
             replaying = bool(getattr(self.runtime, "replaying", False))
             if self._turn_started_at is None or not replaying:
                 self._turn_started_at = monotonic()
             self._begin_transcript()
-            # A Goal reports once at its own end instead of after every Worker round.
-            if event.source != "goal" and not self.goal_running:
-                self._announce_runs.add(event.run_id)
             if event.source == "background" and event.background_delivery is not None:
                 show_bg = getattr(self._presentation, "show_background_completed", None)
                 if callable(show_bg):
@@ -521,7 +530,6 @@ class ChatSession:
             else:
                 self._presentation.begin_turn(event.user_text)
         elif isinstance(event, SessionSwitched):
-            self._announce_runs.clear()
             self._sync_turn_started_at()
         elif isinstance(event, SteersSettled):
             self._presentation.settle_steers()
@@ -539,15 +547,6 @@ class ChatSession:
             finally:
                 if self._transcript is not None:
                     self._transcript.end_capture(sync=True)
-            if event.run_id in self._announce_runs:
-                self._announce_runs.discard(event.run_id)
-                if event.outcome != "cancelled":
-                    notify_chat_turn(
-                        event.outcome,
-                        error=event.error,
-                        workspace=self.runtime.cwd,
-                        reply=event.reply,
-                    )
         elif isinstance(event, BackgroundCompleted):
             show_bg = getattr(self._presentation, "show_background_completed", None)
             if callable(show_bg):
@@ -573,6 +572,17 @@ class ChatSession:
             if self._exit_pending and not event.snapshot.turn_running:
                 self._exit_chat()
         return None
+
+    def _notify(self, event: RuntimeEvent) -> None:
+        if isinstance(event, TurnEnded):
+            notify_chat_turn(
+                event.outcome, error=event.error, workspace=self.runtime.cwd, reply=event.reply
+            )
+        elif isinstance(event, GoalEventObserved) and isinstance(event.event, GoalStateChanged):
+            snapshot = event.event.snapshot
+            notify_chat_goal(
+                snapshot.status, workspace=self.runtime.cwd, objective=snapshot.objective
+            )
 
     async def _present_turn_event(self, event: TurnEvent) -> None:
         await self._presentation.show_event(event)
@@ -635,11 +645,6 @@ class ChatSession:
             if event.snapshot.status in ("paused", "achieved", "failed"):
                 self._show_total_time()
                 self._goal_hook("goal_terminal", event.snapshot)
-                notify_chat_goal(
-                    event.snapshot.status,
-                    workspace=self.runtime.cwd,
-                    objective=event.snapshot.objective,
-                )
         return None
 
     def _post_error_line(self, text: str, err: SnowError | None) -> None:

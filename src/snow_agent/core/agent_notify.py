@@ -16,6 +16,8 @@ import os
 import re
 import sys
 
+from . import agent_runtime as rt
+from .agent_goal import GoalStateChanged
 from .errors import SnowError
 
 _TITLE = "snow-agent"
@@ -42,6 +44,35 @@ _FENCE = "```"
 _HEADING = re.compile(r"#{1,6}\s+")
 #: Emphasis that only makes sense once the reply is rendered.
 _MARKUP = ("**", "`")
+
+
+class ChatNotifications:
+    """Decide once per run at the runtime owner, independent of subscriptions."""
+
+    def __init__(self) -> None:
+        self._turn: int | None = None
+        self._last_goal: int | None = None
+
+    def observe(self, event: rt.RuntimeEvent, *, goal_running: bool) -> bool:
+        # The host sees the start even if a terminal joins after commit or
+        # after the replay buffer has dropped it. /compact has no TurnStarted.
+        if isinstance(event, rt.SessionSwitched):
+            self._turn = self._last_goal = None
+        elif isinstance(event, rt.TurnStarted):
+            if event.source != "goal" and not goal_running:
+                self._turn = event.run_id
+        elif isinstance(event, rt.TurnEnded) and event.run_id == self._turn:
+            self._turn = None
+            return event.outcome != "cancelled"
+        elif (
+            isinstance(event, rt.GoalEventObserved)
+            and isinstance(event.event, GoalStateChanged)
+            and event.event.snapshot.status in _GOAL_MESSAGES
+            and self._last_goal != event.run_id
+        ):
+            self._last_goal = event.run_id
+            return True
+        return False
 
 
 def _clean(text: str) -> str:
@@ -84,14 +115,17 @@ def _encode(text: str) -> str:
     return base64.b64encode(text.encode()).decode("ascii")
 
 
-def _native_sequence(body: str, subtitle: str) -> str | None:
-    """Sequence the hosting terminal turns into a notification of its own.
-
-    ``None`` when the terminal is unknown, behind tmux or screen, or simply
-    has no notification sequence; those get nothing.
-    """
+def can_notify() -> bool:
+    """Whether this terminal can participate in native notification delivery."""
+    if not _SUPPORTED or os.environ.get(_DISABLE_ENV, "").strip().lower() in _OFF_VALUES:
+        return False
     if any(os.environ.get(name) for name in _MULTIPLEXER_VARS):
-        return None
+        return False
+    program = os.environ.get("TERM_PROGRAM", "")
+    return program == _RICH_TERMINAL or program in _OSC9_TERMINALS
+
+
+def _native_sequence(body: str, subtitle: str) -> str | None:
     program = os.environ.get("TERM_PROGRAM", "")
     if program == _RICH_TERMINAL:
         parts = [f"title={_encode(_TITLE)}"]
@@ -129,8 +163,7 @@ def post_notification(body: str, *, subtitle: str = "") -> bool:
     platforms, every other terminal and ``SNOW_AGENT_NOTIFY=0`` return
     ``False`` without writing anything.
     """
-    off = os.environ.get(_DISABLE_ENV, "").strip().lower() in _OFF_VALUES
-    if not _SUPPORTED or off:
+    if not can_notify():
         return False
     body, subtitle = _clean(body)[:_BODY_LIMIT], _clean(subtitle)[:_SUBTITLE_LIMIT]
     if not body:
@@ -207,6 +240,8 @@ def notify_chat_goal(status: str, *, workspace: str | None = None, objective: st
 
 
 __all__ = [
+    "ChatNotifications",
+    "can_notify",
     "notify_chat_goal",
     "notify_chat_turn",
     "notify_run_finished",
