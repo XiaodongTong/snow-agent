@@ -343,6 +343,101 @@ def test_agent_run_prompt_source(
     assert stdin.tell() == (0 if escaped else len(prompt))
 
 
+def test_agent_run_json_exits_with_committed_reply_and_stops_leftover_bash(
+    workspace, snow_config
+):
+    from test_agent_first_run_e2e import LocalEndpoints, _chat_env
+    from test_agent_interrupt_e2e import _PID_COMMAND, _wait_pid_files, _wait_pid_gone
+    from test_agent_subagents_e2e import reply, tool
+    from test_agent_subagents_e2e import run_cli as run_json
+
+    class Endpoint(LocalEndpoints):
+        def chat_stream_chunks(self, body):
+            if len(self.chat_requests) == 1:
+                return tool("Bash", command=_PID_COMMAND, timeout=1)
+            if len(self.chat_requests) == 2:
+                return tool("TaskStop", task_id="bg-1")
+            return reply("answer ready")
+
+    endpoint = Endpoint()
+    try:
+        env = _chat_env(snow_config, endpoint)
+        env["SNOW_AGENT_LOG_LEVEL"] = "INFO"
+        result = run_json(env, workspace, "agent", "run", "start a slow command")
+        assert result.returncode == 0, result.stderr + result.stdout
+        payload = json.loads(result.stdout)
+        assert payload["ok"] is True and payload["reply"] == "answer ready"
+        assert {item["path"] for item in payload["files"]} == {"self.pid", "child.pid"}
+        assert len(endpoint.chat_requests) == 3
+        request = endpoint.chat_requests[1]
+        assert "Use TaskStop" in request["messages"][-1]["content"]
+        schema, = [t["function"] for t in request["tools"] if t["function"]["name"] == "TaskStop"]
+        assert schema["parameters"]["properties"]["task_id"]["enum"] == ["bg-1"]
+        event = result.stderr.split("agent_bg_stop ", 1)[1].splitlines()[0]
+        pid, child_pid = _wait_pid_files(workspace)
+        assert json.loads(event) == {
+            "command_id": "bg-1", "pid": pid, "status": "stopped",
+        }
+        _wait_pid_gone(pid)
+        _wait_pid_gone(child_pid)
+    finally:
+        endpoint.stop()
+
+
+def test_run_timeout_reports_wait_then_delivers_result_to_model(
+    models_yaml, workspace, monkeypatch, capsys
+):
+    import sys
+
+    from test_agent_runtime import _reply, _ScriptedAdapter, _tool_call, _user_texts
+
+    adapter = _ScriptedAdapter([
+        _tool_call("slow", "Bash", {
+            "command": "echo $$ > slow.pid; sleep 30", "timeout": 1, "background_timeout": 6,
+        }),
+        _reply("first reply"),
+        _reply("timed out; no retry needed"),
+    ])
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: adapter)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    code, out, err = cli(
+        capsys, "agent", "run", "--config", str(models_yaml), "--cwd", str(workspace),
+        "--json", "run a slow task",
+    )
+    assert code == 0
+    assert err.strip() == "Waiting for background work to finish: bg-1"
+    result = json.loads(out)
+    assert result["ok"] and result["reply"] == "timed out; no retry needed"
+    assert len(adapter.requests) == 3
+    notice = _user_texts(adapter.requests[2]["history"])[-1]
+    assert "timed_out=true" in notice
+    assert "Background time limit of 6s reached" in notice and "background_timeout" in notice
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((workspace / "slow.pid").read_text()), 0)
+
+
+@pytest.mark.parametrize("stderr_tty,stdout_tty,expected", [
+    (False, False, False), (True, True, False), (True, False, True),
+])
+def test_run_json_wait_notice_requires_a_separate_terminal(
+    monkeypatch, capsys, stderr_tty, stdout_tty, expected
+):
+    import sys
+
+    from snow_agent.core import services
+
+    def run(**kwargs):
+        assert (kwargs["report_background_wait"] is not None) == expected
+        return {"reply": "answer", "files": []}
+
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: stderr_tty)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: stdout_tty)
+    monkeypatch.setattr(services, "agent_run_task", run)
+    code, out, _ = cli(capsys, "agent", "run", "--json", "test")
+    assert code == 0 and json.loads(out)["ok"]
+
+
 def test_agent_run_json_happy_path_creates_file(
     models_yaml: Path,
     workspace: Path,

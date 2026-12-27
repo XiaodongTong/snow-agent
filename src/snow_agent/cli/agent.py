@@ -194,6 +194,12 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
 
     workspace = parsed.options.get("--cwd")
     try:
+        show_wait = sys.stderr.isatty() and (
+            not parsed.options.get("--json") or not stdout_is_tty()
+        )
+    except (OSError, ValueError, AttributeError):
+        show_wait = False
+    try:
         result = services.agent_run_task(
             task=task,
             reasoning=parsed.options.get("--reasoning"),
@@ -205,6 +211,7 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
             worktree=parsed.options.get("--worktree"),
             worktree_base=parsed.options.get("--worktree-base"),
             report_recovery=report_recovery,
+            report_background_wait=report_recovery if show_wait else None,
             steer_socket=parsed.options.get("--steer-socket"),
         )
     except SnowError as err:

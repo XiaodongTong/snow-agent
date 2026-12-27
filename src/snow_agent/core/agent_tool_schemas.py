@@ -65,6 +65,25 @@ def _integer_schema(description: str, *, minimum: int, maximum: int) -> dict[str
     }
 
 
+def task_stop_schema(command_ids: list[str]) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": "TaskStop",
+        "description": (
+            "Stop one background Bash command and its process group by task ID."
+            " Before finishing, stop temporary services you no longer need."
+            " Leave needed work such as tests running. Snow waits automatically"
+            " and resumes you with the result."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"task_id": {"type": "string", "enum": command_ids}},
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+    }
+
+
 def _build_schemas() -> list[dict[str, Any]]:
     """The six tool schemas; descriptions teach ordinary path semantics."""
     return [

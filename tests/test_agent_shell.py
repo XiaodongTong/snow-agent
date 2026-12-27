@@ -35,6 +35,7 @@ from snow_agent.core.agent_shell import (
     MAX_BASH_TIMEOUT_SECONDS,
     MIN_BASH_TIMEOUT_SECONDS,
     BashTool,
+    RunBashLimits,
     _fit_envelope,
     _halve_head,
     _StreamBuffer,
@@ -261,6 +262,56 @@ def test_bash_timeout_given_in_milliseconds(workspace: Path) -> None:
         f"Parameter 'timeout' is in seconds (at most {MAX_BASH_TIMEOUT_SECONDS});"
         f" {MAX_BASH_TIMEOUT_SECONDS + 1} was read as milliseconds and applied as 1."
     )
+
+
+@pytest.mark.parametrize("default,maximum,expected", [
+    ("0", "invalid", (600, 7200)),
+    ("650000", "3000000", (650, 7200)),
+    ("9000000", "7200000", (9000, 9000)),
+    ("invalid", "14400000", (600, 14400)),
+])
+def test_run_background_limits_match_schema_and_validation(
+    workspace, monkeypatch, default, maximum, expected
+):
+    monkeypatch.setenv("BASH_DEFAULT_TIMEOUT_MS", default)
+    monkeypatch.setenv("BASH_MAX_TIMEOUT_MS", maximum)
+    limits = RunBashLimits.from_env()
+    assert (limits.default, limits.maximum) == expected
+    tools = make_tools(workspace)
+    tools.set_run_limits(limits)
+    schema = next(s for s in tools.schemas() if s["name"] == "Bash")
+    assert schema["parameters"]["properties"]["background_timeout"]["maximum"] == expected[1]
+    assert "24-hour" not in str(schema)
+    for invalid in (0, True, expected[1] + 1):
+        result = tools.execute("Bash", {"command": "true", "background_timeout": invalid})
+        assert result["error"]["code"] == "invalid_params"
+    tools.set_run_limits(None)
+    assert next(s for s in tools.schemas() if s["name"] == "Bash") == BASH_SCHEMA
+
+
+def test_run_automatic_handoff_gets_full_background_budget(workspace, monkeypatch):
+    monkeypatch.delenv("BASH_DEFAULT_TIMEOUT_MS", raising=False)
+    monkeypatch.delenv("BASH_MAX_TIMEOUT_MS", raising=False)
+    tools = make_tools(workspace)
+    tools.set_run_limits(RunBashLimits.from_env())
+    try:
+        started = ok(tools.execute("Bash", {"command": "sleep 30", "timeout": 1}))
+        assert started["hard_timeout_seconds"] == 600
+        tools.background.stop_for_model(started["command_id"])
+        tools.background.pop_next_delivery()
+        second = ok(tools.execute("Bash", {
+            "command": "sleep 30", "background": True, "background_timeout": 1,
+        }))
+        assert second["foreground_wait_seconds"] == second["hard_timeout_seconds"] == 1
+        deadline = time.monotonic() + 5
+        while not tools.background.has_pending_deliveries and time.monotonic() < deadline:
+            time.sleep(0.02)
+        notification = tools.background.pop_next_delivery()
+        assert notification.command_id == second["command_id"] and notification.timed_out
+        assert notification.duration_ms >= 1900
+        _assert_pid_gone(second["pid"])
+    finally:
+        tools.close()
 
 
 def test_bash_hard_timeout_kills_process_group_and_notifies(

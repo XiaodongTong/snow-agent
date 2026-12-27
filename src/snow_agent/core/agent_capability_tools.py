@@ -58,7 +58,7 @@ from .agent_skills import (
     skill_invocation,
 )
 from .agent_subagent_roles import SubagentRoles, load_subagent_roles
-from .agent_tool_schemas import HISTORY_SCHEMAS
+from .agent_tool_schemas import HISTORY_SCHEMAS, task_stop_schema
 from .agent_tools import FileChange, HistoryLines, WorkspaceTools
 from .agent_web_tools import WebTools
 from .agent_worktree import (
@@ -74,6 +74,7 @@ from .agent_worktree import (
 )
 from .config import resolve_config_dir
 from .errors import SnowError
+from .logutil import log_event
 
 
 def _error(code: str, message: str) -> dict[str, Any]:
@@ -123,6 +124,7 @@ class AgentTools:
         self.model_config_path = model_config_path
         self._allowed = allowed
         self._mode = mode
+        self.run_commands: tuple[str, ...] | None = None
         # ``None`` where no user can answer; a bound channel is what lets
         # Plan mode offer AskUserQuestion and SubmitPlan.
         self.interaction: InteractionChannel | None = (
@@ -241,6 +243,8 @@ class AgentTools:
             return self._interactive()
         if name == ENTER_WORKTREE_TOOL:
             return self._can_enter_worktree()
+        if name == "TaskStop":
+            return self.run_commands is not None and self.allows("Bash")
         return self._mode != PLAN or name in PLAN_TOOL_NAMES
 
     def _interactive(self) -> bool:
@@ -268,6 +272,11 @@ class AgentTools:
             schemas.extend(INTERACTIVE_SCHEMAS[name] for name in (QUESTION_TOOL, PLAN_TOOL))
         if self._can_enter_worktree():
             schemas.append(ENTER_WORKTREE_SCHEMA)
+        if self.allows("TaskStop"):
+            ids = [cmd.command_id for cmd in self.background.running_commands()]
+            self.run_commands = tuple(ids)
+            if ids:
+                schemas.append(task_stop_schema(ids))
         return schemas
 
     def _worker_tool_names(self) -> frozenset[str]:
@@ -340,7 +349,37 @@ class AgentTools:
         if isinstance(name, str) and name in ("WebFetch", "WebSearch"):
             self._workspace._set_last_display(None)
             return self._web.execute(name, params)
-        return self._workspace.execute(name, params)
+        if name == "TaskStop":
+            return self._stop_task(params)
+        result = self._workspace.execute(name, params)
+        if (
+            name == "Bash" and self.allows("TaskStop")
+            and result.get("data", {}).get("backgrounded")
+        ):
+            data = result["data"]
+            hint = (
+                f"Background limit: {data['hard_timeout_seconds']}s from handoff."
+                f" Use TaskStop with task_id {data['command_id']} if no longer needed."
+                " Otherwise end your turn when ready and Snow will wait for the result."
+            )
+            result["note"] = " ".join(filter(None, (result.get("note"), hint)))
+        return result
+
+    def _stop_task(self, params: dict) -> dict:
+        if (
+            not isinstance(params, dict)
+            or set(params) != {"task_id"}
+            or not isinstance(params["task_id"], str)
+        ):
+            return _error("invalid_params", "Specify one background task_id.")
+        task_id = params["task_id"]
+        if not self.run_commands or task_id not in self.run_commands:
+            return _error("not_found", "Unknown background task ID.")
+        info = self.background.stop_for_model(task_id)
+        if info is None:
+            return _error("not_found", "Unknown background task ID.")
+        log_event("agent_bg_stop", command_id=task_id, pid=info.pid, status=info.status)
+        return {"ok": True, "data": {"task_id": task_id, "status": info.status}}
 
     def _execute_enter_worktree(self, params: dict) -> dict[str, Any]:
         """Run read-only pre-checks for ``EnterWorktree``, then park for user approval."""

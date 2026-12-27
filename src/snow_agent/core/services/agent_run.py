@@ -12,7 +12,9 @@ from ..agent_runtime import (
     AgentRuntime,
     RuntimeEvent,
     RuntimeSpec,
+    TurnEnded,
     TurnEventObserved,
+    TurnStarted,
 )
 from ..errors import SnowError
 
@@ -39,6 +41,7 @@ def agent_run_task(
     worktree: str | None = None,
     worktree_base: str | None = None,
     report_recovery: Callable[[str], None] | None = None,
+    report_background_wait: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run one foreground agent task and its background continuations.
 
@@ -97,6 +100,32 @@ def agent_run_task(
 
         runtime.subscribe(_observe)
 
+    wait_notice: asyncio.TimerHandle | None = None
+    if report_background_wait is not None:
+        def _report_wait() -> None:
+            if runtime.closed or runtime.turn_running:
+                return
+            names = [cmd.command_id for cmd in runtime.running_background_commands()]
+            if runtime.has_running_subagents:
+                names.append("Subagent")
+            if names:
+                report_background_wait("Waiting for background work to finish: " + ", ".join(names))
+
+        def _track_wait(event: RuntimeEvent) -> None:
+            nonlocal wait_notice
+            if not isinstance(event, (TurnStarted, TurnEnded)):
+                return
+            if wait_notice is not None:
+                wait_notice.cancel()
+                wait_notice = None
+            if (
+                isinstance(event, TurnEnded) and event.outcome == "finished"
+                and event.error is None and runtime.has_background_work
+            ):
+                wait_notice = asyncio.get_running_loop().call_later(5, _report_wait)
+
+        runtime.subscribe(_track_wait)
+
     worktree_summary: dict[str, Any] | None = None
 
     async def _drive() -> Any:
@@ -122,6 +151,8 @@ def agent_run_task(
                     runtime.submit(task)
                 return await runtime.wait_for_completion()
         finally:
+            if wait_notice is not None:
+                wait_notice.cancel()
             if watched:
                 loop.remove_signal_handler(signal.SIGINT)
             try:

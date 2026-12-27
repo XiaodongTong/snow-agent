@@ -59,7 +59,7 @@ Caps (module constants):
 
 - ``MAX_BASH_COMMAND_CHARS`` characters per command (8192)
 - ``MIN_BASH_TIMEOUT_SECONDS`` / ``DEFAULT_BASH_TIMEOUT_SECONDS`` /
-  ``MAX_BASH_TIMEOUT_SECONDS`` timeout range (1 / 120 / 600)
+  ``MAX_BASH_TIMEOUT_SECONDS`` timeout range (1 / 30 / 600)
 - ``MAX_BASH_HEAD_BYTES`` / ``MAX_BASH_TAIL_BYTES`` head and ring-tail
   segments buffered per output stream (64 KiB / 192 KiB); the middle is
   skipped and counted, ``MAX_BASH_STREAM_BYTES`` is their 256 KiB sum
@@ -71,6 +71,7 @@ Caps (module constants):
 from __future__ import annotations
 
 import contextlib
+import copy
 import os
 import select
 import shutil
@@ -80,11 +81,14 @@ import subprocess
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .agent_background import (
     MAX_BASH_HARD_TIMEOUT_SECONDS as MAX_BASH_HARD_TIMEOUT_SECONDS,
+)
+from .agent_background import (
     BackgroundCommandManager,
 )
 from .agent_tool_cancel import tool_cancelled
@@ -185,6 +189,51 @@ BASH_SCHEMA: dict[str, Any] = {
         "additionalProperties": False,
     },
 }
+
+
+@dataclass(frozen=True)
+class RunBashLimits:
+    """Per-command limits for the main conversation of a non-interactive run."""
+
+    default: int
+    maximum: int
+
+    @classmethod
+    def from_env(cls) -> RunBashLimits:
+        def seconds(name: str) -> int:
+            try:
+                ms = int(os.environ.get(name, "0"))
+            except ValueError:
+                return 0
+            return (ms + 999) // 1000 if 0 < ms <= 2**53 - 1 else 0
+
+        default = max(600, seconds("BASH_DEFAULT_TIMEOUT_MS"))
+        return cls(default, max(7200, default, seconds("BASH_MAX_TIMEOUT_MS")))
+
+    def schema(self) -> dict[str, Any]:
+        schema = copy.deepcopy(BASH_SCHEMA)
+        schema["description"] = (
+            "Run a non-interactive shell command with closed stdin. Returns stdout,"
+            " stderr and exit code. Large outputs keep the head and tail. Commands"
+            " still running after the foreground wait continue in the background."
+            " Snow waits for results automatically. Use TaskStop for unneeded commands."
+        )
+        properties = schema["parameters"]["properties"]
+        properties["timeout"]["description"] = (
+            f"Foreground wait in seconds (default {DEFAULT_BASH_TIMEOUT_SECONDS})."
+            " Use background_timeout for long tests and builds."
+        )
+        properties["background_timeout"] = {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": self.maximum,
+            "description": (
+                f"Seconds allowed from background handoff (default {self.default},"
+                f" maximum {self.maximum}). Applies to both automatic and requested"
+                " handoffs. On expiry Snow stops the process group and reports the timeout."
+            ),
+        }
+        return schema
 
 
 class _ShellFailure(Exception):
@@ -405,7 +454,7 @@ class BashTool:
 
     When constructed with a :class:`BackgroundCommandManager`, ``timeout`` acts
     as the foreground wait window and commands still running past it hand off
-    to the background manager (up to the 24-hour hard limit). Without a
+    to the background manager for enforcement of their deadline. Without a
     background manager (e.g. deterministic Goal ``--check`` commands),
     ``timeout`` stays a hard termination limit.
     """
@@ -420,6 +469,7 @@ class BashTool:
         self._root = root
         self._background = background
         self._hard_timeout = hard_timeout
+        self.run_limits: RunBashLimits | None = None
         self._turn_token: object | None = None
         self._env: dict[str, str | None] | None = None
         self._lock = threading.Lock()
@@ -545,7 +595,10 @@ class BashTool:
             self._interrupted = False
         try:
             cwd = self._working_directory(params.get("workdir"))
-            return {"ok": True, "data": self._run(command, timeout, cwd)}
+            limit = None
+            if self.run_limits is not None:
+                limit = params.get("background_timeout", self.run_limits.default)
+            return {"ok": True, "data": self._run(command, timeout, cwd, background_timeout=limit)}
         except _ShellFailure as failure:
             return {
                 "ok": False,
@@ -608,7 +661,10 @@ class BashTool:
             return self._hard_timeout
         return MAX_BASH_HARD_TIMEOUT_SECONDS
 
-    def _run(self, command: str, timeout: int, cwd: Path | None = None) -> dict[str, Any]:
+    def _run(
+        self, command: str, timeout: int, cwd: Path | None = None, *,
+        background_timeout: int | None = None,
+    ) -> dict[str, Any]:
         argv = self._shell_argv(command)
         started_at = time.monotonic()
         try:
@@ -669,8 +725,9 @@ class BashTool:
             hard_limit = False
             effective_timeout = timeout
         else:
-            hard_cap = self._effective_hard_timeout()
-            fg_wait = min(timeout, hard_cap)
+            hard_cap = background_timeout or self._effective_hard_timeout()
+            handoff = background_timeout is not None or hard_cap > timeout
+            fg_wait = timeout if handoff else hard_cap
             exited = self._wait_foreground(proc, fg_wait)
             if exited:
                 timed_out = False
@@ -680,7 +737,7 @@ class BashTool:
                 with self._lock:
                     was_interrupted = self._interrupted or self._interrupt_pending
                     turn_token = self._turn_token
-                    if not was_interrupted and hard_cap > timeout:
+                    if not was_interrupted and handoff:
                         # Hand off ownership atomically before releasing the lock
                         # so a racing interrupt() won't kill an adopted process.
                         self._proc = None
@@ -689,7 +746,7 @@ class BashTool:
                     timed_out = False
                     hard_limit = False
                     effective_timeout = timeout
-                elif hard_cap <= timeout:
+                elif not handoff:
                     self._kill_and_wait_hard(proc)
                     timed_out = True
                     hard_limit = True
@@ -705,6 +762,7 @@ class BashTool:
                         started_at=started_at,
                         timeout=timeout,
                         hard_cap=hard_cap,
+                        from_handoff=background_timeout is not None,
                         turn_token=turn_token,
                     )
         # Nothing started by this call outlives it: terminate whatever is
@@ -747,6 +805,7 @@ class BashTool:
         started_at: float,
         timeout: int,
         hard_cap: int,
+        from_handoff: bool,
         turn_token: object | None,
     ) -> dict[str, Any]:
         """Register the still-running process in the background manager and return."""
@@ -761,6 +820,7 @@ class BashTool:
             started_at=started_at,
             foreground_wait_seconds=timeout,
             hard_timeout_seconds=hard_cap,
+            from_handoff=from_handoff,
             owner_turn_token=turn_token,
             build_envelope=self._envelope,
             terminate_survivors=self._terminate_survivors,

@@ -11,6 +11,7 @@ from ...agent_background import (
     SubagentNotification,
     format_background_notification,
 )
+from ...agent_capability_tools import AgentTools
 from ...agent_events import (
     BackgroundNotificationDelivered,
     ModelRecoveryWait,
@@ -27,6 +28,7 @@ from ...agent_events import (
     UsageUpdated,
 )
 from ...agent_models import read_api_key
+from ...agent_shell import RunBashLimits
 from ...errors import SnowError
 from ...logutil import log_event
 from ..context import (
@@ -64,6 +66,7 @@ class TurnLoop:
     def __init__(
         self,
         *,
+        oneshot: bool,
         binding: SessionBinding,
         activity: ActivityState,
         inputs: InputState,
@@ -75,6 +78,7 @@ class TurnLoop:
         retry_pending: Callable[[], None],
         save_transcript: Callable[..., bool],
     ) -> None:
+        self.oneshot = oneshot
         self.binding = binding
         self.activity = activity
         self.inputs = inputs
@@ -206,6 +210,12 @@ class TurnLoop:
     async def drive(self, run_id: int, generation: int, turn: TurnInput) -> None:
         """Drive one turn to completion, commit once, emit ``TurnEnded``, and release the slot."""
         slot = TurnOutcomeSlot()
+        # Goal workers use their own driver. Chat, side questions and Buddy keep
+        # their existing background lifetimes.
+        tools = self.binding.tools if self.oneshot else None
+        if isinstance(tools, AgentTools):
+            tools.workspace.set_run_limits(RunBashLimits.from_env())
+            tools.run_commands = ()
         try:
             async for event, pause_on_error in stream_single_turn(
                 session=self.binding.session,
@@ -229,6 +239,13 @@ class TurnLoop:
             res = slot.result
             if res is not None and self.activity.is_active(run_id, generation):
                 self.task.record(res)
+                if (
+                    isinstance(tools, AgentTools)
+                    and res.outcome == "finished"
+                    and not res.persist_error
+                ):
+                    for command in tools.background.running_commands():
+                        log_event("agent_bg_wait", command_id=command.command_id, pid=command.pid)
                 await self.events.emit(
                     TurnEnded(
                         session_id=self.binding.session_id,
@@ -240,6 +257,9 @@ class TurnLoop:
                     )
                 )
         finally:
+            if isinstance(tools, AgentTools):
+                tools.workspace.set_run_limits(None)
+                tools.run_commands = None
             self.finish(run_id, generation)
 
     async def compact(self, run_id: int, generation: int) -> None:

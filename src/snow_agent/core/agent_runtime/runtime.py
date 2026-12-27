@@ -64,6 +64,7 @@ from .session.side import buddy_model, side_spec
 from .session.switching import SessionSwitcher
 from .session.worktree import WorktreeController
 from .state import (
+    ONESHOT_CAPABILITIES,
     ModelSwitchResult,
     RuntimeCapabilities,
     RuntimeOutcome,
@@ -126,6 +127,7 @@ class AgentRuntime:
             ),
         )
         self._turn_loop = TurnLoop(
+            oneshot=self.capabilities == ONESHOT_CAPABILITIES,
             binding=binding,
             activity=self._state.activity,
             inputs=self._state.inputs,

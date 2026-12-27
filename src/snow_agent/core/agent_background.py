@@ -3,7 +3,7 @@
 When a built-in agent ``Bash`` command exceeds its foreground wait window, the
 tool hands the running process group and its stream drainers off to one
 :class:`BackgroundCommandManager` owned by the session's tools instead of
-killing it. The manager watches each running command up to the 24-hour hard
+killing it. The manager watches each running command up to its hard
 cap, collects bounded final output when it ends, queues a self-contained
 completion notification for the agent loop, and guarantees cleanup on turn
 cancellation (only commands spawned by that cancelled turn), session switch
@@ -304,6 +304,7 @@ class _RunningCommand:
         backgrounded_at: float,
         foreground_wait_seconds: int,
         hard_timeout_seconds: int,
+        from_handoff: bool = False,
         owner_turn_token: object | None,
         build_envelope: Callable[..., dict[str, Any]],
         terminate_survivors: Callable[[subprocess.Popen[bytes]], None],
@@ -320,13 +321,15 @@ class _RunningCommand:
         self.backgrounded_at = backgrounded_at
         self.foreground_wait_seconds = foreground_wait_seconds
         self.hard_timeout_seconds = hard_timeout_seconds
-        self.hard_deadline = started_at + hard_timeout_seconds
+        self.from_handoff = from_handoff
+        origin = backgrounded_at if from_handoff else started_at
+        self.hard_deadline = origin + hard_timeout_seconds
         self.owner_turn_token = owner_turn_token
         self.build_envelope = build_envelope
         self.terminate_survivors = terminate_survivors
         self.reap_child = reap_child
         self.done_event = threading.Event()
-        self.terminate_reason: str | None = None  # "user" | "turn_cancelled" | "shutdown"
+        self.terminate_reason: str | None = None  # "user" | "model" | "turn_cancelled" | "shutdown"
         self.suppress_notification = False
         self.watcher: threading.Thread | None = None
 
@@ -419,6 +422,7 @@ class BackgroundCommandManager:
         started_at: float,
         foreground_wait_seconds: int,
         hard_timeout_seconds: int,
+        from_handoff: bool = False,
         owner_turn_token: object | None,
         build_envelope: Callable[..., dict[str, Any]],
         terminate_survivors: Callable[[subprocess.Popen[bytes]], None],
@@ -441,6 +445,7 @@ class BackgroundCommandManager:
                 backgrounded_at=now,
                 foreground_wait_seconds=foreground_wait_seconds,
                 hard_timeout_seconds=hard_timeout_seconds,
+                from_handoff=from_handoff,
                 owner_turn_token=owner_turn_token,
                 build_envelope=build_envelope,
                 terminate_survivors=terminate_survivors,
@@ -458,7 +463,7 @@ class BackgroundCommandManager:
         return info
 
     def _watch(self, entry: _RunningCommand) -> None:
-        """Wait until ``entry.proc`` ends or reaches its 24h hard deadline."""
+        """Wait until ``entry.proc`` ends or reaches its deadline."""
         proc = entry.proc
         timed_out = False
         try:
@@ -506,11 +511,18 @@ class BackgroundCommandManager:
                 hard_limit=True,
             )
             note_parts: list[str] = []
+            if effective_timed_out and entry.from_handoff:
+                note_parts.append(
+                    f"Background time limit of {entry.hard_timeout_seconds}s reached."
+                    " If still needed, rerun with a longer background_timeout in seconds."
+                )
             if data.get("note"):
                 note_parts.append(str(data["note"]))
             terminated_by_user = terminate_reason == "user"
             if terminated_by_user:
                 note_parts.append("The command was stopped by the user.")
+            elif terminate_reason == "model":
+                note_parts.append("The command was stopped by the agent.")
             elif terminate_reason == "turn_cancelled":
                 note_parts.append("The command was terminated because its turn was cancelled.")
             elif terminate_reason == "shutdown":
@@ -519,7 +531,7 @@ class BackgroundCommandManager:
 
             if terminate_reason == "turn_cancelled":
                 status: BackgroundStatus = "cancelled"
-            elif terminate_reason in ("user", "shutdown"):
+            elif terminate_reason in ("user", "model", "shutdown"):
                 status = "stopped"
             elif effective_timed_out:
                 status = "timed_out"
@@ -705,12 +717,23 @@ class BackgroundCommandManager:
         self, command_id: str, *, by_user: bool = True
     ) -> BackgroundCommandInfo | None:
         """Terminate one running background command; returns its settled info or None."""
+        return self._stop_command(command_id, "user" if by_user else "shutdown")
+
+    def stop_for_model(self, command_id: str) -> BackgroundCommandInfo | None:
+        """Keep the normal completion notification, including a racing natural exit."""
+        return self._stop_command(command_id, "model")
+
+    def _stop_command(self, command_id: str, reason: str) -> BackgroundCommandInfo | None:
         with self._lock:
             entry = self._running.get(command_id)
             if entry is None:
+                if reason == "model":
+                    return next((c for c in self._finished if c.command_id == command_id), None)
                 return None
-            entry.terminate_reason = "user" if by_user else "shutdown"
-            entry.suppress_notification = not by_user
+            if reason == "model" and (entry.terminate_reason or entry.proc.poll() is not None):
+                return entry.snapshot_live(include_output=False)
+            entry.terminate_reason = reason
+            entry.suppress_notification = reason == "shutdown"
         _kill_process_group(entry.proc)
         entry.done_event.wait(timeout=_STOP_GRACE_SECONDS * 3)
         return self.get_command(command_id, include_output=True)

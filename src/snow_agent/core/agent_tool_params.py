@@ -39,6 +39,7 @@ BUILTIN_TOOLS = (
     "Write",
     "Edit",
     "Bash",
+    "TaskStop",
     "WebFetch",
     "WebSearch",
     *HISTORY_SCHEMAS,
@@ -266,7 +267,9 @@ def _bash_timeout(params: dict[str, Any], notes: list[str]) -> None:
         )
 
 
-def canonical_arguments(name: str, raw: object) -> tuple[dict[str, Any], tuple[str, ...]]:
+def canonical_arguments(
+    name: str, raw: object, *, schema: dict | None = None,
+) -> tuple[dict[str, Any], tuple[str, ...]]:
     """``(arguments, notes)`` with ``raw`` mapped onto the schema of ``name``.
 
     A key the schema does not declare but :data:`PARAM_ALIASES` knows moves to
@@ -277,7 +280,7 @@ def canonical_arguments(name: str, raw: object) -> tuple[dict[str, Any], tuple[s
     """
     if not isinstance(raw, Mapping):
         return {}, ()
-    schema = SCHEMA_BY_NAME.get(name) or HISTORY_SCHEMAS.get(name)
+    schema = schema or SCHEMA_BY_NAME.get(name) or HISTORY_SCHEMAS.get(name)
     if schema is None:
         return dict(raw), ()
     parameters = schema["parameters"]

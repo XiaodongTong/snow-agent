@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import os
 import sys
 import threading
 import time
@@ -828,6 +829,81 @@ def test_teardown_arrival_order_queue_a_bg_b_queue_c_with_barrier(
 # ---- Scenario 5: Background Bash & Subagent delivery + pre/post-claim rollback ----
 
 
+def test_oneshot_stops_only_unneeded_bash_and_waits_for_long_test(tmp_path, monkeypatch):
+    cfg, _ = _write_models_yaml(tmp_path)
+    release = tmp_path / "release"
+    adapter = _ScriptedAdapter([
+        _tool_call("service", "Bash", {"command": "sleep 3600", "timeout": 1}),
+        _tool_call("tests", "Bash", {
+            "command": "while [ ! -f release ]; do sleep 0.1; done; echo suite-passed",
+            "timeout": 1, "background_timeout": 7200,
+        }),
+        _tool_call("end", "TaskStop", {"task_id": "bg-1"}),
+        _reply("waiting for tests"),
+        _reply("tests passed"),
+    ])
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: adapter)
+
+    async def run():
+        rt = AgentRuntime.open(RuntimeSpec(config_path=cfg, cwd=tmp_path))
+        try:
+            rt.submit("run tests and stop temporary service")
+            waiter = asyncio.create_task(rt.wait_for_completion())
+            await _wait_idle(rt, lambda: not rt.turn_running)
+            assert "TaskStop" not in adapter.requests[0]["tool_names"]
+            assert "TaskStop" in adapter.requests[2]["tool_names"]
+            stopped = rt.get_background_command("bg-1")
+            assert stopped.status == "stopped" and not stopped.terminated_by_user
+            with pytest.raises(ProcessLookupError):
+                os.kill(stopped.pid, 0)
+            assert not waiter.done()
+            running = rt.get_background_command("bg-2")
+            assert running.status == "running" and running.hard_timeout_seconds == 7200
+            release.touch()
+            outcome = await waiter
+            assert outcome.ok and outcome.reply == "tests passed"
+            assert not rt.has_background_work
+            assert len(adapter.requests) == 5
+            latest = adapter.requests[-1]
+            assert "TaskStop" not in latest["tool_names"]
+            assert _tool_pairs(latest["history"])[-1] == ("TaskStop", "end", True)
+            assert "suite-passed" in _user_texts(latest["history"])[-1]
+        finally:
+            await rt.close()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=15))
+
+
+def test_oneshot_ambiguous_background_decision_keeps_running_until_cancel(tmp_path, monkeypatch):
+    cfg, _ = _write_models_yaml(tmp_path)
+    adapter = _ScriptedAdapter([
+        _tool_call("slow", "Bash", {"command": "sleep 3600", "timeout": 1}),
+        _tool_call("bad", "TaskStop", {"task_id": "bg-1", "extra": "maybe"}),
+        _tool_call("wrong", "TaskStop", {"task_id": "bg-9"}),
+        _reply("stop bg-1"),
+    ])
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: adapter)
+
+    async def run():
+        rt = AgentRuntime.open(RuntimeSpec(config_path=cfg, cwd=tmp_path))
+        try:
+            rt.submit("run a command")
+            waiter = asyncio.create_task(rt.wait_for_completion())
+            await _wait_idle(rt, lambda: not rt.turn_running)
+            assert rt.get_background_command("bg-1").status == "running"
+            assert _tool_pairs(adapter.requests[-1]["history"])[-2:] == [
+                ("TaskStop", "bad", False), ("TaskStop", "wrong", False),
+            ]
+            assert not waiter.done()
+            rt.stop()
+            outcome = await waiter
+            assert not outcome.ok and outcome.error.code == "turn_cancelled"
+        finally:
+            await rt.close()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=15))
+
+
 def test_background_delivery_oneshot_waits_and_goal_waits_before_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -912,6 +988,7 @@ def test_background_delivery_oneshot_waits_and_goal_waits_before_check(
     assert goal_outcome.ok is True
     assert goal_outcome.goal is not None and goal_outcome.goal.status == "achieved"
     assert goal_outcome.goal.completed_rounds == 1
+    assert "TaskStop" not in adapter2.requests[1]["tool_names"]
     assert store2.get_session_meta(goal_outcome.session_id).turn_count == 2
 
     # 3. Subagent background completion in one-shot Runtime waits and delivers before returning.

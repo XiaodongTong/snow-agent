@@ -1,22 +1,8 @@
 """Workspace file tools for the built-in agent loop.
 
-Implements the six workspace tools the model may call during an agent
-round - ``Glob``, ``Grep``, ``Read``, ``Write``, ``Edit`` and ``Bash`` - as
-one ``WorkspaceTools`` instance bound to a single workspace root. The Edit
-replacement engine lives in :mod:`~snow_agent.core.agent_edit`, the Bash
-process runner in :mod:`~snow_agent.core.agent_shell` and the ignore rules
-of file discovery in :mod:`~snow_agent.core.agent_ignore`; all reuse this
-module's path-resolution boundary, atomic writer and result-envelope
-contract, and their size caps are documented there. Paths follow ordinary
-filesystem semantics: relative paths anchor at the workspace root, absolute
-paths and ``..`` are honored as given, symlinks are followed on direct
-access and traversal follows them with loop protection, and no path -
-inside or outside the workspace, including ``.git/`` or ``.env`` style
-entries and key files - is blocked on direct access. Glob and Grep discover
-files the way ``git status`` does (ignore files honored, ``.git`` never
-entered), and Glob additionally skips hidden entries unless asked. Results
-report files inside the workspace as workspace-relative posix paths and
-files outside it as normalized absolute posix paths.
+Glob and Grep honor ignore files and skip ``.git``. Explicit paths may be
+absolute or workspace-relative and may follow symlinks. File results use
+workspace-relative paths inside the root and absolute paths elsewhere.
 
 Tool failures are returned to the model as ``{"ok": False, "error": ...}``
 result objects and never raised - only contract violations outside a tool
@@ -86,7 +72,7 @@ from .agent_images import (
     read_png_bytes,
 )
 from .agent_project_instructions import note_access
-from .agent_shell import BashTool
+from .agent_shell import BashTool, RunBashLimits
 from .agent_tool_cancel import tool_cancelled
 from .agent_tool_params import canonical_arguments
 from .agent_tool_results import TOOL_RESULT_PAGE_BYTES
@@ -477,6 +463,11 @@ class WorkspaceTools:
         """Tag foreground Bash calls with the running turn token."""
         self._bash.set_turn_token(token)
 
+    def set_run_limits(self, limits: RunBashLimits | None) -> None:
+        self._bash.run_limits = limits
+        schema = limits.schema() if limits else SCHEMA_BY_NAME["Bash"]
+        self._schemas = {**self._schemas, "Bash": schema}
+
     def set_env(self, env: dict[str, str | None] | None) -> None:
         self._bash.set_env(env)
 
@@ -561,7 +552,7 @@ class WorkspaceTools:
         schema = self._schemas[name]
         if not isinstance(params, dict):
             raise ToolFailure("invalid_params", "Tool parameters must be a JSON object.")
-        args, repairs = canonical_arguments(name, params)
+        args, repairs = canonical_arguments(name, params, schema=schema)
         ignored = validate_params(schema, args)
         try:
             result = self._run(name, args)
