@@ -104,8 +104,9 @@ BROWSER_CONNECT = _leaf(
         " (Chrome/Edge with remote debugging enabled at"
         " chrome://inspect/#remote-debugging, or the Playwright Bridge"
         " extension). If already attachable, attaches immediately and records"
-        " session state; otherwise prints minimal setup instructions and polls"
-        " up to --wait (use --wait 0s for an immediate probe)."
+        " session state. While waiting, tries to open the Chrome/Edge remote"
+        " debugging settings once if needed, gives authorization guidance and"
+        " polls up to --wait. Use --wait 0s to skip waiting and settings."
     ),
     options=(
         _value(
@@ -147,6 +148,7 @@ BROWSER_CONNECT = _leaf(
     side_effects=(
         "Bootstraps managed @playwright/cli if missing, attaches a session to"
         " the user's browser and records state under <config_dir>/browser/sessions/."
+        " May open a settings tab. Only the user can enable debugging."
     ),
     next_steps=(
         "snow-agent browser run -- snapshot",
@@ -156,7 +158,7 @@ BROWSER_CONNECT = _leaf(
 
 BROWSER_RUN = _leaf(
     path=("browser", "run"),
-    summary="Run a @playwright/cli command with workspace isolation and safe Chrome attach.",
+    summary="Run a browser action in the user's existing Chrome or Edge by default.",
     usage=(
         "snow-agent browser run [--session NAME] [--attach auto|cdp|extension|none]"
         " [--isolated] [--json] [--] [ARGS...]"
@@ -165,8 +167,11 @@ BROWSER_RUN = _leaf(
         "Executes @playwright/cli in <config_dir>/browser/sessions/<session>/"
         " so snapshots (.yml) and screenshots (.png) never pollute the user's"
         " git workspace. Bootstraps managed Node/@playwright/cli lazily on"
-        " first run. With --attach auto (default), attaches to a live real"
-        " Chrome/Edge if ready or falls back to an isolated browser session."
+        " first run. With --attach auto (default), browser actions require a"
+        " live Chrome/Edge connection via CDP or extension. If unavailable,"
+        " use browser connect and retry in the same session. Open creates a"
+        " new tab in the attached browser. Only use --isolated or --attach none"
+        " for an explicitly requested separate browser with its own session name."
         " Refuses close/close-all while attached to real Chrome so the user's"
         " browser is never terminated. Place playwright-cli flags (such as"
         " --headed or --full-page) after '--'."
@@ -199,7 +204,7 @@ BROWSER_RUN = _leaf(
     ),
     examples=(
         "snow-agent browser run -- open https://example.com",
-        "snow-agent browser run --isolated open https://example.com",
+        "snow-agent browser run -- tab-list",
         "snow-agent browser run -- snapshot",
         "snow-agent browser run -- screenshot --full-page",
     ),
@@ -209,12 +214,12 @@ BROWSER_RUN = _leaf(
         " exit_code, stdout, stderr, artifacts, bootstrapped}."
     ),
     errors=(
-        ("invalid_arguments", "No playwright-cli arguments were provided."),
+        ("invalid_arguments", "Missing command or incompatible session or launch options."),
         ("invalid_option_value", "Invalid --attach value."),
         ("invalid_browser_session", "Invalid --session name."),
         (
             "browser_not_attachable",
-            "--attach cdp/extension required real Chrome but none is ready.",
+            "No real browser connection is ready for auto, cdp or extension.",
         ),
         (
             "browser_attached_close_blocked",

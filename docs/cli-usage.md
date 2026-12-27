@@ -937,6 +937,8 @@ tag: blue
 
 `agent chat`、`agent run` 和 Goal Worker 的主会话 system 以固定英文提示词开头。模型在用户请求范围内自行判断是否调用工具、选用哪些工具及其顺序。提示词要求遵循适用的项目指令、保留已有改动、验证变更，默认用用户的语言交付，并区分事实、推断和未知。Plan 模式下，Plan 指令接在这段提示词之后。工作区路径、受管 worktree 说明（隔离期间）、技能摘要和聊天规则放在随后的 user 消息里，不进入 system。子会话使用角色自己的 system 指令，并附带一段作用域说明：父会话已经装入的规则不能代替子会话自己的发现，也不能授权写入。Goal Reviewer 和摘要请求不使用这段主提示词，也不自动装入项目指令。
 
+主、子 Agent 在权限范围内直接执行操作请求，自行处理环境准备、失败恢复与结果验证。只有需要本人授权、登录等情况才提示用户完成对应步骤，随后继续原任务。用户只咨询操作方法时按问题提供说明。
+
 普通编码请求由内置 Agent 在当前工作区直接完成，常规修改不得主动调用 `EnterWorktree`（仅在用户明确要求使用 worktree 或隔离分支时请求）。要求交付可运行的改动时，仅生成方案或取得委派任务 ID 不算完成。主、子会话的系统提示都限定了以下权限。
 
 - 通过 Snow CLI 或外部 Agent 委派工作需要用户明确要求委派、交给其他 Agent 或交到后台执行。会话内的 `Subagent` 和 Bash 命令转后台仍按各自的工具契约执行。
@@ -1101,10 +1103,11 @@ snow-agent browser clean [--session NAME] [--all] [--json]
   - 浏览器选择：生成 `<配置目录>/browser/cli.config.json`，优先使用本机已安装的 Chrome 或 Microsoft Edge（`channel: "chrome"` / `"msedge"`）；仅当显式传入 `--install-browser` 或本机未检测到 Chrome/Edge 时下载 Playwright 随带 Chromium。
 - **状态查询（`browser status`）**：严格只读、零副作用，不创建文件也不触发下载或安装；报告 Node、playwright-cli、系统浏览器、实时可附着目标（CLI 已安装时通过 `playwright-cli list --all` 探测）及 `<配置目录>/browser/sessions/` 下的会话产物目录。
 - **真实浏览器登录态复用（`browser connect` / `browser run --attach`）**：
-  - `connect` 探测 `playwright-cli list --all` 查找实时可附着的 Chrome/Edge（支持在 `chrome://inspect/#remote-debugging` 开启远程调试的 CDP 模式 `cdp`，以及 Playwright Bridge 扩展模式 `extension`，`--mode auto` 自动选择）。已有目标时立即附着并记录会话状态；未就绪时在 stderr 打印最小开启指引并轮询等待至 `--wait`（默认 `60s`，`--wait 0s` 为立即探测）。
-  - `run` 默认 `--attach auto`：存在实时可附着的真实浏览器时附着执行，否则自动回退隔离会话；`--attach cdp` / `--attach extension` 强制要求真实浏览器（未就绪报 `browser_not_attachable`）；`--isolated`（等价 `--attach none`）强制使用干净的隔离浏览器。传递给 `playwright-cli` 的选项（如 `--headed`、`--full-page`）放在 `--` 之后。
+  - `connect` 探测 `playwright-cli list --all` 查找实时可附着的 Chrome/Edge（支持在 `chrome://inspect/#remote-debugging` 开启远程调试的 CDP 模式 `cdp`，以及 Playwright Bridge 扩展模式 `extension`，`--mode auto` 自动选择）。优先沿用同一目录和名称的实时连接。等待时检测到远程调试未开启，会尝试打开一次 Chrome 或 Edge 的设置页（`chrome://inspect/#remote-debugging` 或 `edge://inspect/#remote-debugging`），由用户勾选允许远程调试并确认浏览器授权。普通文本模式在 stderr 给出指引。轮询等待至 `--wait`（默认 `60s`，`--wait 0s` 只尝试立即连接，不打开设置页）。
+  - `run` 默认 `--attach auto`：页面操作要求连接日常 Chrome/Edge，按 CDP、扩展的顺序尝试。可用 `--attach cdp` 或 `--attach extension` 限定方式。连接不可用时返回 `browser_not_attachable`，内置 Agent 自行运行 `connect` 等待授权，连接成功后在同一会话重试待执行的操作。
+  - `open [URL]` 在已连接的浏览器中新建标签页，保留原标签和登录态。需要操作已有页面时先用 `tab-list`、`tab-select` 选中目标标签。仅明确要求独立环境时用 `--isolated`（等价 `--attach none`），选择与已连接浏览器不同的会话名。将 `--session` 放在 `--` 前，Playwright 选项放在其后。
 - **产物隔离与真实浏览器保护**：
-  - `run` 以 `<配置目录>/browser/sessions/<session>/`（默认 `default`）为工作目录执行，镜像托管 `cli.config.json` 并在 `open`/`attach` 时传入 `--config=...`（用户显式指定 `--config` 时优先）；命令返回新增或更新的 `.yml`/`.yaml`/`.png` 产物路径，内置 Agent 可用 `Read`/`Grep` 读取快照或用 `Read` 直接查看 PNG 截图。
+  - `run` 以 `<配置目录>/browser/sessions/<session>/`（默认 `default`）为工作目录执行，镜像托管 `cli.config.json` 并在隔离浏览器的 `open` 或真实浏览器的 `attach` 时传入 `--config=...`（用户显式指定 `--config` 时优先）；命令返回新增或更新的 `.yml`/`.yaml`/`.png` 产物路径，内置 Agent 可用 `Read`/`Grep` 读取快照或用 `Read` 直接查看 PNG 截图。
   - 附着真实 Chrome/Edge 期间，拦截 `close` 与 `close-all` 并返回 `browser_attached_close_blocked`，避免误关用户浏览器（提示改用 `tab-close` 或 `detach`）。
   - `clean` 仅删除 `<配置目录>/browser/sessions/` 下的临时会话目录（省略 `--session`/`--all` 时清理 `default`，二者不可同时传入），从不关闭用户真实 Chrome。
 - **与内置 Agent 的协作**：`core/agent_shell_readonly.py` 将 `snow browser status` 以及只读 `snow browser run` 子命令（`open`、`goto`、`snapshot`、`screenshot`、`console`、`network`、`list`、`tab-list`、`tab-select`、`pdf`、`title`、`url`、`--help`，且不含越界 `--output`/`--filename` 参数）归类为只读命令（不开工作区变更观察窗口）；带副作用子命令（如 `click`、`fill`、`type`、`press`、`eval`、`run-code`、`setup`、`connect`、`clean`、`close` 等）不归为只读。内置 `browser` Skill 与 `browser` 子 Agent 角色默认可用（Plan 模式禁用 `browser` 角色）。

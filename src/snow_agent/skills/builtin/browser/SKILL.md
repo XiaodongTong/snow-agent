@@ -1,13 +1,14 @@
 ---
 name: browser
 description: >-
-  Automate and inspect web pages with `snow browser` (Playwright CLI),
-  reusing the user's real Chrome session or an isolated browser.
+  Operate the user's everyday Chrome or Edge directly with `snow browser`.
+  Reuse login state, handle setup and connection yourself, and use isolation
+  only on explicit user request.
 ---
 
 # browser
 
-Drive a real or isolated browser through `snow browser` using `Bash`, and
+Run `snow browser` yourself using `Bash`, and
 inspect saved snapshot and screenshot artifacts with `Read`, `Grep`, and
 `Glob`. This skill provides workflow instructions only; it grants no extra
 tools or permissions.
@@ -24,8 +25,7 @@ tools or permissions.
 - `snow browser run [--session NAME] [--attach auto|cdp|extension|none] [--isolated] -- <playwright-cli args...>`
   — execute browser actions. Auto-bootstraps on first run, stores
   `.playwright-cli/` artifacts under `<config_dir>/browser/sessions/<session>/`
-  so the git workspace stays clean, and attaches real Chrome when available
-  (falling back to an isolated session).
+  so the git workspace stays clean. Auto requires a real browser.
   - Common actions: `open <url>`, `snapshot`, `click <ref>`,
     `fill <ref> <value>`, `type <text>`, `press <key>`, `screenshot`,
     `console`, `network`, `tab-list`, `tab-new`, `tab-select <n>`,
@@ -35,14 +35,23 @@ tools or permissions.
 
 ## Workflow
 
-1. **Check or start directly**: Run `snow browser status` to inspect
-   readiness and attachable browsers, or invoke `snow browser run ...`
-   directly (it auto-bootstraps on first run). If the task requires the
-   user's real logged-in Chrome and none is attached yet, run
-   `snow browser connect` and guide the user to enable remote debugging at
-   `chrome://inspect/#remote-debugging`. Use `--attach cdp` or
-   `--attach extension` to require real Chrome, or `--isolated` /
-   `--attach none` for a clean isolated browser.
+1. **Act directly and reuse login state**. For readiness questions check
+   `snow browser status` yourself. For actions keep the same session throughout.
+   Use `snow browser run -- open <url>` for a new tab, or `tab-list` and
+   `tab-select` for an existing tab. Use `goto` only to navigate that tab.
+   Never suggest or select `--isolated` or `--attach none` unless the user
+   explicitly requests a separate browser or a clean login state.
+   - If authorization is needed or `browser_not_attachable` occurs, tell the
+     user what to click before waiting. Run `snow browser connect` yourself
+     with the same session and a Bash timeout of 90 seconds. It attempts to
+     open the settings page when needed. Ask the user to enable remote
+     debugging there (Chrome: `chrome://inspect/#remote-debugging`, Edge:
+     `edge://inspect/#remote-debugging`) or approve the connection prompt.
+     Never ask the user to run shell commands. If waiting times out, check
+     readiness again and report the specific remaining browser step.
+   - On connection, retry the pending action automatically. Verify the target
+     tab and site login before claiming success. If sign-in is needed, let
+     the user sign in there and continue in that tab.
 2. **Prefer snapshots and element refs**: Run `snapshot` to inspect the DOM
    and obtain element `ref` handles for `click <ref>`, `fill <ref> <value>`,
    `type <text>`, and `press <key>`. Inspect saved snapshot `.yml` files

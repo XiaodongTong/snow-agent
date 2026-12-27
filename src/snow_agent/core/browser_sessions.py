@@ -51,11 +51,16 @@ _ARTIFACT_SUFFIXES = (".yml", ".yaml", ".png")
 _CLOSE_COMMANDS = frozenset({"close", "close-all"})
 _CONFIG_SUBCOMMANDS = frozenset({"open", "attach"})
 _SESSIONLESS_SUBCOMMANDS = frozenset({"list", "close-all", "install-browser"})
+_LAUNCH_VALUE_OPTIONS = frozenset({"--browser", "--config", "--device", "--idle-timeout", "--profile"})
 
-_CDP_ATTACH_RE = re.compile(r"--cdp=([A-Za-z0-9._:/-]+)")
+_CDP_ATTACH_RE = re.compile(r'--cdp=(?:"([^"\r\n]+)"|([A-Za-z0-9._:/-]+))')
 _EXT_ATTACH_RE = re.compile(r"--extension(?:=([A-Za-z0-9._-]+))?")
 _BULLET_NAME_RE = re.compile(r"^-\s+([A-Za-z0-9._-]+)\s*:\s*$")
 _DATA_DIR_RE = re.compile(r"data-dir\s*:\s*(.+)$", re.IGNORECASE)
+_DEBUG_PAGES = {
+    "chrome": "chrome://inspect/#remote-debugging",
+    "msedge": "edge://inspect/#remote-debugging",
+}
 
 
 @dataclass(frozen=True)
@@ -242,6 +247,7 @@ def parse_list_all_output(text: str) -> dict[str, Any]:
     active_sessions: list[dict[str, Any]] = []
 
     section = ""
+    workspace: str | None = None
     current_name: str | None = None
     current_data_dir: str | None = None
     seen_targets: set[tuple[str, str]] = set()
@@ -252,16 +258,23 @@ def parse_list_all_output(text: str) -> dict[str, Any]:
             continue
         if line.startswith("#"):
             section = line.lstrip("#").strip().lower()
+            workspace = None
             current_name = None
             current_data_dir = None
             continue
 
+        # list --all groups sessions by workspace, relative to the probe cwd.
+        if section == "browsers" and line.endswith(":") and not line.startswith("- "):
+            workspace = line[:-1]
+            continue
         bullet = _BULLET_NAME_RE.match(line)
         if bullet:
             current_name = bullet.group(1)
             current_data_dir = None
             if "attach" not in section and "available" not in section:
                 active_sessions.append({"name": current_name, "attached": False})
+                if workspace:
+                    active_sessions[-1]["workspace"] = workspace
             continue
 
         lower = line.lower()
@@ -271,7 +284,7 @@ def parse_list_all_output(text: str) -> dict[str, Any]:
             continue
 
         if "attach" not in section and "available" not in section and active_sessions:
-            if "attached" in lower:
+            if "(attached)" in lower:
                 active_sessions[-1]["attached"] = True
             if "browser-type:" in lower or "browser:" in lower:
                 active_sessions[-1]["browser"] = line.split(":", 1)[1].strip()
@@ -279,27 +292,34 @@ def parse_list_all_output(text: str) -> dict[str, Any]:
                 active_sessions[-1]["status"] = line.split(":", 1)[1].strip()
             continue
 
-        if "chrome://inspect/#remote-debugging" in lower and "attach" in lower:
+        debug_page = next((url for url in _DEBUG_PAGES.values() if url in lower), None)
+        if debug_page and "attach" in lower:
             needs_enable.append(
                 {
                     "channel": current_name or "chrome",
                     "data_dir": current_data_dir,
-                    "hint": "chrome://inspect/#remote-debugging",
+                    "hint": debug_page,
                 }
             )
             continue
 
         cdp_match = _CDP_ATTACH_RE.search(line)
         if cdp_match and "attach" in lower:
-            channel = cdp_match.group(1)
-            key = ("cdp", channel)
+            endpoint = cdp_match.group(1) or cdp_match.group(2)
+            if _CONTROL_RE.search(endpoint):
+                continue
+            mode = "extension" if endpoint.startswith("extension://") else "cdp"
+            channel = endpoint.removeprefix("remote-debugging://")
+            if mode == "extension":
+                channel = endpoint.removeprefix("extension://").split("/", 1)[0]
+            key = (mode, endpoint)
             if key not in seen_targets:
                 seen_targets.add(key)
                 attachable.append(
                     AttachTarget(
-                        mode="cdp",
+                        mode=mode,
                         channel=channel,
-                        attach_arg=f"--cdp={channel}",
+                        attach_arg=f"--cdp={endpoint}",
                         data_dir=current_data_dir,
                     )
                 )
@@ -379,7 +399,7 @@ def _parse_list_all_json(text: str) -> dict[str, Any] | None:
                 {
                     "channel": channel,
                     "data_dir": data_dir,
-                    "hint": "chrome://inspect/#remote-debugging",
+                    "hint": _DEBUG_PAGES.get(channel, _DEBUG_PAGES["chrome"]),
                 }
             )
     return {
@@ -446,6 +466,9 @@ def probe_attachable_browsers(
         }
 
     parsed = parse_list_all_output(combined)
+    for item in parsed["active_sessions"]:
+        if item.get("workspace"):
+            item["workspace"] = str((Path(cwd) / item["workspace"]).resolve())
     return {
         "probed": proc.returncode == 0,
         "error": None if proc.returncode == 0 else f"exit code {proc.returncode}",
@@ -455,6 +478,8 @@ def probe_attachable_browsers(
 
 def _select_attach_targets(probe: dict[str, Any], mode: str) -> list[AttachTarget]:
     """Return candidate targets ordered by preference for ``mode``."""
+    if probe.get("probed") is False:
+        return []
     raw = probe.get("attachable") or []
     targets = [
         AttachTarget(
@@ -499,6 +524,8 @@ def get_browser_status(
         timeout_s=probe_timeout_s,
     )
     sessions = list_session_dirs(base_dir)
+    for entry in sessions:
+        entry["attached"] = _live_attachment(Path(entry["path"]), live_probe)
     return {
         "ready": bool(node.meets_requirement and cli.source != "missing"),
         "node": node.to_dict(),
@@ -518,22 +545,45 @@ def get_browser_status(
 # ---- Connect ------------------------------------------------------------------
 
 
-def connect_instructions(mode: str) -> list[str]:
-    """Minimal user-facing instructions for enabling real-browser attachment."""
+def _debug_channel(probe: dict[str, Any]) -> str:
+    channels = {item["channel"] for item in probe.get("needs_enable", [])}
+    return next((name for name in _DEBUG_PAGES if name in channels), "chrome")
+
+
+def connect_instructions(mode: str, probe: dict[str, Any]) -> list[str]:
+    """Only browser-side steps require human intervention."""
+    if probe.get("probed") is False:
+        return ["Browser discovery failed. Check the browser runtime and retry discovery."]
+    if _select_attach_targets(probe, mode):
+        return ["Approve the connection prompt in the browser you want to use."]
     if mode == "extension":
         return [
-            "Install and enable the Playwright Bridge extension in Chrome/Edge.",
-            "Keep your browser open with the profile you want to reuse.",
+            "Enable the Playwright Bridge extension in your usual Chrome/Edge profile.",
+            "Keep the browser open and approve the connection prompt.",
         ]
-    steps = [
-        "Open chrome://inspect/#remote-debugging in Chrome and check 'Allow remote debugging'.",
+    url = _DEBUG_PAGES[_debug_channel(probe)]
+    return [
+        f"Enable 'Allow remote debugging' at {url} in your usual browser.",
+        "Approve the connection prompt when it appears.",
     ]
-    if mode == "auto":
-        steps.append(
-            "Or install the Playwright Bridge extension and run"
-            " 'snow browser connect --mode extension'."
-        )
-    return steps
+
+
+def _open_debug_settings(probe: dict[str, Any]) -> None:
+    """Request one settings tab in the installed browser, without changing its flags."""
+    channel = _debug_channel(probe)
+    for browser in detect_system_browsers():
+        if browser.channel == channel:
+            try:
+                subprocess.Popen(
+                    [browser.path, _DEBUG_PAGES[channel]],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                pass  # The instructions include the manual address as a fallback.
+            return
 
 
 def _attempt_attach(
@@ -574,6 +624,48 @@ def _attempt_attach(
     return False, detail or f"attach exited with status {proc.returncode}"
 
 
+def _live_attachment(sdir: Path, probe: dict[str, Any]) -> bool:
+    # An old state file or a namesake in a different workspace is not evidence.
+    workspace = str(sdir.resolve())
+    return bool(probe.get("probed")) and any(
+        item.get("name") == sdir.name and item.get("attached")
+        and item.get("status") in (None, "open")
+        and item.get("workspace", workspace) == workspace
+        for item in probe.get("active_sessions", [])
+    )
+
+
+def _attach_once(
+    cli: PlaywrightCliInfo,
+    node: NodeInfo,
+    config_path: Path,
+    sdir: Path,
+    mode: str,
+    probe: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str]:
+    state = _read_session_state(sdir)
+    if _live_attachment(sdir, probe) and state.get("mode") in ("cdp", "extension") and (
+        mode == "auto" or state.get("mode") == mode
+    ):
+        return state, ""
+
+    detail = probe.get("error") or ""
+    for target in _select_attach_targets(probe, mode):
+        ok, detail = _attempt_attach(
+            cli, node, session=sdir.name, sdir=sdir, target=target, config_path=config_path,
+        )
+        if ok:
+            state = {
+                "attached": True,
+                "mode": target.mode,
+                "channel": target.channel,
+                "attach_arg": target.attach_arg,
+            }
+            _write_session_state(sdir, state)
+            return state, detail
+    return None, detail
+
+
 def connect_browser(
     *,
     mode: str = "auto",
@@ -594,50 +686,36 @@ def connect_browser(
     sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
     _sync_session_config(sdir, config_path)
 
-    instructions = connect_instructions(clean_mode)
     started = time.monotonic()
     deadline = started + max(0.0, wait_s)
     notified_waiting = False
-    last_error: str | None = None
+    opened_settings = False
 
     while True:
         probe = probe_attachable_browsers(cli, node=node, base_dir=base_dir, timeout_s=5.0)
-        candidates = _select_attach_targets(probe, clean_mode)
-        for target in candidates:
-            ok, detail = _attempt_attach(
-                cli,
-                node,
-                session=clean_session,
-                sdir=sdir,
-                target=target,
-                config_path=config_path,
-                timeout_s=10.0,
-            )
-            if ok:
-                _write_session_state(
-                    sdir,
-                    {
-                        "attached": True,
-                        "mode": target.mode,
-                        "channel": target.channel,
-                        "attach_arg": target.attach_arg,
-                    },
-                )
-                return {
-                    "connected": True,
-                    "mode": target.mode,
-                    "channel": target.channel,
-                    "attach_arg": target.attach_arg,
-                    "session": clean_session,
-                    "session_dir": str(sdir),
-                    "bootstrapped": bootstrapped,
-                    "detail": detail,
-                }
-            last_error = detail
+        attached, detail = _attach_once(cli, node, config_path, sdir, clean_mode, probe)
+        if attached:
+            return {
+                "connected": True,
+                "mode": attached["mode"],
+                "channel": attached.get("channel"),
+                "attach_arg": attached.get("attach_arg"),
+                "session": clean_session,
+                "session_dir": str(sdir),
+                "bootstrapped": bootstrapped,
+                "detail": detail,
+            }
 
+        instructions = connect_instructions(clean_mode, probe)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
+        if (
+            not opened_settings and clean_mode != "extension" and probe.get("probed")
+            and probe.get("needs_enable") and not _select_attach_targets(probe, clean_mode)
+        ):
+            _open_debug_settings(probe)
+            opened_settings = True
         if not notified_waiting:
             notified_waiting = True
             if on_waiting is not None:
@@ -657,16 +735,12 @@ def connect_browser(
         if wait_s > 0
         else f"No attachable browser is ready (mode: {clean_mode})."
     )
-    if last_error:
-        msg += f" Last attach attempt failed: {last_error}"
+    if detail:
+        msg += f" Last attach attempt failed: {detail}"
     raise SnowError(
         code,
         msg,
-        next_steps=(
-            *instructions,
-            "Re-run 'snow browser connect' after enabling remote debugging.",
-            "Or run 'snow browser run --isolated -- open <url>' for an isolated session.",
-        ),
+        next_steps=tuple(instructions),
         details={
             "mode": clean_mode,
             "session": clean_session,
@@ -686,7 +760,7 @@ def _extract_pw_subcommand(args: Sequence[str]) -> str | None:
         if skip_next:
             skip_next = False
             continue
-        if token in ("-s", "--session", "--config"):
+        if token in _LAUNCH_VALUE_OPTIONS or token in ("-s", "--session"):
             skip_next = True
             continue
         if token.startswith("-"):
@@ -733,17 +807,24 @@ def _any_session_attached(
     return False
 
 
-def _session_is_active_attached(
-    session: str,
-    state: dict[str, Any],
-    probe: dict[str, Any],
-) -> bool:
-    active_sessions = probe.get("active_sessions") or []
-    for item in active_sessions:
-        if isinstance(item, dict) and item.get("name") == session:
-            if item.get("attached") or state.get("attached"):
-                return True
-    return False
+def _attached_tab_args(args: list[str]) -> list[str]:
+    # Playwright "open" stops even an attached session and launches a new one.
+    # A real browser already has a window. Preserve its current tab and profile.
+    result = []
+    for arg in args:
+        if arg == "--headed":
+            continue
+        option = arg.split("=", 1)[0]
+        if option in _LAUNCH_VALUE_OPTIONS or option in ("--mobile", "--persistent"):
+            raise SnowError(
+                "invalid_arguments",
+                "Cannot change the launch configuration of an existing browser.",
+                next_steps=("Use open with just the URL to create a tab in the current browser.",),
+            )
+        result.append(arg)
+    index = next(i for i, arg in enumerate(result) if arg.lower() == "open")
+    result[index] = "tab-new"
+    return result
 
 
 def run_browser_command(
@@ -781,101 +862,74 @@ def run_browser_command(
 
     subcommand = _extract_pw_subcommand(raw_args)
     state = _read_session_state(sdir)
-    probe: dict[str, Any] | None = None
-
-    # Safety guard: refuse close / close-all if attached to real browser.
-    if subcommand in _CLOSE_COMMANDS:
-        probe = probe_attachable_browsers(cli, node=node, base_dir=base_dir, timeout_s=5.0)
-        is_attached = (
-            bool(state.get("attached"))
-            or _session_is_active_attached(clean_session, state, probe)
-            or (subcommand == "close-all" and _any_session_attached(base_dir, probe))
+    if _args_specify_option(raw_args, ("-s", "--session")):
+        raise SnowError("invalid_arguments", "Specify --session on snow browser run before '--'.")
+    probe = probe_attachable_browsers(cli, node=node, base_dir=base_dir, timeout_s=5.0)
+    live = _live_attachment(sdir, probe)
+    if subcommand in _CLOSE_COMMANDS and (
+        live or state.get("attached")
+        or (subcommand == "close-all" and _any_session_attached(base_dir, probe))
+    ):
+        raise SnowError(
+            "browser_attached_close_blocked",
+            f"Refusing to run '{subcommand}' while attached to a real browser.",
+            next_steps=(
+                "Use 'snow browser run -- tab-close' only for a tab created for this task.",
+                "Use 'snow browser run -- detach' to disconnect without closing the browser.",
+            ),
+            details={"command": subcommand, "session": clean_session},
         )
-        if is_attached:
-            raise SnowError(
-                "browser_attached_close_blocked",
-                f"Refusing to run '{subcommand}' while attached to a real browser"
-                " because it would close the user's browser process.",
-                next_steps=(
-                    "Use 'snow browser run -- tab-close' to close only the current tab.",
-                    "Use 'snow browser run -- detach' to disconnect without closing the browser.",
-                ),
-                details={
-                    "command": subcommand,
-                    "session": clean_session,
-                    "mode": state.get("mode") or "attached",
-                },
-            )
 
     mode = "isolated"
-    if effective_attach != "none":
-        if probe is None:
-            probe = probe_attachable_browsers(cli, node=node, base_dir=base_dir, timeout_s=5.0)
-
-        already_attached = _session_is_active_attached(clean_session, state, probe)
-        recorded_mode = str(state.get("mode") or "")
-        if already_attached and (
-            effective_attach == "auto" or recorded_mode == effective_attach
-        ):
-            mode = recorded_mode if recorded_mode in ("cdp", "extension") else "cdp"
-        elif subcommand == "attach":
-            # User explicitly invoked playwright-cli attach; let it run directly.
-            if any(a.startswith("--cdp") for a in raw_args):
-                mode = "cdp"
-            elif any(a.startswith("--extension") for a in raw_args):
-                mode = "extension"
-            else:
-                mode = effective_attach if effective_attach in ("cdp", "extension") else "cdp"
-        else:
-            candidates = _select_attach_targets(probe, effective_attach)
-            attached_target: AttachTarget | None = None
-            last_attach_error: str | None = None
-            for target in candidates:
-                ok, detail = _attempt_attach(
-                    cli,
-                    node,
-                    session=clean_session,
-                    sdir=sdir,
-                    target=target,
-                    config_path=config_path,
-                    timeout_s=8.0,
-                )
-                if ok:
-                    attached_target = target
-                    break
-                last_attach_error = detail
-
-            if attached_target is not None:
-                mode = attached_target.mode
-                _write_session_state(
-                    sdir,
-                    {
-                        "attached": True,
-                        "mode": attached_target.mode,
-                        "channel": attached_target.channel,
-                        "attach_arg": attached_target.attach_arg,
-                    },
-                )
-            elif effective_attach in ("cdp", "extension"):
-                reason = f" ({last_attach_error})" if last_attach_error else ""
-                raise SnowError(
-                    "browser_not_attachable",
-                    f"No attachable real browser available for --attach {effective_attach}"
-                    f"{reason}.",
-                    next_steps=(
-                        f"Run 'snow browser connect --mode {effective_attach}' first.",
-                        "Or pass '--isolated' to run in an isolated browser session.",
-                    ),
-                    details={"attach": effective_attach, "session": clean_session},
-                )
-            else:
-                mode = "isolated"
+    informational = subcommand in ("list", "install-browser") or any(
+        arg in ("--help", "-h", "--version") for arg in raw_args
+    )
+    if informational:
+        mode = "none"
+    elif effective_attach == "none":
+        if live or state.get("attached") or subcommand == "attach":
+            raise SnowError(
+                "invalid_arguments",
+                "An isolated command cannot use an attached session.",
+                next_steps=("Choose a separate --session name for the isolated browser.",),
+            )
+    elif subcommand in _CLOSE_COMMANDS:
+        # Never create a connection just to close it.
+        mode = "none"
+    elif subcommand == "attach":
+        mode = "extension" if any(
+            a.startswith(("--extension", "--cdp=extension://")) for a in raw_args
+        ) else "cdp"
+    elif subcommand == "detach":
+        mode = str(state.get("mode") or "none")
+    else:
+        if _args_specify_option(raw_args, ("--isolated-context",)):
+            raise SnowError("invalid_arguments", "Cannot isolate a tab in a shared login session.")
+        if subcommand == "open":
+            raw_args = _attached_tab_args(raw_args)
+            subcommand = "tab-new"
+        attached, detail = _attach_once(cli, node, config_path, sdir, effective_attach, probe)
+        if not attached:
+            instructions = connect_instructions(effective_attach, probe)
+            raise SnowError(
+                "browser_not_attachable",
+                "Could not connect to the user's browser." + (f" {detail}" if detail else ""),
+                next_steps=(
+                    f"Agent: run 'snow browser connect --session {clean_session} --mode"
+                    f" {effective_attach}' and retry the pending action in that session.",
+                    *instructions,
+                ),
+                details={
+                    "attach": effective_attach,
+                    "session": clean_session,
+                    "instructions": instructions,
+                },
+            )
+        mode = attached["mode"]
 
     # Build final playwright-cli argv.
     cmd: list[str] = [str(cli.path)]
-    if subcommand not in _SESSIONLESS_SUBCOMMANDS and not _args_specify_option(
-        raw_args, ("-s", "--session")
-    ):
+    if subcommand not in _SESSIONLESS_SUBCOMMANDS:
         cmd.append(f"-s={clean_session}")
     cmd.extend(raw_args)
     if subcommand in _CONFIG_SUBCOMMANDS and not _args_specify_option(raw_args, ("--config",)):
@@ -913,16 +967,20 @@ def run_browser_command(
         path for path, sig in after.items() if before.get(path) != sig
     )
 
-    if subcommand == "detach" and proc.returncode == 0:
+    if not informational and subcommand == "detach" and proc.returncode == 0:
+        mode = "none"
         _write_session_state(sdir, {"attached": False, "mode": "isolated"})
-    elif subcommand == "attach" and proc.returncode == 0 and mode in ("cdp", "extension"):
-        _write_session_state(sdir, {"attached": True, "mode": mode})
+    elif not informational and subcommand == "attach":
+        if proc.returncode == 0:
+            _write_session_state(sdir, {"attached": True, "mode": mode})
+        else:
+            mode = "none"
     elif mode == "isolated" and not state.get("attached"):
         _write_session_state(sdir, {"attached": False, "mode": "isolated"})
 
     return {
         "mode": mode,
-        "attached": mode != "isolated",
+        "attached": mode in ("cdp", "extension"),
         "session": clean_session,
         "session_dir": str(sdir),
         "exit_code": int(proc.returncode),

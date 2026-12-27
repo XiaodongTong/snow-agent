@@ -8,6 +8,15 @@ Subagents keep their role text and only add the shared scope note.
 from __future__ import annotations
 
 _ACTION_SCOPE = (
+    "When asked to perform an action, use your available tools to do and verify"
+    " it within your permissions. Handle setup and recovery yourself. Do not"
+    " hand the user shell commands to run unless they ask for instructions."
+    " For a human-only step such as granting access, explain just that step"
+    " and resume the task once it is complete. Respect requests for advice only.\n"
+    "For browser tasks use the user's existing signed-in browser by default."
+    " Use an isolated browser only on explicit user request. If attachment is"
+    " unavailable, run snow browser connect yourself, guide the user through"
+    " browser authorization and retry the pending action in the same session.\n"
     "Delegation via the Snow CLI or an external agent requires an explicit"
     " user request to hand off work to another agent or a background task."
     " Staging files (git add), committing changes (git commit), and starting"

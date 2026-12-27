@@ -26,7 +26,7 @@
   - **跨设备委派（HTTP 配对）**：被调用方 `daemon start --port <port>` 在局域网监听并输出 `http://<ip>:<port>` 地址；调用方 `host pair` 发起配对，到被调用方本机浏览器确认后获得与其 IP 绑定的长期凭据。凭据与来源 IP 缺一不可，未配对设备得不到任何服务；两个方向各自独立配对。配对后经 `--host` 使用委派与任务能力（`delegate submit/targets`、`task list/show/append/cancel/pause/delete/resume`），不开放任意命令的远程执行；
   - **常用命令托管**：通过 `command` 将本机常用 CLI 注册为命名命令并自动检查可执行性，日常使用 `command run` 快速调用；
   - **运维体检与配置查看**：`doctor` 一条命令输出八域结构化诊断树（环境、模型与搜索配置、daemon 与存储、配对设备、委派目标、job 存储、浏览器自动化），默认全离线，每项告警都带可执行的恢复建议；`config show/path` 只读、脱敏查看激活配置，坏一个文件不影响其余分区；
-  - **浏览器自动化（`browser`）**：`snow browser`（`setup`/`status`/`connect`/`run`/`clean`）托管 `@playwright/cli`（缺少 Node ≥ 20 时按需拉取校验过的便携 Node LTS）并将快照与截图隔离在配置目录下，不污染代码仓库；优先复用本机 Chrome/Edge，支持经 `connect` 附着真实 Chrome 复用登录态并在附着时阻止关闭用户浏览器；内置 `browser` Skill 与 `browser` 子 Agent 角色，配合 `Read` 读取 PNG 截图完成网页调试与验证；
+  - **浏览器自动化（`browser`）**：`snow browser`（`setup`/`status`/`connect`/`run`/`clean`）托管 `@playwright/cli`（缺少 Node ≥ 20 时按需拉取校验过的便携 Node LTS）并将快照与截图隔离在配置目录下，不污染代码仓库；默认复用日常 Chrome/Edge 的登录态，在新标签页打开网址并保护已有浏览器。Snow 自行连接和等待授权，只有明确要求时才使用隔离浏览器；内置 `browser` Skill 与 `browser` 子 Agent 角色，配合 `Read` 读取 PNG 截图完成网页调试与验证；
   - **本地自动化**：`job add --every 5m / --cron …` 定义「定时采集 → 确定性粗筛 → 后续动作」闭环（六种确定性过滤规则），动作支持 command / exec / 内置 agent / 跨设备 delegate（幂等键并入既有委派队列）；调度复用同一个 daemon 进程，不补跑、防重入，规则未命中零开销。
 
 - **内置 Agent Loop（`agent`）**

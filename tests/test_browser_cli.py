@@ -149,6 +149,7 @@ def _install_fake_env(
     monkeypatch.setenv("PATH", str(bin_dir))
     chrome = rt.BrowserBinaryInfo(channel="chrome", name="Google Chrome", path="/fake/Chrome")
     monkeypatch.setattr(rt, "detect_system_browsers", lambda: [chrome])
+    monkeypatch.setattr(bs, "detect_system_browsers", lambda: [chrome])
     return state_file, log_file
 
 
@@ -306,9 +307,9 @@ def test_browser_run_lazy_bootstraps_and_isolates_artifacts(
     monkeypatch.chdir(workspace)
     _, log_file = _install_fake_env(tmp_path, snow_config, monkeypatch, install_pw=False)
 
-    # First run without prior setup bootstraps lazily and runs isolated (no attachable Chrome).
+    # Explicit isolation works without a live browser and still bootstraps lazily.
     code, payload = _json_cli(
-        capsys, "browser", "run", "--json", "open", "https://example.com"
+        capsys, "browser", "run", "--isolated", "--json", "open", "https://example.com"
     )
     assert code == 0
     assert payload["bootstrapped"] is True
@@ -354,6 +355,141 @@ def test_browser_run_lazy_bootstraps_and_isolates_artifacts(
     last_open = _read_pw_log(log_file)[-1]
     assert last_open["argv"].count("--config=/custom/cfg.json") == 1
     assert sum(1 for a in last_open["argv"] if a.startswith("--config=")) == 1
+
+
+_CHROME_OFF = """### Browsers available to attach
+- chrome:
+  - attach (remote debugging): enable at chrome://inspect/#remote-debugging
+"""
+_CHROME_ON = """### Browsers available to attach
+- chrome:
+  - attach (remote debugging): `playwright-cli attach --cdp=remote-debugging://chrome`
+"""
+_EXTENSIONS = """### Browser profiles available to attach
+- chrome - Personal:
+  - attach (extension): `playwright-cli attach --cdp="extension://chrome/Profile 1"`
+- chrome - Work:
+  - attach (extension): `playwright-cli attach --cdp="extension://chrome/Profile 2"`
+"""
+_ACTIVE = """### Browsers
+sessions/daily:
+- daily:
+  - status: open
+  - browser-type: chrome (attached)
+"""
+
+
+@pytest.mark.parametrize("state", [
+    {"list_output": _CHROME_OFF},
+    {"list_output": _CHROME_ON, "attach_fail": True},
+    {"list_output": _CHROME_ON, "list_exit": 1},
+])
+def test_default_never_falls_back_to_an_isolated_window(
+    tmp_path, snow_config, monkeypatch, capsys, state
+):
+    _, log = _install_fake_env(tmp_path, snow_config, monkeypatch, pw_state=state)
+    code, result = _json_cli(
+        capsys, "browser", "run", "--session", "daily", "--json", "--",
+        "open", "https://example.com", "--headed",
+    )
+    assert code == 1 and result["error"]["code"] == "browser_not_attachable"
+    steps = " ".join(result["error"]["next_steps"])
+    assert "snow browser connect --session daily" in steps and "--isolated" not in steps
+    assert all("open" not in call["argv"] and "tab-new" not in call["argv"]
+               for call in _read_pw_log(log))
+    if state.get("list_exit"):
+        assert not any("attach" in call["argv"] for call in _read_pw_log(log))
+
+
+def test_authorize_once_then_open_and_reuse_same_tab_session(
+    tmp_path, snow_config, monkeypatch, capsys
+):
+    state, log = _install_fake_env(
+        tmp_path, snow_config, monkeypatch, pw_state={"list_output": _CHROME_OFF}
+    )
+    opened = []
+    monkeypatch.setattr(bs, "_open_debug_settings", lambda probe: opened.append(probe))
+    monkeypatch.setattr(bs.time, "sleep", lambda _: None)
+    session_args = ("--session", "daily", "--json")
+    code, result = _json_cli(capsys, "browser", "connect", *session_args, "--wait", "0s")
+    assert code == 1 and opened == []
+    assert "--isolated" not in str(result)
+
+    state.write_text(json.dumps({"list_outputs": [_CHROME_OFF, _CHROME_OFF, _CHROME_ON],
+                                 "list_output": _ACTIVE}))
+    code, result = _json_cli(capsys, "browser", "connect", *session_args)
+    assert code == 0 and result["channel"] == "chrome"
+    assert len(opened) == 1
+    run = ("browser", "run", *session_args, "--")
+    code, result = _json_cli(capsys, *run, "open", "https://example.com", "--headed")
+    assert code == 0 and result["attached"] and result["mode"] == "cdp"
+    assert _read_pw_log(log)[-1]["argv"] == ["-s=daily", "tab-new", "https://example.com"]
+    code, result = _json_cli(capsys, *run, "snapshot")
+    assert code == 0 and result["attached"]
+    calls = [entry["argv"] for entry in _read_pw_log(log)]
+    assert sum("attach" in args for args in calls) == 1
+    assert all("open" not in args for args in calls)
+    assert any("--cdp=remote-debugging://chrome" in args for args in calls)
+
+    # Neither an old disk record nor a matching name in another workspace is live.
+    for output in (_ACTIVE.replace("sessions/daily", "sessions/other"),
+                   _ACTIVE.replace(" (attached)", ""), _CHROME_OFF):
+        state.write_text(json.dumps({"list_output": output}))
+        code, result = _json_cli(capsys, *run, "snapshot")
+        assert code == 1 and result["error"]["code"] == "browser_not_attachable"
+        code, status = _json_cli(capsys, "browser", "status", "--json")
+        assert code == 0 and status["sessions"][0]["attached"] is False
+
+
+def test_profile_specific_extension_preserves_spaces_and_isolation_boundary(
+    tmp_path, snow_config, monkeypatch, capsys
+):
+    targets = bs.parse_list_all_output(_EXTENSIONS)["attachable"]
+    assert [t["attach_arg"] for t in targets] == [
+        "--cdp=extension://chrome/Profile 1", "--cdp=extension://chrome/Profile 2"
+    ]
+    _, log = _install_fake_env(
+        tmp_path, snow_config, monkeypatch, pw_state={"list_output": _CHROME_OFF + _EXTENSIONS}
+    )
+    run = ("browser", "run", "--session", "daily", "--json")
+    code, result = _json_cli(capsys, *run, "--", "open")
+    assert code == 0 and result["mode"] == "extension"
+    assert _read_pw_log(log)[-2]["argv"][2] == "--cdp=extension://chrome/Profile 1"
+    assert _read_pw_log(log)[-1]["argv"] == ["-s=daily", "tab-new"]
+    for args in (
+        ("--isolated", "--", "open"),
+        ("--", "-s=other", "open"),
+        ("--", "open", "--profile=other"),
+        ("--", "--browser", "chrome", "open"),
+        ("--", "tab-new", "--isolated-context=x"),
+    ):
+        code, result = _json_cli(capsys, *run, *args)
+        assert code == 1 and result["error"]["code"] == "invalid_arguments"
+    code, result = _json_cli(
+        capsys, "browser", "run", "--attach", "none", "--session", "clean", "--json",
+        "--", "open", "https://example.com", "--headed",
+    )
+    assert code == 0 and result["mode"] == "isolated"
+    assert _read_pw_log(log)[-1]["argv"][:4] == [
+        "-s=clean", "open", "https://example.com", "--headed"
+    ]
+
+
+def test_edge_guidance_opens_only_settings_and_keeps_manual_fallback(monkeypatch):
+    probe = bs.parse_list_all_output(_CHROME_OFF.replace("chrome:", "msedge:", 1)
+                                     .replace("chrome://", "edge://"))
+    edge = rt.BrowserBinaryInfo(channel="msedge", name="Microsoft Edge", path="/fake/Edge")
+    monkeypatch.setattr(bs, "detect_system_browsers", lambda: [edge])
+    commands = []
+
+    def launch(args, **kwargs):
+        commands.append(args)
+        raise OSError("not available")
+
+    monkeypatch.setattr(bs.subprocess, "Popen", launch)
+    bs._open_debug_settings(probe)
+    assert commands == [["/fake/Edge", "edge://inspect/#remote-debugging"]]
+    assert "edge://inspect/#remote-debugging" in bs.connect_instructions("auto", probe)[0]
 
 
 def test_browser_run_attach_auto_cdp_and_safety_guard(
@@ -460,7 +596,9 @@ def test_doctor_browser_domain(
         "- chrome:\n"
         "  - attach (remote debugging): `playwright-cli attach --cdp=chrome`\n"
     )
-    _install_fake_env(tmp_path, snow_config, monkeypatch, pw_state={"list_output": cdp_ready})
+    state, _ = _install_fake_env(
+        tmp_path, snow_config, monkeypatch, pw_state={"list_output": cdp_ready}
+    )
     code, payload = _json_cli(capsys, "doctor", "--only", "browser", "--json")
     assert code == 0
     assert [c["id"] for c in payload["categories"]] == ["browser"]
@@ -469,6 +607,12 @@ def test_doctor_browser_domain(
     assert checks["browser.cli"]["status"] == "pass"
     assert checks["browser.chrome"]["status"] == "pass"
     assert checks["browser.attach"]["status"] == "pass"
+    state.write_text(json.dumps({"list_output": _CHROME_OFF}))
+    code, payload = _json_cli(capsys, "doctor", "--only", "browser", "--json")
+    assert code == 0
+    checks = {c["id"]: c for c in payload["categories"][0]["checks"]}
+    assert checks["browser.attach"]["status"] == "warn"
+    assert "snow browser connect" in " ".join(checks["browser.attach"]["next_steps"])
 
 
 # ---- agent_shell_readonly classification for snow browser ----------------------

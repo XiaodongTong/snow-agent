@@ -100,7 +100,7 @@ def _render_status_text(result: dict[str, Any]) -> None:
         channels = ", ".join(item.get("channel", "chrome") for item in needs_enable)
         print(
             f"  attachable browsers: none ready ({channels} detected;"
-            " enable chrome://inspect/#remote-debugging)"
+            f" enable at {needs_enable[0]['hint']})"
         )
     elif probe.get("probed"):
         print("  attachable browsers: none detected")
@@ -109,7 +109,7 @@ def _render_status_text(result: dict[str, Any]) -> None:
 
     print(f"  sessions ({len(sessions)}): {result.get('sessions_dir')}")
     for sess in sessions:
-        attached = "attached" if sess.get("attached") else "isolated"
+        attached = "attached" if sess.get("attached") else "not attached"
         print(
             f"    {sess['name']}: {attached} ({sess.get('mode') or '-'})"
             f" artifacts={sess.get('artifact_count', 0)}"

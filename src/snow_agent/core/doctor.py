@@ -1204,14 +1204,16 @@ def _check_browser(timeout_s: float) -> list[dict[str, Any]]:
         timeout_s=min(timeout_s, 5.0),
     )
     attachable = probe.get("attachable") or []
-    if attachable:
+    active = any(item.get("attached") for item in probe.get("active_sessions", []))
+    if probe.get("probed") and (attachable or active):
         targets = ", ".join(f"{t['channel']} ({t['mode']})" for t in attachable)
         checks.append(
             _check(
                 "browser.attach",
                 "Real browser attach",
                 "pass",
-                f"{len(attachable)} attachable browser target(s) ready: {targets}.",
+                f"{len(attachable)} attachable browser target(s) ready: {targets}."
+                if attachable else "An attached browser session is active.",
                 details={"attachable": attachable},
             )
         )
@@ -1220,9 +1222,9 @@ def _check_browser(timeout_s: float) -> list[dict[str, Any]]:
             _check(
                 "browser.attach",
                 "Real browser attach",
-                "pass",
-                "No live remote-debugging Chrome attached (isolated sessions ready;"
-                " run 'snow browser connect' to attach real Chrome).",
+                "warn",
+                "No real browser connection is ready.",
+                next_steps=("Run 'snow browser connect' to request browser authorization.",),
                 details={"needs_enable": probe.get("needs_enable") or []},
             )
         )

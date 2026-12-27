@@ -15,6 +15,7 @@ from snow_agent.core.agent_capability_tools import AgentTools
 from snow_agent.core.agent_loop import AgentSession, ToolCallFinished, TurnFinished
 from snow_agent.core.agent_models import ModelEntry
 from snow_agent.core.agent_plan import AUTO, PLAN
+from snow_agent.core.agent_prompt import DEFAULT_SYSTEM_PROMPT, subagent_system_prompt
 from snow_agent.core.agent_skills import (
     builtin_skills_dir,
     discover_skills,
@@ -93,6 +94,15 @@ async def _run_turn(session: AgentSession, task: str) -> list:
 # ---- built-in browser skill ---------------------------------------------------------
 
 
+def test_action_and_login_defaults_reach_main_and_previously_installed_roles() -> None:
+    for prompt in (DEFAULT_SYSTEM_PROMPT, subagent_system_prompt("Existing browser role")):
+        assert "Handle setup and recovery yourself" in prompt
+        assert "Do not hand the user shell commands" in prompt
+        assert "isolated browser only on explicit user request" in prompt
+        assert "run snow browser connect yourself" in prompt
+        assert "retry the pending action in the same session" in prompt
+
+
 def test_builtin_browser_skill_materializes_and_resolves(tmp_path: Path) -> None:
     workspace = tmp_path / "ws"
     config = tmp_path / "cfg"
@@ -103,6 +113,8 @@ def test_builtin_browser_skill_materializes_and_resolves(tmp_path: Path) -> None
     entry = catalog.find("browser")
     assert entry is not None
     assert entry.source == "builtin"
+    assert "Reuse login state" in entry.description
+    assert "only on explicit user request" in entry.description
     assert entry.path == builtin_skills_dir(config) / "browser" / "SKILL.md"
     assert entry.path.is_file()
     assert entry.target == entry.path
@@ -169,6 +181,8 @@ def test_builtin_browser_skill_documents_cli_contract_and_safety_rules(tmp_path:
     assert "never close" in body.lower()
     assert "captcha" in body.lower()
     assert "grants no extra" in normalized.lower()
+    assert "Never ask the user to run shell commands" in normalized
+    assert "retry the pending action automatically" in normalized
 
 
 def test_project_browser_skill_overrides_builtin(tmp_path: Path) -> None:
@@ -210,6 +224,8 @@ def test_shipped_browser_role_template_matches_schema() -> None:
     prompt = " ".join(data["system_prompt"].split())
     for fragment in (
         "snow browser",
+        "existing signed-in browser",
+        "Only use isolation on explicit user request",
         "snapshot",
         "ref",
         "screenshot",
