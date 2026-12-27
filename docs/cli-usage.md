@@ -735,7 +735,7 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 ### 模型限额恢复
 
 - RPM / TPM 优先按供应商的 `Retry-After` 等待，缺少时使用已触发额度的重置信息，再回退至约 60 秒。原因未确认的 HTTP 429 同样遵守有效的等待提示，并在有限预算内探测。每个请求最多自动短重试两次，累计等待最多两分钟。服务端要求更长等待时可延后探测。
-- 套餐以已触发窗口中最晚的可信恢复时间为准。阿里云 Coding Plan 的 5 小时窗口缺少明确期限时，从限额响应起等满 5 小时再探测一次。周窗口按 UTC+8 周一零点恢复。月窗口需要供应商给出可信期限，缺少时等待手动恢复。余额不足或需要调整的硬预算直接暂停，补充余额或调整预算后可继续。 [OpenAI 限流](https://developers.openai.com/api/docs/guides/rate-limits#rate-limits-in-headers) · [Anthropic 限流](https://platform.claude.com/docs/en/api/rate-limits) · [阿里云 Coding Plan FAQ](https://www.alibabacloud.com/help/en/model-studio/coding-plan-faq)
+- 套餐以已触发窗口中最晚的可信恢复时间为准。阿里云 Coding Plan 的 5 小时窗口缺少明确期限时，从限额响应起等满 5 小时再探测一次。周窗口按 UTC+8 周一零点恢复。月窗口需要供应商给出可信期限，缺少时等待手动恢复。余额不足或需要调整的硬预算直接暂停，补充余额或调整预算后可继续。MiniMax 中国站（`api.minimax.cn`）返回 HTTP 429，明确提示已达到 Token Plan 用量上限且未给出重试或重置时间时，Snow 按配额耗尽直接暂停，返回 `model_quota_exhausted`。 [OpenAI 限流](https://developers.openai.com/api/docs/guides/rate-limits#rate-limits-in-headers) · [Anthropic 限流](https://platform.claude.com/docs/en/api/rate-limits) · [阿里云 Coding Plan FAQ](https://www.alibabacloud.com/help/en/model-studio/coding-plan-faq)
 - 等待时会显示原因和预计重试时间。在聊天中，等待期间把待发消息提升为 Steer 会立即结束等待并重试：此次重试仍受限并进入等待时，活动行显示 `limited again` 和当前重试时间。同一限额的短等待沿用原期限与剩余重试次数，延后探测计入重试次数。`ctrl+c` 或 `/retry cancel` 取消待恢复请求。`/exit` 保留进度，有定时恢复的请求在下次打开该会话时按原期限继续等待或立即续接。手动暂停的请求使用 `/retry` 续接。前台命令将等待状态写到标准错误，可用 `snow-agent agent run --session ID` 或 `snow-agent agent run --continue` 手动续接。用 `agent sessions show ID --json` 查看 `recovery` 状态和 UTC 期限。
 - 续接使用原会话和此前已配对的工具结果。聊天中暂停的请求可用 `/model` 换模型，请求改在新模型上续接，旧模型的期限与重试预算不再沿用；之后可用空草稿 enter 将待发消息提升为 Steer 续接，`/retry` 直接续接。Plan 轮次从聊天中恢复。Goal Worker 在会话打开期间继续原轮与验收，重新打开后可续接保存的 Worker 请求。Goal 编排进度由当前进程持有。子 Agent 和 Reviewer 的独立请求随各自的内存会话结束。
 

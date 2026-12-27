@@ -105,6 +105,31 @@ def test_budget_and_unknown_429_are_distinct():
     )
 
 
+def test_minimax_token_plan_exhaustion_requires_a_matching_429_without_reset():
+    url = "https://api.minimax.cn/anthropic/v1"
+    message = "已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)"
+
+    def classify(base_url=url, status=429, kind="rate_limit_error", text=message, headers=None):
+        return classify_limit(
+            base_url=base_url, status=status, headers=headers or {}, now=NOW,
+            body={"type": "error", "error": {"type": kind, "message": text}},
+        )
+
+    assert classify() == LimitSignal("budget")
+    assert classify(text="已达到Token Plan用量上限") == LimitSignal("budget")
+    assert classify(base_url=OPENAI) == LimitSignal("unknown")
+    assert classify(status=403) == LimitSignal("unknown")
+    assert classify(kind="other") == LimitSignal("unknown")
+    assert classify(text="请求过于频繁 (2056)") == LimitSignal("unknown")
+    assert classify(headers={"Retry-After": "2"}) == LimitSignal("unknown", NOW + 2)
+    assert classify(headers={"Retry-After-Ms": "500"}) == LimitSignal("unknown", NOW + 0.5)
+    assert classify(headers={"X-RateLimit-Reset-Tokens": "1m"}) == LimitSignal("unknown")
+    assert classify(headers={
+        "anthropic-ratelimit-requests-remaining": "0",
+        "anthropic-ratelimit-requests-reset": "2026-12-09T00:00:04Z",
+    }) == LimitSignal("minute", NOW + 4)
+
+
 @pytest.mark.parametrize("kind", ["minute", "unknown"])
 def test_short_retry_budget_and_minute_fallback(kind):
     signal = LimitSignal(kind)

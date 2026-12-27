@@ -546,6 +546,48 @@ def test_agent_run_json_exhausts_empty_continuations(
     assert all(marker not in str(output) for marker in (_KEY, _BODY, _USER, url))
 
 
+def test_agent_run_pauses_on_first_minimax_token_plan_429(
+    tmp_path, capsys, info_logs, monkeypatch,
+):
+    requests = []
+    message = "已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)"
+
+    class Handler(_QuietHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append(self.path)
+            error = {"type": "rate_limit_error", "message": message}
+            body = json.dumps({"type": "error", "error": error}).encode()
+            self.reply(429, "application/json", body)
+
+    config = tmp_path / "models.yaml"
+    (tmp_path / "key.txt").write_text(_KEY)
+    config.write_text(
+        "models:\n  - id: test-model\n    model: test-model\n    provider: minimax\n"
+        "    protocol: anthropic\n    base_url: https://api.minimax.cn/anthropic/v1\n"
+        "    api_key_file: key.txt\n"
+    )
+    with _loopback(Handler) as url:
+        # Redirect only the SDK connection, keeping the configured host for classification.
+        monkeypatch.setattr("snow_agent.core.model_transport._anthropic_base_url", lambda _: url)
+        monkeypatch.setattr("snow_agent.core.agent_recovery.DEFAULT_RETRY_SECONDS", 0)
+        code = run_cli([
+            "agent", "run", "--config", str(config), "--cwd", str(tmp_path), _USER, "--json",
+        ])
+    output = capsys.readouterr()
+    payload = json.loads(output.out)
+    assert code == 1 and payload["ok"] is False
+    assert len(requests) == 1
+    error = payload["error"]
+    assert error["code"] == "model_quota_exhausted"
+    assert error["next_steps"][0] == "Add credits or adjust the provider's spending limit."
+    assert error["details"]["recovery"] == {
+        "kind": "budget", "state": "paused", "retry_at": None, "windows": [],
+    }
+    assert "agent_transport_retry" not in output.err and "retry at" not in output.err
+    assert all(marker not in str(payload) + output.err for marker in ("(2056)", "购买积分", _KEY))
+
+
 @pytest.mark.parametrize("last", ["tool_then_truncated", 529])
 def test_agent_run_json_stream_interruption(
     tmp_path, snow_config, capsys, info_logs, monkeypatch, last

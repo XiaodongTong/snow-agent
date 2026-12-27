@@ -28,6 +28,8 @@ _DASHSCOPE_GENERAL = {
 }
 _DASHSCOPE_RPM = {"throttling.ratequota", "limitrequests", "limit_requests"}
 _DASHSCOPE_TPM = {"throttling.allocationquota", "insufficient_quota"}
+_MINIMAX_HOSTS = {"api.minimax.cn"}
+_MINIMAX_PLAN_LIMIT = re.compile(r"已达到\s*token\s+plan\s*用量上限")
 _MINUTE_SIGNALS = {
     "requests": ("requests per min", "(rpm)"),
     "tokens": ("tokens per min", "(tpm)"),
@@ -195,6 +197,22 @@ def classify_limit(
         if reset is not None and reset >= now:
             return LimitSignal("window", max(reset, retry_at or now), ("month",))
     host = urlsplit(base_url).hostname
+    # MiniMax reports exhausted Token Plan credit (2056) as a generic rate limit.
+    if (
+        host in _MINIMAX_HOSTS and status == 429
+        and not any(
+            name in {"retry-after", "retry-after-ms"}
+            or (name.startswith(("ratelimit-", "x-ratelimit-", "anthropic-ratelimit-"))
+                and "reset" in name)
+            for name in headers
+        )
+        and any(
+            _strings(item, "type") == "rate_limit_error"
+            and _MINIMAX_PLAN_LIMIT.search(_strings(item, "message"))
+            for item in errors
+        )
+    ):
+        return LimitSignal("budget")
     dashscope = host in _DASHSCOPE_GENERAL or host in _DASHSCOPE_HOSTS
     if host in _DASHSCOPE_HOSTS and status not in (401, 403):
         plan = _coding_plan(errors, retry_at, now)

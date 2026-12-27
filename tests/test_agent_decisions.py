@@ -281,6 +281,17 @@ def test_decisions_protocol_sends_a_predicate_and_reads_its_probability(
         assert "private-key" not in str(failed.value) and "refused" not in str(failed.value)
 
 
+def test_decision_check_reports_minimax_token_plan_exhaustion(monkeypatch):
+    endpoint = DecisionEndpoint("systemone", "https://api.minimax.cn/anthropic/v1")
+    choice = DecisionModel("minimax", "test-model", DecisionKey("k"), endpoint)
+    error = {"type": "rate_limit_error", "message": "已达到 Token Plan 用量上限 (2056)"}
+    calls = _transport(monkeypatch, [(429, json.dumps({"error": error}).encode())])
+    with pytest.raises(SnowError) as failed:
+        asyncio.run(verify_decision(choice, ()))
+    assert failed.value.code == "model_quota_exhausted"
+    assert len(calls) == 1
+
+
 def test_directory_models_are_verified_until_one_answers(
     snow_config: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
