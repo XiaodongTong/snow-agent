@@ -168,6 +168,8 @@ def post_notification(body: str, *, subtitle: str = "") -> bool:
     body, subtitle = _clean(body)[:_BODY_LIMIT], _clean(subtitle)[:_SUBTITLE_LIMIT]
     if not body:
         return False
+    if subtitle == _TITLE:
+        subtitle = ""
     sequence = _native_sequence(body, subtitle)
     return sequence is not None and _write_tty(sequence)
 

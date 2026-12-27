@@ -134,6 +134,17 @@ def test_iterm_gets_a_notification_with_its_own_title(
     ]
 
 
+def test_iterm_omits_only_a_workspace_matching_the_title(
+    terminal: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _in_terminal(monkeypatch, "iTerm.app")
+
+    for name in ("snow-agent", "snow-agent-evals"):
+        assert notify_chat_turn("finished", workspace=f"/work/{name}", reply="已提交。")
+
+    assert terminal == [_rich("已提交。"), _rich("已提交。", "snow-agent-evals")]
+
+
 @pytest.mark.parametrize("program", ["ghostty", "WezTerm", "kitty"])
 def test_osc9_terminals_get_the_message(
     terminal: list[str], monkeypatch: pytest.MonkeyPatch, program: str
@@ -141,10 +152,12 @@ def test_osc9_terminals_get_the_message(
     _in_terminal(monkeypatch, program)
 
     assert post_notification("Reply finished", subtitle="ws") is True
+    assert post_notification("All good.", subtitle="snow-agent") is True
     assert post_notification("Goal paused") is True
 
     assert terminal == [
         "\x1b]9;snow-agent [ws]: Reply finished\x1b\\",
+        "\x1b]9;snow-agent: All good.\x1b\\",
         "\x1b]9;snow-agent: Goal paused\x1b\\",
     ]
 
