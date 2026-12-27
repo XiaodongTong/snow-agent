@@ -186,6 +186,56 @@ def test_a_missing_chain_writes_nothing_and_the_next_request_carries_it(
     assert "API-RULE" not in web
 
 
+@pytest.mark.parametrize("tool", ["Write", "Edit"])
+def test_first_write_after_bash_in_nested_repo_without_instructions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str,
+) -> None:
+    root = tmp_path / "outer"
+    (root / "pkg" / ".git").mkdir(parents=True)
+    target = root / "pkg" / "src" / "file.txt"
+    params = {"file_path": str(target)}
+    if tool == "Edit":
+        target.parent.mkdir()
+        target.write_text("old\n", encoding="utf-8")
+        params.update(old_string="old", new_string="new")
+    else:
+        params["content"] = "new\n"
+
+    def script(entry, history, schemas):
+        paired = _paired(history)
+        if "b" not in paired:
+            return [ToolCall("b", "Bash", {"command": "ls -a pkg"})]
+        if "w" not in paired:
+            return [ToolCall("w", tool, params)]
+        return "done"
+
+    requests = install_adapter(monkeypatch, script)
+    tools = AgentTools(root, config_dir=tmp_path / "config")
+    session = AgentSession(ENTRY, tools, system_prompt=DEFAULT_SYSTEM_PROMPT)
+    assert turn(session, "update file")[-1].reply == "done"
+    assert len(requests) == 3
+    paired = _paired(requests[-1][0])
+    assert paired["b"]["ok"] and paired["w"]["ok"]
+    assert target.read_text(encoding="utf-8") == "new\n"
+
+
+def test_empty_chain_is_rechecked_when_instructions_appear(tmp_path: Path) -> None:
+    repo = tmp_path / "pkg"
+    (repo / ".git").mkdir(parents=True)
+    book = ProjectInstructions(tmp_path)
+    book.blocks(0)
+    book.commit()
+    target = repo / "file.txt"
+    assert book.authorize(target) is None
+    agents = repo / "AGENTS.md"
+    agents.write_text("NEW-RULE", encoding="utf-8")
+    code, _message = book.authorize(target)
+    assert code == "project_instructions_changed"
+    agents.write_bytes(b"\xff")
+    code, _message = book.authorize(target)
+    assert code == "project_instructions_unavailable"
+
+
 def test_same_chain_new_file_needs_no_extra_round_trip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

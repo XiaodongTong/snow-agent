@@ -6,7 +6,8 @@ target are instructions. Missing files are normal. Symlinks, devices, pipes,
 permission errors and undecodable bytes are reported and are not followed.
 A request may carry at most 64 KiB of one file and 128 KiB of instruction
 text. Writes inside the project run only when the request that produced the
-call already contained the target's complete chain.
+call already contained the target's complete chain. Every request covers
+an empty chain when discovery succeeds.
 """
 
 from __future__ import annotations
@@ -447,7 +448,7 @@ class ProjectInstructions:
                 f" Nothing was written. {chain.problem.recovery}"
                 " Fix that outside this session; the same write will fail until it changes.",
             )
-        if chain.fingerprint() in self._committed:
+        if not chain.sources or chain.fingerprint() in self._committed:
             return None
         return (
             "project_instructions_changed",
