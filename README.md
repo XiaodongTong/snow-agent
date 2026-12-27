@@ -22,12 +22,11 @@
   - **自测上报与受控提交**：Agent 完成实现和自测，CLI 当场校验上报与 Git 状态，并根据同一会话上报的提交信息完成 Git 提交；
   - **AI Native**：任何外部 Agent 无需预装专属 Prompt 或 Skill，仅凭 `--help` 分层帮助即可自主感知能力与排错。
 
-- **辅助能力：局域网配对、常用命令与本地自动化**
-  - **跨设备委派（HTTP 配对）**：被调用方 `daemon start --port <port>` 在局域网监听并输出 `http://<ip>:<port>` 地址；调用方 `host pair` 发起配对，到被调用方本机浏览器确认后获得与其 IP 绑定的长期凭据。凭据与来源 IP 缺一不可，未配对设备得不到任何服务；两个方向各自独立配对。配对后经 `--host` 使用委派与任务能力（`delegate submit/targets`、`task list/show/append/cancel/pause/delete/resume`），不开放任意命令的远程执行；
+- **辅助能力：常用命令、运维体检与本地自动化**
   - **常用命令托管**：通过 `command` 将本机常用 CLI 注册为命名命令并自动检查可执行性，日常使用 `command run` 快速调用；
-  - **运维体检与配置查看**：`doctor` 一条命令输出八域结构化诊断树（环境、模型与搜索配置、daemon 与存储、配对设备、委派目标、job 存储、浏览器自动化），默认全离线，每项告警都带可执行的恢复建议；`config show/path` 只读、脱敏查看激活配置，坏一个文件不影响其余分区；
+  - **运维体检与配置查看**：`doctor` 一条命令输出七域结构化诊断树（环境、模型与搜索配置、daemon 与存储、委派目标、job 存储、浏览器自动化），默认全离线，每项告警都带可执行的恢复建议；`config show/path` 只读、脱敏查看激活配置，坏一个文件不影响其余分区；
   - **浏览器自动化（`browser`）**：`snow browser`（`setup`/`status`/`connect`/`run`/`clean`）托管 `@playwright/cli`（缺少 Node ≥ 20 时按需拉取校验过的便携 Node LTS）并将快照与截图隔离在配置目录下，不污染代码仓库；默认复用日常 Chrome/Edge 的登录态，在新标签页打开网址并保护已有浏览器。Snow 自行连接和等待授权，只有明确要求时才使用隔离浏览器；内置 `browser` Skill 与 `browser` 子 Agent 角色，配合 `Read` 读取 PNG 截图完成网页调试与验证；
-  - **本地自动化**：`job add --every 5m / --cron …` 定义「定时采集 → 确定性粗筛 → 后续动作」闭环（六种确定性过滤规则），动作支持 command / exec / 内置 agent / 跨设备 delegate（幂等键并入既有委派队列）；调度复用同一个 daemon 进程，不补跑、防重入，规则未命中零开销。
+  - **本地自动化**：`job add --every 5m / --cron …` 定义「定时采集 → 确定性粗筛 → 后续动作」闭环（六种确定性过滤规则），动作支持 command / exec / 内置 agent / delegate（幂等键并入既有委派队列）；调度复用同一个 daemon 进程，不补跑、防重入，规则未命中零开销。
 
 - **内置 Agent Loop（`agent`）**
   - **无参数即用**：交互式终端直接运行 `snow-agent` 即进入内置 Agent TUI，与选定模型流式对话并驱动工具执行；
@@ -102,24 +101,12 @@ snow-agent delegate submit --cwd /path/to/repo --agent codex \
   --model gpt-6.1-sol --reasoning high --title '高度提炼的需求标题' --file ./plans/feat.md
 ```
 
-### 2. 辅助能力：局域网配对委派与常用命令
+### 2. 辅助能力：常用命令托管
 
-跨设备委派先在**被调用方**启动监听（同一局域网内）：
+将本机常用 CLI 注册为命名命令并快速复用：
 ```bash
-snow-agent daemon start --port 8801                 # 输出 http://<ip>:8801 供调用方使用
-```
-
-再在**调用方**发起配对，并按提示到被调用方本机浏览器打开链接确认：
-```bash
-snow-agent host pair http://192.168.1.10:8801 main  # 阻塞等待被调用方确认
-snow-agent delegate submit --host main --cwd /path/to/repo --agent codex --title '高度提炼的需求标题' --file ./plans/feat.md
-snow-agent task list --host main                    # 查询、取消与恢复同样支持 --host
-snow-agent host paired                              # 被调用方查看已配对设备
-snow-agent host unpair main                         # 被调用方解除配对，立即生效
-```
-配对关系持久保存，daemon 重启后无需重新配对。本机常用命令托管：
-```bash
-snow-agent command add meishi --host local --bin /opt/homebrew/bin/meishi
+snow-agent command add meishi --bin /opt/homebrew/bin/meishi
+snow-agent command check meishi                    # 检查可执行文件是否可用
 snow-agent command run meishi -- unread            # 作为命名命令快速复用
 ```
 
@@ -179,11 +166,11 @@ macOS 上，`agent chat` 的回复完成、轮次失败与 Goal 的达成、暂�
 
 ## 当前边界
 
-MCP 接入仍在规划中。此外，跨设备委派的 HTTP 配对通道为本期新交付（仅同一局域网，明文 HTTP），持续完善中。
+MCP 接入仍在规划中。
 
 ---
 
 ## 深入了解
 
-全部命令参数、跨设备委派完整工作流、状态机与错误处理规范，请查阅完整文档：
+全部命令参数、委派完整工作流、状态机与错误处理规范，请查阅完整文档：
 - [CLI 使用指南](docs/cli-usage.md)

@@ -43,19 +43,10 @@ def stdout_is_tty() -> bool:
         return False
 
 
-def render_host_line(host: dict[str, Any]) -> str:
-    if host.get("transport") == "ssh":
-        return (
-            f"  {host['name']}  {host['transport']}  {host.get('ssh_destination', '')}"
-            "  (removed transport; re-pair required)"
-        )
-    return f"  {host['name']}  {host['transport']}  {host.get('address', '')}"
-
-
 def render_command_line(cmd: dict[str, Any]) -> str:
     cwd = cmd.get("cwd")
     suffix = f"  cwd: {cwd}" if cwd else ""
-    return f"  {cmd['name']}  host: {cmd['host']}  bin: {cmd['bin']}{suffix}"
+    return f"  {cmd['name']}  bin: {cmd['bin']}{suffix}"
 
 
 def render_check_report(report: dict[str, Any]) -> str:

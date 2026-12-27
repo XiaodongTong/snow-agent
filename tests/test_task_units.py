@@ -1,5 +1,5 @@
-"""Unit tests for the delegation core: store, contracts, git boundary,
-transport RPC and CLI wiring (no daemon, no agent)."""
+"""Unit tests for the delegation core: store, contracts, git boundary
+and CLI wiring (no daemon, no agent)."""
 
 from __future__ import annotations
 
@@ -16,11 +16,11 @@ from snow_agent.cli.app import run_cli
 from snow_agent.core import (
     agent_adapters,
     delegation,
+    services,
     task_archive,
     task_contract,
     task_git,
     task_stop,
-    task_transport,
 )
 from snow_agent.core.agent_adapters import probe_target
 from snow_agent.core.errors import SnowError
@@ -1080,29 +1080,12 @@ def test_native_viewer_names_the_targets_own_session_command() -> None:
     assert "opencode export <session-id>" in hint  # the form releases before 2.x take
 
 
-# ---- transport RPC --------------------------------------------------------------------
-
-
-def test_rpc_submit_requires_daemon(snow_config: Path, fake_codex_bin: Path) -> None:
-    response = task_transport.dispatch_rpc_request(
-        {
-            "schema_version": 1,
-            "op": "submit",
-            "request_id": "req-1",
-            "params": {"cwd": "/definitely/missing", "agent": "codex", "task_text": "x"},
-        },
-        allowed_ops=task_transport.REMOTE_OPS,
-    )
-    assert response["ok"] is False
-    assert response["error"]["code"] == "daemon_not_running"
-
-
-def test_rpc_invalid_request() -> None:
-    response = task_transport.dispatch_rpc_request(
-        "not json", allowed_ops=task_transport.REMOTE_OPS
-    )
-    assert response["ok"] is False
-    assert response["error"]["code"] == "rpc_request_invalid"
+def test_submit_requires_daemon(snow_config: Path, fake_codex_bin: Path) -> None:
+    with pytest.raises(SnowError) as err:
+        services.submit_delegation(
+            cwd="/definitely/missing", agent="codex", task="x"
+        )
+    assert err.value.code == "daemon_not_running"
 
 
 # ---- CLI wiring ------------------------------------------------------------------------
@@ -1372,7 +1355,7 @@ def test_cli_task_list_rows_ordinals_times_and_plan(
 ) -> None:
     # the daemon guard is a scheduling concern covered by the loop tests; the
     # submission persistence under test happens in-process
-    monkeypatch.setattr(task_transport, "_require_daemon", lambda store: None)
+    monkeypatch.setattr(services.delegation, "_require_daemon", lambda store: None)
     repo = make_repo(tmp_path / "repo")
     plan_file = tmp_path / "plans" / "B.md"
     plan_file.parent.mkdir(parents=True)
@@ -1499,25 +1482,6 @@ def test_cli_task_list_view_headers_and_type_errors(
     assert "next: snow-agent task list for the execution queue" in out
     assert run_cli(["task", "list", "--type", "bogus"]) == 1
     assert "invalid_option_value" in capsys.readouterr().err
-
-
-def test_list_detects_an_executor_that_predates_the_split(
-    monkeypatch: pytest.MonkeyPatch, snow_config: Path
-) -> None:
-    """A pre-split executor ignores --type and answers without the marker."""
-    from snow_agent.core import services
-
-    def fake_remote_call(host, op, params):
-        assert op == "list" and params["type"] == "queue"
-        return {  # an older executor: the old mixed list, no type marker
-            "tasks": [],
-            "pagination": {"limit": 10, "has_more": False, "next_cursor": None},
-        }
-
-    monkeypatch.setattr(services.delegation, "remote_call", fake_remote_call)
-    with pytest.raises(SnowError) as err:
-        services.list_delegations()
-    assert err.value.code == "executor_list_type_unsupported"
 
 
 def test_cli_history_list_and_show_render(
@@ -1672,7 +1636,7 @@ def test_submit_title_validation_errors(
     snow_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(task_transport, "_require_daemon", lambda store: None)
+    monkeypatch.setattr(services.delegation, "_require_daemon", lambda store: None)
     repo = make_repo(tmp_path / "repo")
     plan = tmp_path / "plan.md"
     plan.write_text("plan", encoding="utf-8")
@@ -1700,41 +1664,6 @@ def test_submit_title_validation_errors(
     text = capsys.readouterr().out
     card = next(c for c in _task_cards(text) if "Fix the login bug" in c["head"])
     assert card["badge"].strip() == "[queued]"
-
-
-def test_submit_title_rpc_passthrough_and_legacy_client(
-    snow_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The RPC layer carries the title and accepts callers that predate it."""
-    monkeypatch.setattr(task_transport, "_require_daemon", lambda store: None)
-    repo = make_repo(tmp_path / "repo")
-    with_title = task_transport.local_dispatch(
-        "submit",
-        {"cwd": str(repo), "agent": "codex", "task_text": "plan",
-         "title": "Fix the gateway", "idempotency_key": "rpc-title-1"},
-    )
-    assert with_title["title"] == "Fix the gateway"
-    legacy = task_transport.local_dispatch(
-        "submit",
-        {"cwd": str(repo), "agent": "codex", "task_text": "plan",
-         "idempotency_key": "rpc-title-2"},
-    )
-    assert legacy["title"] is None  # an old caller without the field is accepted
-
-    from snow_agent.core import services
-
-    captured: dict = {}
-
-    def fake_remote_call(host, op, params):
-        captured.update({"host": host, "op": op, "params": params})
-        return {"task_id": "t-remote", "state": "queued"}
-
-    monkeypatch.setattr(services.delegation, "remote_call", fake_remote_call)
-    services.submit_delegation(
-        cwd=str(repo), agent="codex", task="plan", title="Remote title"
-    )
-    assert captured["op"] == "submit"
-    assert captured["params"]["title"] == "Remote title"
 
 
 # ---- task list card contract -----------------------------------------------------
@@ -1766,7 +1695,7 @@ def test_cli_task_list_card_contract(
     snow_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(task_transport, "_require_daemon", lambda store: None)
+    monkeypatch.setattr(services.delegation, "_require_daemon", lambda store: None)
     repo = make_repo(tmp_path / "repo")
     store = TaskStore()
     store.init()
@@ -1971,7 +1900,7 @@ def test_cli_task_list_shows_persisted_model_pins(
     snow_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Queue, history and the paired list payload carry existing selection files.
+    """Queue and history list payloads carry existing selection files.
 
     Text keeps the agent name when the pin is absent or unreadable, and the
     model segment uses the same dim style that disappears under NO_COLOR.
@@ -1979,7 +1908,7 @@ def test_cli_task_list_shows_persisted_model_pins(
     from snow_agent.cli import task_view
     from snow_agent.core.model_selection import ModelSelection, write_selection
 
-    monkeypatch.setattr(task_transport, "_require_daemon", lambda store: None)
+    monkeypatch.setattr(services.delegation, "_require_daemon", lambda store: None)
     repo = make_repo(tmp_path / "repo")
     store = TaskStore()
     store.init()
@@ -2065,14 +1994,6 @@ def test_cli_task_list_shows_persisted_model_pins(
     assert "plan" not in rows[zcode]["model_selection"]
     assert "model_selection_request" not in rows[zcode]
 
-    # the executor payload a paired caller receives is the same list
-    rpc = task_transport.local_dispatch(
-        "list", {"cwd": str(repo), "limit": 20, "type": "queue"}
-    )
-    rpc_rows = {row["task_id"]: row for row in rpc["tasks"]}
-    assert rpc_rows[both]["model_selection_request"]["reasoning"] == "high"
-    assert rpc_rows[zcode]["model_selection"]["model"] == "GLM-5.3-Flash"
-
     assert run_cli(["task", "list", "--cwd", str(repo), "--limit", "20"]) == 0
     text = capsys.readouterr().out
     assert "\x1b[" not in text
@@ -2156,8 +2077,6 @@ def test_cli_task_list_shows_persisted_model_pins(
             }],
             "pagination": {"limit": 10, "has_more": False, "next_cursor": None},
         }
-
-    from snow_agent.core import services
 
     monkeypatch.setattr(services, "list_delegations", legacy_executor)
     assert run_cli(["task", "list", "--json"]) == 0

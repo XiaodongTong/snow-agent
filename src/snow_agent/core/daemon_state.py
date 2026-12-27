@@ -1,11 +1,11 @@
 """Whether the local Task Daemon is alive, read from its pid file.
 
 ``runtime.daemon.DaemonControl`` writes ``daemon.pid`` under the task store's
-base directory. A caller that only needs the liveness answer — the task
-transport before a local dispatch, the upgrade notice about a daemon still on
-old code — reads it here, so core never imports the runtime to ask whether
-the daemon runs. The identity check (pid plus process start time) rejects a
-pid that was reused by another process.
+base directory. A caller that only needs the liveness answer — delegation
+submission, the upgrade notice about a daemon still on old code — reads it
+here, so core never imports the runtime to ask whether the daemon runs. The
+identity check (pid plus process start time) rejects a pid that was reused by
+another process.
 """
 
 from __future__ import annotations

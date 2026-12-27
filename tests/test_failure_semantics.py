@@ -2,22 +2,17 @@
 
 The result must distinguish "confirmed finished" from "nobody knows": unknown
 outcomes never carry an inferred exit code, timeouts and user interrupts
-report their cause, a timed-out execution is never silently replayed, and any
-non-local host — legacy SSH record or paired device — resolves to the
-structured removal guidance instead of starting anything.
+report their cause, and a timed-out execution is never silently replayed.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import signal
 import threading
 import time
 from pathlib import Path
 
-from snow_agent.core.config import ConfigStore
-from snow_agent.core.execution import execute
 from snow_agent.core.local_exec import LocalExecutor
 from snow_agent.core.models import ExecutionRequest
 
@@ -27,54 +22,7 @@ def sh(script: str) -> list[str]:
 
 
 def run(argv: list[str], **kwargs):
-    return LocalExecutor().execute(ExecutionRequest(host="local", argv=argv, **kwargs))
-
-
-def test_unregistered_host_is_failed_not_started(snow_config: Path) -> None:
-    result = execute(
-        ExecutionRequest(host="ghost", argv=("true",)), store=ConfigStore(snow_config)
-    )
-    assert (result.status, result.execution) == ("failed", "not_started")
-    assert result.exit_code is None
-    assert result.error["code"] == "host_not_found"
-
-
-def test_legacy_ssh_host_guides_repair_and_starts_nothing(snow_config: Path) -> None:
-    snow_config.mkdir(parents=True, exist_ok=True)
-    (snow_config / "config.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "hosts": [
-                    {
-                        "name": "legacy",
-                        "transport": "ssh",
-                        "ssh_destination": "user@10.0.0.9",
-                    }
-                ],
-                "commands": [],
-            }
-        )
-    )
-    result = execute(
-        ExecutionRequest(host="legacy", argv=("true",)), store=ConfigStore(snow_config)
-    )
-    assert (result.status, result.execution) == ("failed", "not_started")
-    assert result.exit_code is None
-    assert result.error["code"] == "ssh_transport_removed"
-    steps = " ".join(result.error["next_steps"])
-    assert "daemon start --port" in steps and "host pair" in steps
-
-
-def test_paired_host_rejects_remote_execution(snow_config: Path) -> None:
-    ConfigStore(snow_config).pair_host("main", "http://10.0.0.9:8801", "tok")
-    result = execute(
-        ExecutionRequest(host="main", argv=("true",)), store=ConfigStore(snow_config)
-    )
-    assert (result.status, result.execution) == ("failed", "not_started")
-    assert result.exit_code is None
-    assert result.error["code"] == "remote_exec_unsupported"
-    assert "delegate submit" in " ".join(result.error["next_steps"])
+    return LocalExecutor().execute(ExecutionRequest(argv=tuple(argv), **kwargs))
 
 
 def test_total_timeout_is_unknown_with_timeout_reason() -> None:

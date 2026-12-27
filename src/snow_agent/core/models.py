@@ -1,8 +1,7 @@
 """Execution request/result contracts shared by every executor and frontend.
 
-Local and remote execution both accept :class:`ExecutionRequest` and return
-:class:`ExecutionResult`; callers (CLI, Command, future Job/Task/TUI) never
-touch transport details.
+Callers (CLI, Command, Job) construct :class:`ExecutionRequest` and receive
+:class:`ExecutionResult`.
 """
 
 from __future__ import annotations
@@ -19,9 +18,8 @@ DEFAULT_OUTPUT_LIMIT = 1_048_576  # per-stream JSON capture cap, in bytes
 
 @dataclass
 class ExecutionRequest:
-    """One execution: host alias (``local`` or registered), argv, optional cwd/stdin/timeout."""
+    """One local execution: argv, optional cwd/stdin/timeout."""
 
-    host: str
     argv: tuple[str, ...]
     cwd: str | None = None
     stdin: bytes | None = None
@@ -38,7 +36,6 @@ class ExecutionResult:
     for text-mode frontends and is never part of the JSON payload.
     """
 
-    host: str
     status: str
     execution: str
     exit_code: int | None
@@ -59,7 +56,6 @@ class ExecutionResult:
     def to_dict(self) -> dict[str, object]:
         return {
             "schema_version": self.schema_version,
-            "host": self.host,
             "status": self.status,
             "execution": self.execution,
             "exit_code": self.exit_code,
@@ -123,8 +119,8 @@ class CapturedStream:
     """One captured output stream, carrying text and its raw bytes.
 
     Unknown, timeout and interrupted results keep whatever output was already
-    captured, so callers never lose partial business output when the transport
-    dies; ``output_complete`` marks that more output may have existed.
+    captured, so callers never lose partial business output; ``output_complete``
+    marks that more output may have existed.
     """
 
     text: str = ""
@@ -142,7 +138,6 @@ class CapturedStream:
 
 
 def result_from_error(
-    host: str,
     err: SnowError,
     *,
     execution: str = "not_started",
@@ -157,7 +152,6 @@ def result_from_error(
     out = stdout or CapturedStream()
     err_stream = stderr or CapturedStream()
     return ExecutionResult(
-        host=host,
         status=status,
         execution=execution,
         exit_code=None,
@@ -177,7 +171,6 @@ def result_from_error(
 
 
 def timeout_result(
-    host: str,
     duration_ms: int,
     output_complete: bool,
     *,
@@ -190,13 +183,11 @@ def timeout_result(
         "The command exceeded the total timeout; the local wait was stopped"
         " and the outcome is unknown.",
         next_steps=(
-            "Check on the execution host whether the operation is still running"
-            " or already finished.",
+            "Check whether the operation is still running or already finished.",
             "Only repeat the command if repeating it is safe; snow-agent never replays it.",
         ),
     )
     return result_from_error(
-        host,
         err,
         execution="unknown",
         duration_ms=duration_ms,
@@ -207,7 +198,6 @@ def timeout_result(
 
 
 def interrupted_result(
-    host: str,
     duration_ms: int,
     output_complete: bool,
     *,
@@ -218,10 +208,9 @@ def interrupted_result(
     err = SnowError(
         "interrupted",
         "The execution was interrupted before the target reported an exit; the outcome is unknown.",
-        next_steps=("Check on the execution host whether the operation is still running.",),
+        next_steps=("Check whether the operation is still running.",),
     )
     return result_from_error(
-        host,
         err,
         execution="unknown",
         duration_ms=duration_ms,

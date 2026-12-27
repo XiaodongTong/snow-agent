@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from ..core import services
-from ..core.errors import SnowError
 from .parser import ParsedInvocation
 from .render import emit_json, success_envelope
 
@@ -30,39 +29,16 @@ def _print_occupied(result: dict) -> None:
 
 
 def _cmd_daemon_start(parsed: ParsedInvocation) -> int:
-    port_raw = parsed.options.get("--port")
-    port = _daemon_port_value(port_raw)
-    result = services.daemon_start(port)
+    result = services.daemon_start()
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
         return 0
     if result.get("already_running"):
         print(f"Daemon already running (pid {result.get('pid')}).")
-        if port is not None and not result.get("listening"):
-            print("  It is running without a listener; run 'snow-agent daemon stop'")
-            print("  and start it again with --port to serve paired devices.")
     else:
         print(f"Daemon started (pid {result.get('pid')}).")
-    if result.get("listening") and result.get("port") is not None:
-        print(f"listening on port {result['port']}; usable addresses:")
-        for address in result.get("addresses") or []:
-            print(f"  {address}")
-        print("  callers pair with: snow-agent host pair <address> <name>")
     _print_occupied(result)
     return 0
-
-
-def _daemon_port_value(raw: str | bool | None) -> int | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        return int(raw)
-    except ValueError as err:
-        raise SnowError(
-            "invalid_option_value",
-            f"The --port value must be a number between 1 and 65535, got {raw!r}.",
-            next_steps=("Pick the port the target device should call, e.g. 8801.",),
-        ) from err
 
 
 def _cmd_daemon_stop(parsed: ParsedInvocation) -> int:
@@ -84,15 +60,9 @@ def _cmd_daemon_status(parsed: ParsedInvocation) -> int:
         return 0
     if result.get("running"):
         print(f"Daemon running (pid {result['pid']}).")
-        if result.get("listening"):
-            print(f"listening on port {result['port']}; usable addresses:")
-            for address in result.get("addresses") or []:
-                print(f"  {address}")
-        else:
-            print("not listening for paired devices (start with --port to serve).")
     else:
         print("Daemon not running.")
-        print("  next: snow-agent daemon start [--port PORT]")
+        print("  next: snow-agent daemon start")
     counts = result.get("tasks") or {}
     print(
         "tasks: "
@@ -109,6 +79,7 @@ def _cmd_daemon_status(parsed: ParsedInvocation) -> int:
               f" worker_pid={active.get('worker_pid')}")
     _print_occupied(result)
     return 0
+
 
 HANDLERS: dict[tuple[str, ...], Callable[[ParsedInvocation], int]] = {
     ("daemon", "start"): _cmd_daemon_start,

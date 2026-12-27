@@ -27,11 +27,10 @@ def _cmd_exec(parsed: ParsedInvocation) -> int:
             "No target command after '--'.",
             next_steps=(
                 "Put the target command after '--', e.g."
-                " snow-agent exec --host main -- meishi unread.",
+                " snow-agent exec -- git status.",
             ),
         )
     request = ExecutionRequest(
-        host="local",
         argv=tuple(target_argv),
         cwd=parsed.options.get("--cwd"),
         stdin=forwardable_stdin(),
@@ -39,17 +38,17 @@ def _cmd_exec(parsed: ParsedInvocation) -> int:
     )
     capture = bool(parsed.options.get("--json"))
     result = run_with_interrupt(
-        lambda is_capture: services.execute(request, capture=is_capture), request.host, capture
+        lambda is_capture: services.execute(request, capture=is_capture), capture
     )
     return emit_execution(result, capture=capture)
 
 
-def run_with_interrupt(run, host: str, capture: bool) -> ExecutionResult:
+def run_with_interrupt(run, capture: bool) -> ExecutionResult:
     """Run the request with the mode the caller chose; JSON captures, text streams."""
     try:
         return run(capture)
     except KeyboardInterrupt:
-        return interrupted_result(host, duration_ms=0, output_complete=False)
+        return interrupted_result(duration_ms=0, output_complete=False)
 
 
 def optional_timeout(parsed: ParsedInvocation) -> float | None:

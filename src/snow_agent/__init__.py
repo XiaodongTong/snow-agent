@@ -1,3 +1,3 @@
-"""snow-agent: cross-device command execution and agent orchestration CLI."""
+"""snow-agent: local AI agent orchestration and delegation CLI."""
 
 __version__ = "1.6.4"

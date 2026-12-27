@@ -43,5 +43,5 @@
 
 - 一次成功的文本生成不证明模型或强度生效；本报告逐目标指认原生会话元数据（rollout `turn_context`、server log、会话库 blob、stream-json init、回执 `modelUsage`）作为生效证据。
 - 目录内容随账号、套餐与设备配置漂移，报告只记录查询时点的样例；`delegate models` 每次实时查询。
-- 执行端版本差：低于本功能版本的 snow-agent daemon 会忽略任务级选模参数并照常建任务。客户端在提交回执缺少 `model_selection_request` 字段时报 `executor_model_selection_unsupported`（实测本机旧 daemon 复现：任务完成后 rollout 显示仍是 config 默认模型）；按报错指引取消任务、升级执行端并重启 daemon 后重提。运行中的 daemon 在重启前一直用旧代码调度，升级 CLI 不会自动生效。
+- 运行中的 daemon 在重启前一直用旧代码调度，升级 CLI 后需 `daemon stop` 再 `daemon start` 才会生效。
 - Codex fast 层与 Codex / Claude Code 的续接指定为待验证项，分篇写明补测办法；OpenCode 的档位与续接已在 2.5.1 上复测。

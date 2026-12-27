@@ -220,7 +220,7 @@ def discover_repos(root: Path) -> list[RepoInfo]:
         raise SnowError(
             "invalid_cwd",
             f"The project directory {str(root)!r} does not exist or is not a directory.",
-            next_steps=("Check the --cwd path on the execution host.",),
+            next_steps=("Check the --cwd path.",),
         )
     repo_dirs = _scan_worktrees(root)
     if not repo_dirs:

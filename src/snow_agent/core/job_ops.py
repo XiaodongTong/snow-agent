@@ -4,7 +4,7 @@
 contract) or the short terminal parameters; both converge on one validated
 spec shape here before anything is written. Name validation reuses the
 shared resource-name rules; collectors and actions resolve their
-registered commands, hosts and agent targets up front so a broken job can
+registered commands and agent targets up front so a broken job can
 never enter the store.
 """
 
@@ -100,7 +100,6 @@ def build_spec(
     action_task: str | None,
     action_cwd: str | None,
     action_agent: str | None,
-    action_host: str | None,
     overlap: str | None,
     disabled: bool,
 ) -> dict[str, Any]:
@@ -185,7 +184,6 @@ def build_spec(
             ("task_template", action_task),
             ("cwd", action_cwd),
             ("agent", action_agent),
-            ("host", action_host),
         ):
             if value is not None:
                 raw_action[key] = value
@@ -338,27 +336,11 @@ def _validate_action(spec: dict[str, Any]) -> dict[str, Any]:
                 next_steps=err.next_steps
                 or ("Run 'snow-agent delegate targets' to list the deliverable agents.",),
             ) from err
-        host = spec.get("host") or "local"
-        if host != "local":
-            from .config import ConfigStore
-
-            store = ConfigStore()
-            hosts = store.load().hosts if store.config_path.exists() else []
-            if not any(item.name == host for item in hosts):
-                raise SnowError(
-                    "host_not_found",
-                    f"Host {host!r} is not registered.",
-                    next_steps=(
-                        "Run 'snow-agent host list' to see registered devices.",
-                        "Pair one with 'snow-agent host pair <address> <name>'.",
-                    ),
-                )
         out = {
             "kind": "delegate",
             "task_template": spec["task_template"],
             "cwd": spec["cwd"],
             "agent": spec["agent"],
-            "host": host,
         }
         for key in ("workflow", "title", "provider", "model", "reasoning", "deliver_from"):
             if spec.get(key) is not None:

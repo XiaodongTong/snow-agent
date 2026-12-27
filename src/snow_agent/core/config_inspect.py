@@ -4,10 +4,10 @@ Zero side effects: this module never calls :meth:`ConfigStore.load` (it
 creates the directory layout), never touches a mutator, and never opens a
 SQLite database for writing. Files are parsed directly; a broken file
 degrades its own section to ``status="invalid"`` with sanitized recovery
-steps while every other section still renders. No key material, pairing
-token, token hash or custom header value ever appears in the output —
-custom headers are reported by name only, and URL-like environment values
-have ``user:password@`` userinfo stripped.
+steps while every other section still renders. No key material or custom
+header value ever appears in the output — custom headers are reported by
+name only, and URL-like environment values have ``user:password@``
+userinfo stripped.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from .config import CONFIG_FILENAME, SCHEMA_VERSION, ConfigStore, is_dev_runtime, resolve_config_dir
+from .config import CONFIG_FILENAME, ConfigStore, is_dev_runtime, resolve_config_dir
 from .errors import SnowError
 from .util import process_alive
 
@@ -40,7 +40,6 @@ _SECTIONS = (
     "all",
     "paths",
     "env",
-    "hosts",
     "commands",
     "models",
     "search",
@@ -104,7 +103,6 @@ def inspect_paths(base_dir: Path | None = None) -> dict[str, Any]:
     paths = {
         "config_dir": _entry(root, kind_hint="dir"),
         "config_file": _entry(root / CONFIG_FILENAME),
-        "pairings_file": _entry(root / "pairings.json"),
         "models_file": _entry(root / "models.yaml"),
         "rules_file": _entry(root / "rules.yaml"),
         "search_file": _entry(root / "search.yaml"),
@@ -167,9 +165,6 @@ def inspect_config(
         out["env"] = _env_section()
     if _subsection("paths", section):
         out["paths"] = inspect_paths()["paths"]
-    if _subsection("hosts", section):
-        out["effective"] = out.get("effective") or {}
-        out["effective"]["hosts"] = _hosts_section()
     if _subsection("commands", section):
         out["effective"] = out.get("effective") or {}
         out["effective"]["commands"] = _commands_section()
@@ -194,62 +189,6 @@ def _runtime_version() -> str:
     return __version__
 
 
-def _hosts_section() -> dict[str, Any]:
-    store = ConfigStore()
-    section: dict[str, Any] = {"status": "ok", "schema_version": SCHEMA_VERSION}
-    config_path = store.config_path
-    if not config_path.exists():
-        section["status"] = "missing"
-        section["count"] = 0
-        section["legacy_ssh_count"] = 0
-        section["items"] = []
-        section["pairings"] = []
-        return section
-    try:
-        data = store._parse(config_path.read_bytes())
-    except SnowError as err:
-        section["status"] = "invalid"
-        section["error"] = err.to_dict()
-        return section
-    items = []
-    legacy = 0
-    for host in data.hosts:
-        if host.transport == "ssh":
-            legacy += 1
-        items.append(
-            {
-                "name": host.name,
-                "transport": host.transport,
-                "address": host.address,
-                "credential_configured": bool(host.token),
-            }
-        )
-    section.update(
-        {
-            "schema_version": data.schema_version,
-            "count": len(items),
-            "legacy_ssh_count": legacy,
-            "items": items,
-            "pairings": _pairings_section(),
-        }
-    )
-    return section
-
-
-def _pairings_section() -> list[dict[str, Any]]:
-    """The callee-side pairings (public fields only, no token hashes)."""
-    from .pairing import PairingStore
-
-    store = PairingStore()
-    path = store.pairings_path
-    if not path.exists():
-        return []
-    try:
-        return store.list_pairings()
-    except SnowError:
-        return []  # the hosts section already carries the corrupt-file error
-
-
 def _commands_section() -> dict[str, Any]:
     store = ConfigStore()
     section: dict[str, Any] = {"status": "ok"}
@@ -267,7 +206,7 @@ def _commands_section() -> dict[str, Any]:
         return section
     section["count"] = len(data.commands)
     section["items"] = [
-        {"name": cmd.name, "host": cmd.host, "bin": cmd.bin, "cwd": cmd.cwd}
+        {"name": cmd.name, "bin": cmd.bin, "cwd": cmd.cwd}
         for cmd in data.commands
     ]
     return section
@@ -359,7 +298,7 @@ def _daemon_section() -> dict[str, Any]:
     """Daemon liveness from the pid file alone (no SQLite, no side effects)."""
     root = resolve_config_dir()
     pid_path = root / "daemon.pid"
-    section: dict[str, Any] = {"running": False, "pid": None, "listening": False, "port": None}
+    section: dict[str, Any] = {"running": False, "pid": None}
     if not pid_path.exists():
         return section
     try:
@@ -374,10 +313,6 @@ def _daemon_section() -> dict[str, Any]:
     if isinstance(pid, int) and process_alive(pid, payload.get("started_at")):
         section["running"] = True
         section["pid"] = pid
-        port = payload.get("listen_port")
-        if isinstance(port, int):
-            section["listening"] = True
-            section["port"] = port
     else:
         section["stale_pid_file"] = True
     return section

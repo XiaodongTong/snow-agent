@@ -1,14 +1,13 @@
-"""Structured health diagnostics across eight offline-first domains.
+"""Structured health diagnostics across seven offline-first domains.
 
 ``run_doctor`` renders a check tree (env / models / search / daemon /
-hosts / adapters / jobs / browser). SQLite stores are opened read-only through a
+adapters / jobs / browser). SQLite stores are opened read-only through a
 ``mode=ro`` URI. Native adapter probes may use their account services.
-``--network`` adds Snow's own
-concurrent, timeout-bounded, read-only probes: paired hosts answer one
-``targets`` RPC call and each deduplicated model endpoint receives one
-``GET /models``. Every check returns ``pass`` / ``warn`` / ``fail`` /
-``skip`` with executable ``next_steps``; no check ever includes key
-material, tokens or message content.
+``--network`` adds Snow's own concurrent, timeout-bounded, read-only probes:
+each deduplicated model endpoint receives one ``GET /models``. Every check
+returns ``pass`` / ``warn`` / ``fail`` / ``skip`` with executable
+``next_steps``; no check ever includes key material, tokens or message
+content.
 """
 
 from __future__ import annotations
@@ -27,12 +26,12 @@ from pathlib import Path
 from typing import Any
 
 from .agent_adapters import adapter_registry, probe_target
-from .config import ConfigStore, is_dev_runtime, resolve_config_dir
+from .config import is_dev_runtime, resolve_config_dir
 from .delegation_targets import GROK_BUILD_LABEL, GROK_BUILD_NAMES
 from .errors import SnowError
 from .util import parse_duration, process_alive
 
-_CATEGORIES = ("env", "models", "search", "daemon", "hosts", "adapters", "jobs", "browser")
+_CATEGORIES = ("env", "models", "search", "daemon", "adapters", "jobs", "browser")
 _POOL_SIZE = 6
 _STATUS_ORDER = {"pass": 0, "skip": 0, "warn": 1, "fail": 2}
 
@@ -48,7 +47,7 @@ def validate_only(value: str | None) -> tuple[str, ...]:
             "invalid_option_value",
             f"Unknown --only category: {', '.join(unknown or [value])!r}.",
             next_steps=(
-                "Pick from: env, models, search, daemon, hosts, adapters, jobs, browser.",
+                "Pick from: env, models, search, daemon, adapters, jobs, browser.",
             ),
         )
     seen: dict[str, None] = {}
@@ -77,7 +76,6 @@ def run_doctor(
         "models": lambda: _check_models(network, config_path, timeout_s),
         "search": lambda: _check_search(),
         "daemon": lambda: _check_daemon(),
-        "hosts": lambda: _check_hosts(network, timeout_s),
         "adapters": lambda: _check_adapters(timeout_s),
         "jobs": lambda: _check_jobs(),
         "browser": lambda: _check_browser(timeout_s),
@@ -134,7 +132,6 @@ _TITLES = {
     "models": "Agent Models",
     "search": "Web Search",
     "daemon": "Task Daemon & Store",
-    "hosts": "Paired Hosts",
     "adapters": "Delegation Adapters",
     "jobs": "Automation Jobs",
     "browser": "Browser Automation",
@@ -653,39 +650,37 @@ def _check_search() -> list[dict[str, Any]]:
 # ---- daemon ------------------------------------------------------------------------
 
 
-def _daemon_running() -> tuple[bool, int | None, int | None]:
-    """Liveness from the pid file alone: (running, pid, listen_port)."""
+def _daemon_running() -> tuple[bool, int | None]:
+    """Liveness from the pid file alone: (running, pid)."""
     root = resolve_config_dir()
     pid_path = root / "daemon.pid"
     if not pid_path.exists():
-        return False, None, None
+        return False, None
     try:
         payload = json.loads(pid_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return False, None, None
+        return False, None
     if not isinstance(payload, dict):
-        return False, None, None
+        return False, None
     pid = payload.get("pid")
     if isinstance(pid, int) and process_alive(pid, payload.get("started_at")):
-        port = payload.get("listen_port")
-        return True, pid, port if isinstance(port, int) else None
-    return False, None, None
+        return True, pid
+    return False, None
 
 
 def _check_daemon() -> list[dict[str, Any]]:
     from .task_schema import SCHEMA_VERSION
 
     checks: list[dict[str, Any]] = []
-    running, pid, port = _daemon_running()
+    running, pid = _daemon_running()
     if running:
-        port_text = f", listening on port {port}" if port is not None else ""
         checks.append(
             _check(
                 "daemon.process",
                 "Task daemon",
                 "pass",
-                f"Running (pid {pid}{port_text}).",
-                details={"pid": pid, "port": port},
+                f"Running (pid {pid}).",
+                details={"pid": pid},
             )
         )
     else:
@@ -698,9 +693,7 @@ def _check_daemon() -> list[dict[str, Any]]:
                 "Not running."
                 + (" A stale daemon.pid file was found." if stale else ""),
                 details={"stale_pid_file": stale},
-                next_steps=(
-                    "Start it with 'snow-agent daemon start' (add --port for LAN pairing).",
-                ),
+                next_steps=("Start it with 'snow-agent daemon start'.",),
             )
         )
     checks.append(_check_task_store(resolve_config_dir(), SCHEMA_VERSION))
@@ -733,7 +726,7 @@ def _check_task_store(root: Path, schema_version: int) -> dict[str, Any]:
                     f"Task store schema version {version} is newer than this build"
                     f" (supports up to {schema_version}).",
                     details={"db_path": str(db_path), "schema_version": version},
-                    next_steps=("Upgrade snow-agent on this device.",),
+                    next_steps=("Upgrade snow-agent on this machine.",),
                 )
             counts = {
                 row["state"]: row["n"]
@@ -770,152 +763,6 @@ def _check_task_store(root: Path, schema_version: int) -> dict[str, Any]:
         f"Schema {version}, no failed/blocked/unknown tasks.",
         details={"db_path": str(db_path), "schema_version": version},
     )
-
-
-# ---- hosts ------------------------------------------------------------------------
-
-
-def _check_hosts(network: bool, timeout_s: float) -> list[dict[str, Any]]:
-    store = ConfigStore()
-    checks: list[dict[str, Any]] = []
-    config_file = store.config_path
-    hosts: list[Any] = []
-    if config_file.exists():
-        try:
-            hosts = list(store._parse(config_file.read_bytes()).hosts)
-        except SnowError as err:
-            return [
-                _check(
-                    "hosts.config",
-                    "Host configuration",
-                    "fail",
-                    err.message,
-                    details={"code": err.code},
-                    next_steps=err.next_steps,
-                )
-            ]
-    legacy = [host.name for host in hosts if host.transport == "ssh"]
-    summary = f"{len(hosts)} host(s) registered"
-    status = "pass"
-    steps: tuple[str, ...] = ()
-    if legacy:
-        status = "warn"
-        summary += f"; legacy SSH record(s): {', '.join(legacy)}"
-        steps = tuple(
-            f"snow-agent host pair http://<target-ip>:<port> {name}" for name in legacy
-        )
-    checks.append(
-        _check(
-            "hosts.config",
-            "Host configuration",
-            status,
-            summary,
-            details={"count": len(hosts), "legacy_ssh": legacy},
-            next_steps=steps,
-        )
-    )
-    http_hosts = [host for host in hosts if host.transport == "http"]
-    if not http_hosts:
-        checks.append(
-            _check(
-                "hosts.connectivity",
-                "Paired host connectivity",
-                "skip",
-                "No paired HTTP host registered.",
-            )
-        )
-        return checks
-    if not network:
-        checks.append(
-            _check(
-                "hosts.connectivity",
-                "Paired host connectivity",
-                "skip",
-                "Offline mode: pass --network to probe the paired hosts.",
-            )
-        )
-        return checks
-    from .task_transport import remote_call
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=_POOL_SIZE) as pool:
-        futures = {
-            pool.submit(_probe_host, remote_call, host.name, timeout_s): host.name
-            for host in http_hosts
-        }
-        for future, name in futures.items():
-            check_id = f"hosts.connectivity.{name}"
-            try:
-                targets = future.result()
-            except SnowError as err:
-                checks.append(
-                    _check(
-                        check_id,
-                        f"Host {name}",
-                        "fail",
-                        f"{err.code} - {err.message}",
-                        next_steps=err.next_steps
-                        or (
-                            f"Verify the host address with 'snow-agent host show {name}'.",
-                            "Re-pair with 'snow-agent host pair <address> <name>'"
-                            " if the credential was rejected.",
-                        ),
-                    )
-                )
-                continue
-            except Exception as err:  # noqa: BLE001 - probe failures are findings
-                checks.append(
-                    _check(
-                        check_id,
-                        f"Host {name}",
-                        "fail",
-                        f"probe failed: {type(err).__name__}",
-                    )
-                )
-                continue
-            checks.append(
-                _check(
-                    check_id,
-                    f"Host {name}",
-                    "pass",
-                    f"RPC reachable; {targets} delegation target(s).",
-                    details={"targets": targets},
-                )
-            )
-    return checks
-
-
-def _probe_host(remote_call: Callable[..., Any], name: str, timeout_s: float) -> int:
-    """One ``targets`` RPC call; returns the target count.
-
-    The worker thread's outcome (value or exception) is handed back through
-    the result cell so a failing RPC surfaces as the check's verdict instead
-    of silently reading as zero targets.
-    """
-    import threading
-
-    result: dict[str, Any] = {}
-    failures: list[BaseException] = []
-
-    def run() -> None:
-        try:
-            result["payload"] = remote_call(name, "targets", {})
-        except BaseException as exc:  # noqa: BLE001 - relayed to the caller
-            failures.append(exc)
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    thread.join(timeout_s)
-    if thread.is_alive():
-        raise SnowError(
-            "rpc_timeout",
-            f"Host {name} did not answer within {timeout_s:g}s.",
-            next_steps=("Check that the device is reachable and its daemon runs with --port.",),
-        )
-    if failures:
-        raise failures[0]
-    payload = result.get("payload") or {}
-    targets = payload.get("targets") or payload.get("agents") or []
-    return len(targets) if isinstance(targets, list) else 0
 
 
 # ---- adapters ---------------------------------------------------------------------

@@ -10,15 +10,14 @@ DELEGATE_SUBMIT = _leaf(
     usage=(
         "snow-agent delegate submit --cwd PATH --agent AGENT --title TITLE"
         " (--file FILE | --task TEXT)"
-        " [--deliver-from PATH] [--host HOST] [--workflow coding|free]"
+        " [--deliver-from PATH] [--workflow coding|free]"
         " [--idempotency-key KEY]"
     ),
     details=(
-        "The plan file is read on the calling machine, transferred as an immutable"
-        " UTF-8 snapshot (max 256 KiB) and executed on the device that owns the"
-        " project directory (--host, default local). Submission returns a task id"
-        " immediately; the queue and agent rounds continue on the execution"
-        " device without the caller staying online. --title is the task's short"
+        "The plan file is saved as an immutable UTF-8 snapshot (max 256 KiB)"
+        " and executed in the project directory. Submission returns a task id"
+        " immediately; the queue and agent rounds continue in the background"
+        " without the caller staying attached. --title is the task's short"
         " human-facing summary shown by task list/show: distill what the task"
         " should do into one line of fewer than 50 characters. --workflow selects"
         " the pipeline and defaults to coding. Any task that may change code must"
@@ -27,9 +26,9 @@ DELEGATE_SUBMIT = _leaf(
         " and a verified git commit. free only hands the prompt to the chosen"
         " agent and runs it, creating no git commit; reserve it for"
         " deliverables that are not code changes, such as running the tests"
-        " to produce a report or doing research. The daemon must be running"
-        " on the execution device. Explicit selection options apply to this task only."
-        " Otherwise the execution device tries the agent's task_config.yaml entries"
+        " to produce a report or doing research. The daemon must be running."
+        " Explicit selection options apply to this task only."
+        " Otherwise Snow tries the agent's task_config.yaml entries"
         " in order on model rejection or failed agent rounds. With no entries, use"
         " the harness's last selection. Snow follows /model and ZCode follows the"
         " available Desktop choice. Successful choices persist across rounds."
@@ -38,7 +37,7 @@ DELEGATE_SUBMIT = _leaf(
         _value(
             "--cwd",
             "PATH",
-            "Execution directory on the execution host. A subdirectory of a"
+            "Execution directory. A subdirectory of a"
             " worktree belongs to that worktree's delivery branch.",
             required=True,
         ),
@@ -70,12 +69,11 @@ DELEGATE_SUBMIT = _leaf(
         _value(
             "--file",
             "FILE",
-            "Read the plan text from this local file. The path"
+            "Read the plan text from this file. The path"
             " string as typed is persisted with the task and shown by"
             " task list/show.",
         ),
         _value("--task", "TEXT", "Inline plan text (mutually exclusive with --file)."),
-        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
         _value(
             "--workflow",
             "WORKFLOW",
@@ -99,7 +97,7 @@ DELEGATE_SUBMIT = _leaf(
             "MODEL",
             "Model id (OpenCode accepts provider/model). Any explicit model,"
             " provider, reasoning or fast option bypasses task_config.yaml."
-            " Otherwise the execution device tries its configured list in order"
+            " Otherwise Snow tries its configured list in order"
             " and uses the harness default when no list is configured.",
         ),
         _value(
@@ -129,14 +127,14 @@ DELEGATE_SUBMIT = _leaf(
         "snow-agent delegate submit --cwd /workspace/repo --agent cursor"
         " --model grok-4.7 --reasoning high --fast"
         " --title 'Migrate config loader' --task 'Plan text'",
-        "snow-agent delegate submit --host main --cwd /workspace/repo --agent claude-code"
+        "snow-agent delegate submit --cwd /workspace/repo --agent claude-code"
         " --title 'Resolve issue 123' --file ./plans/B.md --idempotency-key issue-123-B",
         "snow-agent delegate submit --cwd /workspace/repo --agent codex --workflow free"
         " --title 'Write test report' --task 'Run the tests and write report.md'",
     ),
     output=(
-        "stdout: task id, title, host, project, state, queue position;"
-        " --json: the full task view (task_id, seq, host, project, agent, workflow,"
+        "stdout: task id, title, project, state, queue position;"
+        " --json: the full task view (task_id, seq, project, agent, workflow,"
         " state, stage, started_at, terminal_at, title, source_path, queue_position,"
         " blocked_by, session, addenda, plan_adjustments, validation, preflight_commits,"
         " commits, delivery (branch, source checkout, landed head, pending"
@@ -146,29 +144,13 @@ DELEGATE_SUBMIT = _leaf(
         " holds the workspace, so this task queues until it finishes)."
     ),
     errors=(
-        ("daemon_not_running", "The task daemon on the execution device is not running."),
-        (
-            "daemon_unreachable",
-            "The paired device's daemon could not be reached at its address.",
-        ),
-        (
-            "pairing_ip_changed",
-            "The calling device's IP changed since pairing; pair again.",
-        ),
-        (
-            "pairing_rejected",
-            "The paired device no longer serves this pairing; pair again.",
-        ),
-        (
-            "ssh_transport_removed",
-            "The host is a legacy SSH record and guides re-pairing.",
-        ),
+        ("daemon_not_running", "The task daemon is not running."),
         (
             "unsupported_workflow",
             "Workflow must be coding or free.",
         ),
         ("unknown_agent", "The agent is not a delivered delegation target."),
-        ("invalid_cwd", "The project path does not exist on the execution device."),
+        ("invalid_cwd", "The project path does not exist."),
         (
             "delivery_target_unverified",
             "The delivery branch could not be read from a named checkout before"
@@ -205,11 +187,11 @@ DELEGATE_SUBMIT = _leaf(
         ),
         (
             "task_config_invalid",
-            "Correct the execution device's task_config.yaml or specify a model.",
+            "Correct task_config.yaml or specify a model.",
         ),
     ),
     side_effects=(
-        "Persists the task on the execution device. coding then starts a"
+        "Persists the task. coding then starts a"
         " worker that runs the agent and creates verified git commits. free"
         " starts a worker that runs the agent with the prompt and does not"
         " create a git commit."
@@ -222,20 +204,16 @@ DELEGATE_SUBMIT = _leaf(
 
 DELEGATE_TARGETS = _leaf(
     path=("delegate", "targets"),
-    summary="List delegation targets usable on the execution device.",
-    usage="snow-agent delegate targets [--host HOST]",
+    summary="List delegation targets usable on this machine.",
+    usage="snow-agent delegate targets",
     details=(
         "Every delivered target name is listed with availability and the result of"
         " its checks. Snow checks the configured default model and key locally. The"
         " cursor, grok and grok-build"
         " names share one Grok Build probe. Unavailable targets include the reason."
     ),
-    options=(
-        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
-    ),
-    examples=("snow-agent delegate targets", "snow-agent delegate targets --host main --json"),
+    examples=("snow-agent delegate targets", "snow-agent delegate targets --json"),
     output="stdout: one line per target; --json: {schema_version, ok, targets:[...]}.",
-    errors=(("host_not_found", "The requested host is not registered."),),
     side_effects="None beyond read-only target probes.",
     next_steps=("snow-agent delegate submit --cwd PATH --agent AGENT --file PLAN.md",),
 )
@@ -245,7 +223,7 @@ DELEGATE_CONFIG = _leaf(
     summary="Inspect task_config.yaml and check one harness's default model order.",
     usage="snow-agent delegate config --agent AGENT",
     details=(
-        "Run locally on the execution device. Read task_config.path and edit only"
+        "Read task_config.path and edit only"
         " task_config.key. Its YAML list is tried in order for new tasks without"
         " explicit model options. An empty list uses the harness default."
         " Each entry needs a model ID. Use the models_command catalog to find"
@@ -283,9 +261,9 @@ DELEGATE_CONFIG = _leaf(
 DELEGATE_MODELS = _leaf(
     path=("delegate", "models"),
     summary="List one target's providers, models and thinking strengths.",
-    usage="snow-agent delegate models --agent AGENT [--host local]",
+    usage="snow-agent delegate models --agent AGENT",
     details=(
-        "Reads the model catalog on the execution device and normalizes it:"
+        "Reads the model catalog on this machine and normalizes it:"
         " each provider group lists the model ids the target's own CLI"
         " consumes, the reasoning (thinking-strength) levels per model and"
         " whether the fast speed tier exists. Snow lists configured ids from models.yaml"
@@ -309,7 +287,6 @@ DELEGATE_MODELS = _leaf(
             " or Grok Build (cursor, grok, grok-build).",
             required=True,
         ),
-        _value("--host", "HOST", "Query on the execution device itself.", default="local"),
     ),
     examples=(
         "snow-agent delegate models --agent snow --json",
@@ -328,13 +305,12 @@ DELEGATE_MODELS = _leaf(
     ),
     errors=(
         ("unknown_agent", "The agent is not a delivered delegation target."),
-        ("agent_binary_missing", "The target's CLI is not installed on the device."),
+        ("agent_binary_missing", "The target's CLI is not installed on this machine."),
         (
             "agent_catalog_unavailable",
             "The native catalog could not be read (login or CLI state); the"
             " error carries the native diagnostic.",
         ),
-        ("rpc_op_not_allowed", "Run this query locally on the execution device."),
     ),
     side_effects="None; read-only catalog queries of the logged-in agents.",
     next_steps=(
@@ -347,7 +323,7 @@ DELEGATE_MODELS = _leaf(
 TASK_LIST = _leaf(
     path=("task", "list"),
     summary="List one page of tasks: the queue, recoverable failures or history.",
-    usage="snow-agent task list [--host HOST] [--cwd PATH] [--type TYPE]"
+    usage="snow-agent task list [--cwd PATH] [--type TYPE]"
     " [--limit N] [--cursor CURSOR]",
     details=(
         "Three views selected by --type. queue (default): the live execution"
@@ -359,10 +335,9 @@ TASK_LIST = _leaf(
         " history includes these tasks alongside completed and cancelled tasks"
         " in creation order (seq, newest first), merged across the hot"
         " store and the archive; archived rows are marked and carry no"
-        " queue position. All views accept --cwd (normalized on the"
-        " execution device). Default page size 10, maximum 20; --limit"
-        " outside 1..20 and --type outside queue/failed/history are structured"
-        " parameter errors. history pages with a keyset cursor; queue"
+        " queue position. All views accept --cwd. Default page size 10, maximum"
+        " 20; --limit outside 1..20 and --type outside queue/failed/history are"
+        " structured parameter errors. history pages with a keyset cursor; queue"
         " pages by position because its order is live. The header shows the"
         " view name, page count and per-state summary above a horizontal rule."
         " Each task renders as a block separated by blank lines. The first"
@@ -398,12 +373,10 @@ TASK_LIST = _leaf(
         " workspace. The text output prints the full next-page command; --json"
         " adds pagination: {limit, has_more, next_cursor} and the served type."
         " model_selection_request and model_selection are present only when"
-        " that task has the corresponding data; an older executor that omits"
-        " them renders as agent-only."
+        " that task has the corresponding data."
     ),
     options=(
-        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
-        _value("--cwd", "PATH", "Project root on the execution host to filter by."),
+        _value("--cwd", "PATH", "Project root to filter by."),
         _value("--type", "TYPE", "'queue' (default), 'failed' or 'history'.", default="queue"),
         _value("--limit", "N", "Page size, 1-20 (default 10).", default="10"),
         _value("--cursor", "CURSOR", "Page token from the previous list result."),
@@ -420,14 +393,14 @@ TASK_LIST = _leaf(
         " model pin · stage · time window; '↳ PATH' when present; '↳ waiting"
         " for ...' while another config directory's task holds the workspace)"
         " plus the next-page command; --json:"
-        " {schema_version, ok, type, tasks:[{task_id, seq, host, project, agent,"
+        " {schema_version, ok, type, tasks:[{task_id, seq, project, agent,"
         " workflow, state, stage, started_at, terminal_at, title, source_path,"
         " archived?, model_selection_request?, model_selection?,"
         " workspace_occupied?, error_code?}],"
         " pagination:{limit, has_more, next_cursor}}."
     ),
     errors=(
-        ("invalid_cwd", "The filter path does not exist on the execution device."),
+        ("invalid_cwd", "The filter path does not exist."),
         ("invalid_cursor", "The cursor is malformed or was issued for another view or filter."),
         ("invalid_option_value", "Use --limit 1..20 and --type queue/failed/history."),
     ),
@@ -438,7 +411,7 @@ TASK_LIST = _leaf(
 TASK_SHOW = _leaf(
     path=("task", "show"),
     summary="Show one task's stage, results, session and blockers.",
-    usage="snow-agent task show TASK_ID [--host HOST]",
+    usage="snow-agent task show TASK_ID",
     details=(
         "The unified progress and final-conclusion view: title (the caller's"
         " short summary, '--' when absent), state, stage, queue position,"
@@ -461,18 +434,15 @@ TASK_SHOW = _leaf(
         " own; no action is needed."
     ),
     arguments=(ArgDecl(name="TASK_ID", help="Task id returned by delegate submit."),),
-    options=(
-        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
-    ),
     examples=("snow-agent task show t-0000000000000000 --json",),
     output=(
-        "stdout: task summary; --json: {schema_version, ok, task_id, seq, host, project,"
+        "stdout: task summary; --json: {schema_version, ok, task_id, seq, project,"
         " agent, workflow, state, stage, started_at, terminal_at, title, source_path,"
         " queue_position, blocked_by, workspace_occupied?, retry, session,"
         " plan_adjustments, validation, preflight_commits, commits, error,"
         " next_steps, saved_changes?, archived?, archive_path?}."
     ),
-    errors=(("task_not_found", "No task with this id exists on the execution device."),),
+    errors=(("task_not_found", "No task with this id exists."),),
     side_effects="None.",
     next_steps=("snow-agent task resume TASK_ID", "snow-agent task pause TASK_ID"),
 )
@@ -480,7 +450,7 @@ TASK_SHOW = _leaf(
 TASK_CANCEL = _leaf(
     path=("task", "cancel"),
     summary="Cancel a task; live tasks stop first, then cancel.",
-    usage="snow-agent task cancel TASK_ID [--host HOST]",
+    usage="snow-agent task cancel TASK_ID",
     details=(
         "Cancelling shares the stop flow with pause and delete: the agent"
         " process groups are stopped, writes are verified ended, and this"
@@ -497,9 +467,6 @@ TASK_CANCEL = _leaf(
         " the workspace and run the same command again."
     ),
     arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
-    options=(
-        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
-    ),
     examples=("snow-agent task cancel t-0000000000000000",),
     output=(
         "stdout: cancellation result (cancelled_now, previous_state, note);"
@@ -519,7 +486,7 @@ TASK_CANCEL = _leaf(
 TASK_APPEND = _leaf(
     path=("task", "append"),
     summary="Add an instruction to a snow or zcode task.",
-    usage="snow-agent task append TASK_ID --message TEXT [--host HOST]",
+    usage="snow-agent task append TASK_ID --message TEXT",
     details=(
         "Supplement or correct the original task before implementation is accepted. "
         "Snow steers the current implementation round. ZCode stops it and continues "
@@ -531,7 +498,6 @@ TASK_APPEND = _leaf(
     options=(
         _value("--message", "TEXT", "Non-empty UTF-8 text without NUL, up to 16 KiB.",
                required=True),
-        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
     ),
     examples=('snow-agent task append t-0000000000000000 --message "Test the new path."',),
     output="--json: {schema_version, ok, task_id, seq, state, stage, delivery}.",
@@ -549,7 +515,7 @@ TASK_APPEND = _leaf(
 TASK_PAUSE = _leaf(
     path=("task", "pause"),
     summary="Pause a task: stop it, roll back its changes, free the queue.",
-    usage="snow-agent task pause TASK_ID [--host HOST]",
+    usage="snow-agent task pause TASK_ID",
     details=(
         "Pause uses the same stop flow as cancel: stop the agent groups,"
         " verify writes ended, roll back this task's uncommitted changes"
@@ -562,9 +528,6 @@ TASK_PAUSE = _leaf(
         " as cancel is returned and the request stays pending."
     ),
     arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
-    options=(
-        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
-    ),
     examples=("snow-agent task pause t-0000000000000000",),
     output="stdout: pause result; --json: {schema_version, ok, state, paused_now}.",
     errors=(
@@ -582,7 +545,7 @@ TASK_PAUSE = _leaf(
 TASK_DELETE = _leaf(
     path=("task", "delete"),
     summary="Delete a task in any state, or its archive; idempotent.",
-    usage="snow-agent task delete TASK_ID [--host HOST]",
+    usage="snow-agent task delete TASK_ID",
     details=(
         "Deletion runs the stop flow first for live tasks, then removes the"
         " task record, its attempts/reports/steps, its task directory and its"
@@ -590,13 +553,9 @@ TASK_DELETE = _leaf(
         " commits and the agent's own native session library are never touched."
         " The idempotency key becomes a tombstone: resubmitting the same key"
         " returns task_deleted; a new key submits a new task. Deleting an"
-        " unknown id succeeds with deleted=false so a lost HTTP response can"
-        " be retried safely."
+        " unknown id succeeds with deleted=false so retries remain safe."
     ),
     arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
-    options=(
-        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
-    ),
     examples=("snow-agent task delete t-0000000000000000",),
     output="stdout: deletion result; --json: {schema_version, ok, deleted}.",
     errors=(
@@ -612,7 +571,7 @@ TASK_DELETE = _leaf(
 TASK_RESUME = _leaf(
     path=("task", "resume"),
     summary="Verify a failed/paused/blocked/unknown task and continue it.",
-    usage="snow-agent task resume TASK_ID [--deliver-from PATH] [--host HOST]",
+    usage="snow-agent task resume TASK_ID [--deliver-from PATH]",
     details=(
         "Resume first re-verifies recorded facts (processes stopped, reports,"
         " git baselines), then requeues the task at the current queue tail of"
@@ -634,7 +593,6 @@ TASK_RESUME = _leaf(
     ),
     arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
     options=(
-        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
         _value(
             "--deliver-from",
             "PATH",
@@ -651,7 +609,7 @@ TASK_RESUME = _leaf(
         ("resume_not_ready", "Verification cannot continue the task yet."),
     ),
     side_effects=(
-        "Requeues the task on the execution device at its project's queue"
+        "Requeues the task at its project's queue"
         " tail; a worker continues the verified stage."
     ),
     next_steps=("snow-agent task show TASK_ID",),

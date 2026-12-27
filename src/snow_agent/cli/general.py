@@ -52,7 +52,7 @@ def _cmd_init(parsed: ParsedInvocation) -> int:
         return 0
     state = "Initialized" if result["created"] else "Already initialized"
     print(f"{state}: {result['config_file']}")
-    print("  next: snow-agent host pair http://<target-ip>:<port> main")
+    print("  next: snow-agent daemon start")
     return 0
 
 

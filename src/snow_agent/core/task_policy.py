@@ -12,7 +12,7 @@ WORKFLOW = "coding"
 FREE_WORKFLOW = "free"
 WORKFLOWS = (WORKFLOW, FREE_WORKFLOW)
 # Earlier releases named the coding workflow "code-change". Stored task rows
-# and callers on older versions (paired devices) still send that value.
+# and scripts may still carry that value.
 LEGACY_WORKFLOW_NAMES = {"code-change": WORKFLOW}
 
 
@@ -167,12 +167,12 @@ def normalize_project(cwd: str) -> str:
         raise SnowError(
             "invalid_cwd",
             f"The project directory {cwd!r} could not be resolved.",
-            next_steps=("Check the --cwd path on the execution host.",),
+            next_steps=("Check the --cwd path.",),
         ) from err
     if not resolved.is_dir():
         raise SnowError(
             "invalid_cwd",
             f"The project directory {str(resolved)!r} does not exist or is not a directory.",
-            next_steps=("Check the --cwd path on the execution host.",),
+            next_steps=("Check the --cwd path.",),
         )
     return str(resolved)

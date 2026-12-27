@@ -12,7 +12,7 @@ SH = "/bin/sh"
 
 
 def run(argv, **kwargs) -> object:
-    request = ExecutionRequest(host="local", argv=tuple(argv), **kwargs)
+    request = ExecutionRequest(argv=tuple(argv), **kwargs)
     return LocalExecutor().execute(request)
 
 

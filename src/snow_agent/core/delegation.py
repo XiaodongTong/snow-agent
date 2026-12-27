@@ -130,9 +130,8 @@ def normalize_task_title(title: str | None) -> str | None:
 
     Every whitespace run (spaces, tabs, newlines, carriage returns) collapses
     to a single space and the ends are stripped, so multi-line input becomes
-    one line. ``None`` keeps its value for internal callers and older paired
-    clients that predate the field; a result that is empty or reaches 50
-    characters is a structured error.
+    one line. ``None`` keeps its value for internal callers; a result that is
+    empty or reaches 50 characters is a structured error.
     """
     if title is None:
         return None
@@ -173,9 +172,9 @@ def submit_task(
     exactly as typed; inline ``--task`` input leaves it NULL. The internal
     snapshot path (``input_path``) is never exposed as the plan source.
     ``title`` is the caller's short summary; ``None`` keeps the value for
-    internal callers and older paired clients, and a present title joins the
-    idempotency fingerprint. ``deliver_from`` is the workspace whose checked-out
-    branch receives coding commits when ``cwd`` is an isolation directory.
+    internal callers, and a present title joins the idempotency fingerprint.
+    ``deliver_from`` is the workspace whose checked-out branch receives coding
+    commits when ``cwd`` is an isolation directory.
     """
     effective_store = store or TaskStore()
     effective_store.init()

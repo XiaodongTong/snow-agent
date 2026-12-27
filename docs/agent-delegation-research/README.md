@@ -3,8 +3,8 @@
 本目录收纳 [proposals/agent-delegation-research/](../../proposals/agent-delegation-research/) 各任务书的实测回填报告。调研目标:Snow 能否在指定主机与项目路径,用用户已有登录态无人值守启动原生 Agent、可靠取得结果/失败/会话/取消状态,以支撑 `snow-agent delegate submit --agent <name>`。
 
 - 调研日期:2026-11-15
-- 实测环境:环境A = 本机 macOS 26.4 (25E246) arm64;环境B = SSH 主机 `target`(108.62.160.181,Ubuntu 系 Linux x86_64,`ssh -o BatchMode=yes target` 免密可达)
-- 每份报告均含:一句话接入结论、任务书 10 维能力矩阵、带编号实验记录(命令/脱敏输出/退出码/产物状态/证据等级)、最小可复现 Demo、Snow Adapter 六接口草案、跨设备适配结论、无人值守风险清单、delegate targets 建议
+- 实测环境:环境A = 本机 macOS 26.4 (25E246) arm64;环境B = Linux x86_64 沙盒环境
+- 每份报告均含:一句话接入结论、任务书 10 维能力矩阵、带编号实验记录(命令/脱敏输出/退出码/产物状态/证据等级)、最小可复现 Demo、Snow Adapter 六接口草案、无人值守风险清单、delegate targets 建议
 
 ## 报告索引
 
@@ -22,10 +22,9 @@ ZCode 供应商目录、实时权益、任务选模与续接限制见 [供应商
 
 ## 横向要点
 
-- **四家 CLI 全部实测跑通主链路**:双机各完成真实编码任务(沙盒 git 仓库内创建 fib.py + 测试并运行 pytest)、SSH BatchMode 非交互提交、取消信号干净、会话可恢复;验收时(2026-11-15)四条链路经独立最小调用复测依然可用。
-- **ZCode 内置 CLI 本机实测跑通同构主链路**:`--attach` 方案文件 → `--prompt` 无头执行 → `--json` 结果信封 → pytest 复跑验收;取消(SIGINT/SIGTERM)干净、会话可恢复(含 interrupted 会话);SSH 双机提交未实测。官方无独立 CLI 安装渠道,CLI 随桌面 App bundle 分发,路径随 App 升级漂移。
+- **四家 CLI 全部实测跑通主链路**:完成真实编码任务(沙盒 git 仓库内创建 fib.py + 测试并运行 pytest)、非交互提交、取消信号干净、会话可恢复;验收时(2026-11-15)四条链路经独立最小调用复测依然可用。
+- **ZCode 内置 CLI 本机实测跑通同构主链路**:`--attach` 方案文件 → `--prompt` 无头执行 → `--json` 结果信封 → pytest 复跑验收;取消(SIGINT/SIGTERM)干净、会话可恢复(含 interrupted 会话)。官方无独立 CLI 安装渠道,CLI 随桌面 App bundle 分发,路径随 App 升级漂移。
 - **无一例外:退出码/结果信封都不反映任务业务成败**。已实测的五家(四家 CLI 与 ZCode 内置 CLI)在"agent 轮次正常结束"与"任务真正成功"上均不可区分(任务内测试失败、工具被拒、甚至写错位置时照样 success/exit 0)。Snow 的 completed 判定必须来自自身 Validate(复跑测试 + git diff 核对),这是 delegate 工作流的硬规则。
-- **SSH 跨设备模式统一可行**:主力机执行 + 备用机 `ssh -o BatchMode=yes` 提交;后台长任务用 `setsid`/`nohup` + 事件/退出码落盘,状态判定以主力机磁盘(session 存储 + 产物)为准;禁用 `ssh -tt`(pty 断线即 HUP 杀进程,claude 报告 E8 对照实测)。
 - **鉴权均为"缓存凭据可无头、过期需人工"**:四家 headless 都不做登录流程,凭据失效时报错不挂起;恢复登录都是一次性人工交互。Snow Preflight 必须做登录态探针,失效即挂起队列。
 - **`/goal` 目标循环能力支持**:
   - **Antigravity(`agy`)**:`agy -p` 默认展开斜杠命令,直接支持 `agy -p "/goal <目标>"`;底层激活 `GoalState` 与 `NewGoalStopHook`,在模型输出 `<!-- GOAL_COMPLETE -->`(或 `<!-- GOAL_CANCELLED -->`)前自动拦截停止并续跑,需配合 `--print-timeout` 限制总时长。

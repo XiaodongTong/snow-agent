@@ -19,15 +19,11 @@ def store(tmp_path: Path) -> ConfigStore:
 
 
 def test_atomic_write_and_read_roundtrip(store: ConfigStore) -> None:
-    store.pair_host("main", "http://192.168.1.10:8801", "token-1")
-    store.add_command("meishi", "local", "/opt/homebrew/bin/meishi", None)
+    store.add_command("meishi", "/opt/homebrew/bin/meishi", None)
     data = store.load()
     assert data.schema_version == SCHEMA_VERSION
-    assert [(h.name, h.transport, h.address, h.token) for h in data.hosts] == [
-        ("main", "http", "http://192.168.1.10:8801", "token-1")
-    ]
-    assert [(c.name, c.host, c.bin, c.cwd) for c in data.commands] == [
-        ("meishi", "local", "/opt/homebrew/bin/meishi", None)
+    assert [(c.name, c.bin, c.cwd) for c in data.commands] == [
+        ("meishi", "/opt/homebrew/bin/meishi", None)
     ]
     # No temp leftovers; owner-only file in an owner-only directory.
     expected = {"config.json", "config.lock"}
@@ -40,80 +36,27 @@ def test_atomic_write_and_read_roundtrip(store: ConfigStore) -> None:
 def test_init_creates_once_and_never_overwrites(store: ConfigStore) -> None:
     first = store.init()
     assert first["created"] is True
-    store.pair_host("main", "http://10.0.0.1:9000", "tok")
+    store.add_command("git", "git", None)
     second = store.init()
     assert second["created"] is False
-    assert [h.name for h in store.load().hosts] == ["main"]
-
-
-def test_repairing_replaces_the_pairing_with_that_name(store: ConfigStore) -> None:
-    store.pair_host("main", "http://192.168.1.10:8801", "token-1")
-    store.pair_host("main", "http://192.168.1.10:8802", "token-2")
-    hosts = store.load().hosts
-    assert len(hosts) == 1
-    assert (hosts[0].address, hosts[0].token) == ("http://192.168.1.10:8802", "token-2")
-
-
-def test_pair_host_output_hides_the_credential(store: ConfigStore) -> None:
-    view = store.pair_host("main", "http://192.168.1.10:8801", "secret-token")
-    assert view == {
-        "name": "main",
-        "transport": "http",
-        "address": "http://192.168.1.10:8801",
-    }
-    assert "token" not in json.dumps(store.list_hosts())
+    assert [c.name for c in store.load().commands] == ["git"]
 
 
 def test_duplicate_command_conflict_does_not_overwrite(store: ConfigStore) -> None:
-    store.add_command("meishi", "local", "meishi", None)
+    store.add_command("meishi", "meishi", None)
     with pytest.raises(SnowError) as excinfo:
-        store.add_command("meishi", "local", "/other/meishi", None)
+        store.add_command("meishi", "/other/meishi", None)
     assert excinfo.value.code == "command_already_exists"
     assert store.load().commands[0].bin == "meishi"
 
 
-def test_remove_host_returns_references(store: ConfigStore) -> None:
-    """Legacy commands may still reference a host; removal is guarded."""
-    store.pair_host("main", "http://10.0.0.1:9000", "tok")
-    document = {
-        "schema_version": SCHEMA_VERSION,
-        "hosts": [
-            {"name": "main", "transport": "http", "address": "http://10.0.0.1:9000",
-             "token": "tok"}
-        ],
-        "commands": [
-            {"name": "meishi", "host": "main", "bin": "meishi", "cwd": None},
-            {"name": "other", "host": "main", "bin": "other", "cwd": None},
-        ],
-    }
-    store.config_path.write_text(json.dumps(document))
-    with pytest.raises(SnowError) as excinfo:
-        store.remove_host("main")
-    assert excinfo.value.code == "host_in_use"
-    assert sorted(excinfo.value.details["referenced_by"]) == ["meishi", "other"]
-    # Unreferenced removal works.
-    store.remove_command("meishi")
-    store.remove_command("other")
-    store.remove_host("main")
-    assert [h.name for h in store.load().hosts] == []
-
-
-def test_remove_missing_host_and_command(store: ConfigStore) -> None:
-    with pytest.raises(SnowError) as excinfo:
-        store.remove_host("ghost")
-    assert excinfo.value.code == "host_not_found"
+def test_remove_command_and_missing_command(store: ConfigStore) -> None:
+    store.add_command("meishi", "meishi", None)
+    assert store.remove_command("meishi") == {"removed": "meishi"}
+    assert store.load().commands == []
     with pytest.raises(SnowError) as excinfo:
         store.remove_command("ghost")
     assert excinfo.value.code == "command_not_found"
-
-
-def test_commands_are_local_only(store: ConfigStore) -> None:
-    with pytest.raises(SnowError) as excinfo:
-        store.add_command("meishi", "main", "meishi", None)
-    assert excinfo.value.code == "remote_exec_unsupported"
-    # The built-in local target needs no registration.
-    store.add_command("git", "local", "git", None)
-    assert store.load().commands[0].host == "local"
 
 
 def test_newer_schema_version_is_refused(store: ConfigStore) -> None:
@@ -122,94 +65,41 @@ def test_newer_schema_version_is_refused(store: ConfigStore) -> None:
     document["schema_version"] = SCHEMA_VERSION + 1
     store.config_path.write_text(json.dumps(document))
     with pytest.raises(SnowError) as excinfo:
-        store.pair_host("main", "http://10.0.0.1:9000", "tok")
+        store.add_command("git", "git", None)
     assert excinfo.value.code == "config_version_too_new"
     with pytest.raises(SnowError) as excinfo:
         store.load()
     assert excinfo.value.code == "config_version_too_new"
 
 
-def test_schema_one_document_loads_legacy_ssh_records(store: ConfigStore) -> None:
+def test_legacy_config_document_ignores_extra_fields(store: ConfigStore) -> None:
     document = {
         "schema_version": 1,
-        "hosts": [
-            {"name": "legacy", "transport": "ssh", "ssh_destination": "user@10.0.0.9"}
-        ],
         "commands": [
-            {"name": "meishi", "host": "legacy", "bin": "meishi", "cwd": None}
+            {"name": "meishi", "bin": "meishi", "cwd": None}
         ],
     }
     store.config_path.write_text(json.dumps(document))
     data = store.load()
     assert data.schema_version == 1
-    assert [(h.name, h.transport, h.ssh_destination) for h in data.hosts] == [
-        ("legacy", "ssh", "user@10.0.0.9")
+    assert [(c.name, c.bin, c.cwd) for c in data.commands] == [
+        ("meishi", "meishi", None)
     ]
-    # Reading is lossless until the next write, which then upgrades the file.
-    store.pair_host("new", "http://10.0.0.1:9000", "tok")
+    store.add_command("git", "git", None)
     raw = json.loads(store.config_path.read_text())
     assert raw["schema_version"] == SCHEMA_VERSION
-    assert {h["name"] for h in raw["hosts"]} == {"legacy", "new"}
-
-
-def test_malformed_http_host_entry_is_corrupt(store: ConfigStore) -> None:
-    store.config_path.write_text(
-        json.dumps(
-            {
-                "schema_version": SCHEMA_VERSION,
-                "hosts": [{"name": "x", "transport": "http", "address": "http://1.2.3.4:1"}],
-                "commands": [],
-            }
-        )
-    )
-    with pytest.raises(SnowError) as excinfo:
-        store.load()
-    assert excinfo.value.code == "config_corrupt"
-
-
-@pytest.mark.parametrize(
-    ("name", "code"),
-    [
-        ("", "invalid_host_name"),
-        ("a b", "invalid_host_name"),
-        ("a\nb", "invalid_host_name"),
-        ("-flag", "invalid_host_name"),
-        ("lo\x07cal", "invalid_host_name"),
-        ("x" * 65, "invalid_host_name"),
-        ("local", "reserved_host_name"),
-    ],
-)
-def test_invalid_host_names(store: ConfigStore, name: str, code: str) -> None:
-    with pytest.raises(SnowError) as excinfo:
-        store.pair_host(name, "http://10.0.0.1:9000", "tok")
-    assert excinfo.value.code == code
-
-
-@pytest.mark.parametrize(
-    "address",
-    ["", "10.0.0.1:9000", "https://10.0.0.1:9000", "http://10.0.0.1"],
-)
-def test_invalid_pairing_addresses(store: ConfigStore, address: str) -> None:
-    with pytest.raises(SnowError) as excinfo:
-        store.pair_host("main", address, "tok")
-    assert excinfo.value.code == "invalid_pairing_address"
-
-
-def test_invalid_credential_rejected(store: ConfigStore) -> None:
-    with pytest.raises(SnowError) as excinfo:
-        store.pair_host("main", "http://10.0.0.1:9000", "")
-    assert excinfo.value.code == "invalid_arguments"
+    assert {c["name"] for c in raw["commands"]} == {"meishi", "git"}
 
 
 def test_invalid_command_fields(store: ConfigStore) -> None:
     with pytest.raises(SnowError) as excinfo:
-        store.add_command("bad name", "local", "git", None)
+        store.add_command("bad name", "git", None)
     assert excinfo.value.code == "invalid_command_name"
     with pytest.raises(SnowError) as excinfo:
-        store.add_command("ok", "local", "-rf", None)
+        store.add_command("ok", "-rf", None)
     assert excinfo.value.code == "invalid_bin"
     with pytest.raises(SnowError) as excinfo:
-        store.add_command("ok", "local", "git", "relative/path")
+        store.add_command("ok", "git", "relative/path")
     assert excinfo.value.code == "invalid_cwd"
 
 
@@ -219,7 +109,7 @@ def test_concurrent_mutations_do_not_lose_updates(store: ConfigStore) -> None:
     def worker(index: int) -> None:
         try:
             for step in range(10):
-                store.pair_host(f"h{index}-{step}", "http://10.0.0.1:9000", "tok")
+                store.add_command(f"c{index}-{step}", "git", None)
         except Exception as err:  # noqa: BLE001 - collect for assertion
             errors.append(err)
 
@@ -229,7 +119,7 @@ def test_concurrent_mutations_do_not_lose_updates(store: ConfigStore) -> None:
     for thread in threads:
         thread.join()
     assert errors == []
-    assert len(store.load().hosts) == 20
+    assert len(store.load().commands) == 20
 
 
 def test_corrupt_json_is_reported(store: ConfigStore) -> None:
@@ -290,7 +180,6 @@ def test_default_config_dir_isolates_dev_from_release(
     expected_dirname: str,
 ) -> None:
     from snow_agent.core import config as config_mod
-    from snow_agent.core.pairing import PairingStore
     from snow_agent.core.task_store import TaskStore
 
     home = tmp_path / "home"
@@ -301,4 +190,3 @@ def test_default_config_dir_isolates_dev_from_release(
     expected = home / expected_dirname
     assert ConfigStore().base_dir == expected
     assert TaskStore().base_dir == expected
-    assert PairingStore().base_dir == expected

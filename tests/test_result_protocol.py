@@ -18,7 +18,6 @@ from snow_agent.core.models import RESULT_SCHEMA_VERSION, ExecutionRequest
 
 RESULT_FIELDS = {
     "schema_version",
-    "host",
     "status",
     "execution",
     "exit_code",
@@ -40,7 +39,7 @@ def sh(script: str) -> list[str]:
 
 
 def run(argv: list[str], **kwargs):
-    return LocalExecutor().execute(ExecutionRequest(host="local", argv=argv, **kwargs))
+    return LocalExecutor().execute(ExecutionRequest(argv=argv, **kwargs))
 
 
 def test_business_exit_codes_0_nonzero_and_255() -> None:

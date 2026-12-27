@@ -24,7 +24,6 @@ def _cmd_task_list(parsed: ParsedInvocation) -> int:
     limit = _task_limit_value(limit_raw)
     view = str(parsed.options.get("--type", "queue"))
     result = services.list_delegations(
-        host=str(parsed.options.get("--host", "local")),
         cwd=parsed.options.get("--cwd"),
         limit=limit,
         cursor=parsed.options.get("--cursor"),
@@ -80,17 +79,13 @@ def _next_list_command(parsed: ParsedInvocation, cursor: str) -> str:
     words = ["snow-agent", "task", "list", "--cursor", cursor]
     if parsed.options.get("--cwd"):
         words += ["--cwd", str(parsed.options["--cwd"])]
-    if parsed.options.get("--host", "local") != "local":
-        words += ["--host", str(parsed.options["--host"])]
     if parsed.options.get("--type", "queue") != "queue":
         words += ["--type", str(parsed.options["--type"])]
     return " ".join(words)
 
 
 def _cmd_task_show(parsed: ParsedInvocation) -> int:
-    task = services.show_delegation(
-        parsed.arguments["TASK_ID"], host=str(parsed.options.get("--host", "local"))
-    )
+    task = services.show_delegation(parsed.arguments["TASK_ID"])
     if parsed.options.get("--json"):
         emit_json(success_envelope({"task": task}))
         return 0
@@ -193,9 +188,7 @@ def _cmd_task_show(parsed: ParsedInvocation) -> int:
 
 
 def _cmd_task_cancel(parsed: ParsedInvocation) -> int:
-    result = services.cancel_delegation(
-        parsed.arguments["TASK_ID"], host=str(parsed.options.get("--host", "local"))
-    )
+    result = services.cancel_delegation(parsed.arguments["TASK_ID"])
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
         return 0
@@ -219,7 +212,6 @@ def _cmd_task_cancel(parsed: ParsedInvocation) -> int:
 def _cmd_task_append(parsed: ParsedInvocation) -> int:
     result = services.append_delegation(
         parsed.arguments["TASK_ID"], message=str(parsed.options["--message"]),
-        host=str(parsed.options.get("--host", "local")),
     )
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
@@ -237,9 +229,7 @@ def _cmd_task_append(parsed: ParsedInvocation) -> int:
 
 
 def _cmd_task_pause(parsed: ParsedInvocation) -> int:
-    result = services.pause_delegation(
-        parsed.arguments["TASK_ID"], host=str(parsed.options.get("--host", "local"))
-    )
+    result = services.pause_delegation(parsed.arguments["TASK_ID"])
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
         return 0
@@ -257,9 +247,7 @@ def _cmd_task_pause(parsed: ParsedInvocation) -> int:
 
 
 def _cmd_task_delete(parsed: ParsedInvocation) -> int:
-    result = services.delete_delegation(
-        parsed.arguments["TASK_ID"], host=str(parsed.options.get("--host", "local"))
-    )
+    result = services.delete_delegation(parsed.arguments["TASK_ID"])
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
         return 0
@@ -273,7 +261,6 @@ def _cmd_task_delete(parsed: ParsedInvocation) -> int:
 def _cmd_task_resume(parsed: ParsedInvocation) -> int:
     result = services.resume_delegation(
         parsed.arguments["TASK_ID"],
-        host=str(parsed.options.get("--host", "local")),
         deliver_from=parsed.options.get("--deliver-from") or None,
     )
     if parsed.options.get("--json"):

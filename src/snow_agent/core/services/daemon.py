@@ -12,8 +12,8 @@ def _daemon_control():
     return DaemonControl()
 
 
-def daemon_start(port: int | None = None) -> dict[str, Any]:
-    return _daemon_control().start(port=port)
+def daemon_start() -> dict[str, Any]:
+    return _daemon_control().start()
 
 
 def daemon_stop() -> dict[str, Any]:

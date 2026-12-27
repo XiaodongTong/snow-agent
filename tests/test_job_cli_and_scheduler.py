@@ -31,7 +31,7 @@ def store(snow_config: Path) -> JobStore:
 
 
 def _register_command(name: str = "echo-cmd") -> None:
-    ConfigStore().add_command(name, "local", "/bin/echo", None)
+    ConfigStore().add_command(name, "/bin/echo", None)
 
 
 def _spec(
