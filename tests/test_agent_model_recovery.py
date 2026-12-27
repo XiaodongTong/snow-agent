@@ -81,9 +81,14 @@ def test_conservative_window_probes_once_and_new_deadlines_can_extend_it():
     assert first.waiting and first.retry_at == hour.retry_at
     elapsed = NOW + 5 * 3600
     repeated_estimate = replace(hour, retry_at=elapsed + 5 * 3600)
-    assert not schedule_retry(repeated_estimate, first, now=elapsed).waiting
+    stopped = schedule_retry(repeated_estimate, first, now=elapsed)
+    assert not stopped.waiting and stopped.retry_at is None
     explicit_reset = replace(hour, retry_at=elapsed + 3600, estimated=False)
-    assert schedule_retry(explicit_reset, first, now=elapsed).waiting
+    renewed = schedule_retry(explicit_reset, first, now=elapsed)
+    assert renewed.waiting
+    rolling = replace(explicit_reset, retry_at=elapsed + 7200)
+    paused = schedule_retry(rolling, renewed, now=elapsed + 3600)
+    assert not paused.waiting and paused.retry_at == rolling.retry_at
     month = LimitSignal("window", windows=("month",))
     assert not schedule_retry(month, first, now=elapsed).waiting
 
@@ -105,7 +110,7 @@ def test_budget_and_unknown_429_are_distinct():
     )
 
 
-def test_minimax_token_plan_exhaustion_requires_a_matching_429_without_reset():
+def test_token_plan_exhaustion_survives_proxying_without_overriding_reset_hints():
     url = "https://api.minimax.cn/anthropic/v1"
     message = "已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)"
 
@@ -117,9 +122,10 @@ def test_minimax_token_plan_exhaustion_requires_a_matching_429_without_reset():
 
     assert classify() == LimitSignal("budget")
     assert classify(text="已达到Token Plan用量上限") == LimitSignal("budget")
-    assert classify(base_url=OPENAI) == LimitSignal("unknown")
+    assert classify(base_url=OPENAI) == LimitSignal("budget")
+    assert classify(base_url="https://proxy.example/v1", kind="rate_limit_exceeded") == LimitSignal("budget")
     assert classify(status=403) == LimitSignal("unknown")
-    assert classify(kind="other") == LimitSignal("unknown")
+    assert classify(kind="other", text="已达到 Token Plan 用量上限") == LimitSignal("unknown")
     assert classify(text="请求过于频繁 (2056)") == LimitSignal("unknown")
     assert classify(headers={"Retry-After": "2"}) == LimitSignal("unknown", NOW + 2)
     assert classify(headers={"Retry-After-Ms": "500"}) == LimitSignal("unknown", NOW + 0.5)
@@ -130,15 +136,56 @@ def test_minimax_token_plan_exhaustion_requires_a_matching_429_without_reset():
     }) == LimitSignal("minute", NOW + 4)
 
 
+def test_quota_timing_uses_explicit_window_evidence_only():
+    def classify(message="", headers=None, **fields):
+        return classify_limit(
+            base_url="https://proxy.example/v1", status=429, headers=headers or {}, now=NOW,
+            body={"error": {"message": message, **fields}},
+        )
+
+    assert classify("余额不足，请充值") == LimitSignal("budget")
+    assert classify(code="credit_balance_exhausted") == LimitSignal("budget")
+    assert classify("5 小时用量上限已达到") == LimitSignal(
+        "window", NOW + 18000, ("5h",), estimated=True
+    )
+    assert classify("You have exceeded the 5-hour usage quota", resets_in_seconds=30,
+                    headers={"Retry-After": "50"}) == LimitSignal("window", NOW + 50, ("5h",))
+    assert classify(limit_window_minutes=300, resets_at=NOW + 900,
+                    headers={"Retry-After": "30"}) == LimitSignal("window", NOW + 900, ("5h",))
+    assert classify(headers={
+        "x-codex-primary-window-minutes": "300", "x-codex-primary-used-percent": "100.0",
+        "x-codex-primary-reset-at": str(NOW + 75), "x-codex-secondary-used-percent": "40",
+        "x-codex-secondary-reset-at": str(NOW + 5000),
+    }) == LimitSignal("window", NOW + 75, ("5h",))
+    assert classify(headers={
+        "Anthropic-RateLimit-Unified-5h-Status": "rejected",
+        "Anthropic-RateLimit-Unified-5h-Reset": str(NOW + 1200),
+    }) == LimitSignal("window", NOW + 1200, ("5h",))
+    assert classify("15-hour usage quota", reset_at=NOW + 18000) == LimitSignal("unknown", NOW + 18000)
+    assert classify("Requests per min exceeded. 5-hour quota available.") == LimitSignal("minute")
+    assert classify(headers={"X-RateLimit-Reset": "2m"}) == LimitSignal("unknown", NOW + 120)
+    assert classify(headers={"Retry-After": "18000"}) == LimitSignal("unknown", NOW + 18000)
+    assert classify(headers={"x-codex-primary-window-minutes": "300",
+                             "x-codex-primary-used-percent": "50"}) == LimitSignal("unknown")
+    assert classify(resets_at=NOW - 10, resets_in_seconds="invalid") == LimitSignal("unknown")
+
+
 @pytest.mark.parametrize("kind", ["minute", "unknown"])
 def test_short_retry_budget_and_minute_fallback(kind):
     signal = LimitSignal(kind)
-    first = schedule_retry(signal, None, now=NOW)
-    assert first.waiting and first.retry_at == NOW + 60
-    second = schedule_retry(signal, first, now=NOW + 60)
-    assert second.waiting and second.retry_at == NOW + 120
-    stopped = schedule_retry(signal, second, now=NOW + 120)
+    now, state = NOW, None
+    for attempt, interval in enumerate((5, 10, 20, 30), 1):
+        state = schedule_retry(signal, state, now=now)
+        assert state.waiting and state.short_attempts == attempt
+        assert now + interval <= state.retry_at <= now + interval * 1.1
+        assert not state.suspected_window
+        now = state.retry_at
+    stopped = schedule_retry(signal, state, now=now)
     assert not stopped.waiting and stopped.kind == kind
+    assert stopped.retry_at is None and stopped.windows == ()
+    assert stopped.suspected_window == (kind == "unknown")
+    assert stopped.public().get("suspected_window", False) == (kind == "unknown")
+    assert stopped.error(pending=True).code == "model_rate_limited"
 
     long_signal = LimitSignal(kind, NOW + 180)
     deferred = schedule_retry(long_signal, None, now=NOW)
@@ -146,6 +193,19 @@ def test_short_retry_budget_and_minute_fallback(kind):
     assert not schedule_retry(
         replace(long_signal, retry_at=NOW + 360), deferred, now=NOW + 180
     ).waiting
+    assert not schedule_retry(signal, deferred, now=NOW + 180).waiting
+
+
+def test_server_deadlines_share_the_short_budget_and_can_clarify_the_cause():
+    first = schedule_retry(LimitSignal("unknown", NOW + 60), None, now=NOW)
+    assert first.waiting and first.retry_at == NOW + 60
+    second = schedule_retry(LimitSignal("minute", NOW + 120), first, now=NOW + 60)
+    assert second.waiting and second.retry_at == NOW + 120 and second.short_seconds == 120
+    assert not schedule_retry(LimitSignal("minute", NOW + 180), second, now=NOW + 120).waiting
+    budget = schedule_retry(LimitSignal("budget"), second, now=NOW + 120)
+    assert not budget.waiting and budget.error(pending=True).code == "model_quota_exhausted"
+    window = schedule_retry(LimitSignal("window", NOW + 900, ("5h",)), second, now=NOW + 120)
+    assert window.waiting and window.retry_at == NOW + 900 and window.windows == ("5h",)
 
 
 class QuotaEndpoint(LocalEndpoints):

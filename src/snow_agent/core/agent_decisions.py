@@ -411,8 +411,8 @@ def _probability(data: object, question: str, protocol: str) -> float:
 
 async def _post(
     endpoint: DecisionEndpoint, api_key: str, body: Mapping[str, object]
-) -> tuple[int, bytes]:
-    """Post one decision request; returns the HTTP status and the raw body.
+) -> tuple[int, bytes, Mapping[str, str]]:
+    """Return the status, body and headers needed for quota classification.
 
     OpenCode's gateway groups a session's requests by ``x-opencode-session``;
     other hosts get the bearer credential only.
@@ -424,11 +424,13 @@ async def _post(
         headers["x-opencode-session"] = uuid4().hex
     async with httpx2.AsyncClient(timeout=35) as client:
         response = await client.post(endpoint.url, headers=headers, json=body)
-    return response.status_code, response.content
+    return response.status_code, response.content, response.headers
 
 
-def _response_error(status: int, endpoint: DecisionEndpoint, data: object) -> SnowError:
-    limit = classify_limit(base_url=endpoint.base_url, status=status, body=data, headers={})
+def _response_error(
+    status: int, endpoint: DecisionEndpoint, data: object, headers: Mapping[str, str]
+) -> SnowError:
+    limit = classify_limit(base_url=endpoint.base_url, status=status, body=data, headers=headers)
     # Some gateways report an empty balance as a typed error on a 403 response.
     error = data.get("error", data) if isinstance(data, dict) else None
     exhausted = isinstance(error, dict) and any(
@@ -478,7 +480,7 @@ async def _ask(
     endpoint = choice.resolve_endpoint()
     body = _body(endpoint, choice.model, state, question, instructions)
     try:
-        status, content = await _post(endpoint, api_key, body)
+        status, content, headers = await _post(endpoint, api_key, body)
     except Exception as err:  # noqa: BLE001 - the transport fails in many shapes
         log_event("decision_request_failed", category=type(err).__name__)
         raise SnowError(
@@ -494,7 +496,7 @@ async def _ask(
             return _probability(data, question, endpoint.protocol)
     except ValueError:
         pass
-    raise _response_error(status, endpoint, data)
+    raise _response_error(status, endpoint, data, headers)
 
 
 async def ask_probability(

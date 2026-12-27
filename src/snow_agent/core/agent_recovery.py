@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
@@ -18,9 +19,9 @@ from .errors import SnowError
 from .model_limits import LimitSignal
 from .model_messages import NeutralMessage
 
-SHORT_RETRIES = 2
+RETRY_DELAYS = (5, 10, 20, 30)
 SHORT_WAIT_SECONDS = 120
-DEFAULT_RETRY_SECONDS = 60
+MINUTE_SECONDS = 60
 _REASONS = {
     "minute": "Model request or token rate limit",
     "window": "Model quota window exhausted",
@@ -40,7 +41,18 @@ class Recovery:
     waiting: bool = False
 
     @property
+    def suspected_window(self) -> bool:
+        # A scheduled delay is not evidence until its probe also fails.
+        return self.kind == "unknown" and not self.waiting and self.short_seconds >= MINUTE_SECONDS
+
+    @property
     def reason(self) -> str:
+        if self.suspected_window:
+            return "Repeated rate limits, possibly a longer quota window"
+        if self.kind == "unknown" and self.waiting and not self.deferred:
+            if self.short_attempts == 1:
+                return "Possible temporary rate limit"
+            return "Repeated rate limit"
         suffix = f" ({', '.join(self.windows)})" if self.windows else ""
         return _REASONS[self.kind] + suffix
 
@@ -63,16 +75,21 @@ class Recovery:
         )
 
     def public(self) -> dict[str, Any]:
-        return {
+        result = {
             "kind": self.kind, "state": "waiting" if self.waiting else "paused",
             "retry_at": self.deadline, "windows": list(self.windows),
         }
+        if self.suspected_window:
+            result["suspected_window"] = True
+        return result
 
     def error(self, *, pending: bool) -> SnowError:
         action = (
             "Add credits or adjust the provider's spending limit."
             if self.kind == "budget" else "Check the provider's quota before retrying."
         )
+        if self.suspected_window:
+            action = "Check the provider's quota reset time or switch models before retrying."
         resume = (
             "Use /retry in chat or reopen the saved session to retry the request."
             if pending else "Retry after the provider restores access."
@@ -97,27 +114,33 @@ def schedule_retry(
     state = Recovery(signal.kind, at, attempts, spent, deferred, signal.windows)
     if signal.kind == "budget" or (signal.kind == "window" and at is None):
         return state
-    target = at if at is not None else now + DEFAULT_RETRY_SECONDS
-    delay = max(0, target - now)
-    if signal.kind != "window" and attempts < SHORT_RETRIES and spent + delay <= SHORT_WAIT_SECONDS:
-        return replace(
-            state, retry_at=target, short_attempts=attempts + 1,
-            short_seconds=spent + delay, waiting=True,
-        )
-    # A server deadline beyond the short budget gets a deferred probe. For a
-    # plan, newly reported windows may each extend recovery once.
+    delay = max(0, at - now) if at is not None else None
+    if signal.kind != "window" and not deferred and attempts < len(RETRY_DELAYS):
+        if delay is None:
+            # Jitter the fallback only. Respect a provider deadline exactly.
+            delay = RETRY_DELAYS[attempts] * random.uniform(1, 1.1)
+        if spent + delay <= SHORT_WAIT_SECONDS:
+            return replace(
+                state, retry_at=now + delay, short_attempts=attempts + 1,
+                short_seconds=spent + delay, waiting=True,
+            )
+    if signal.kind != "window":
+        if at is not None and not deferred and at - now > SHORT_WAIT_SECONDS:
+            return replace(state, deferred=(signal.kind,), waiting=True)
+        return state
+    # Probe each named window once. Allow one later confirmed deadline per
+    # request, so a rolling Retry-After cannot keep moving the target forever.
     keys = signal.windows or (signal.kind,)
-    exceeds_short_wait = delay > SHORT_WAIT_SECONDS or (
-        attempts < SHORT_RETRIES and spent + delay > SHORT_WAIT_SECONDS
-    )
-    if at is not None and (signal.kind == "window" or exceeds_short_wait):
-        new_window = any(key not in deferred for key in keys)
-        renewed_deadline = (
-            signal.kind == "window" and not signal.estimated and delay >= DEFAULT_RETRY_SECONDS
-        )
-        if new_window or renewed_deadline:
-            return replace(state, deferred=tuple(sorted(set(deferred + keys))), waiting=True)
-    return state
+    if any(key not in deferred for key in keys):
+        return replace(state, deferred=tuple(sorted(set(deferred + keys))), waiting=True)
+    if (
+        not signal.estimated and "renewed" not in deferred
+        and previous is not None and previous.retry_at is not None
+        and at is not None and at > previous.retry_at and at - now >= MINUTE_SECONDS
+    ):
+        return replace(state, deferred=(*deferred, "renewed"), waiting=True)
+    # A repeated estimate is not a fresh deadline for a manual resume.
+    return replace(state, retry_at=None) if signal.estimated else state
 
 
 async def _wait_until(retry_at: float, cancel: asyncio.Event) -> None:

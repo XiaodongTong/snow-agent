@@ -17,19 +17,29 @@ _DASHSCOPE_HOSTS = {"coding.dashscope.aliyuncs.com", "coding-intl.dashscope.aliy
 _QUOTA = re.compile(r"\b(hour|week|month|concurrency|usage) allocated quota exceeded\b")
 _DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h|d)")
 _DURATION_UNITS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}
-_HARD_CODES = {"insufficient_quota", "billing_hard_limit_reached", "out_of_credits"}
+_HARD_CODES = {
+    "insufficient_quota", "billing_hard_limit_reached", "out_of_credits",
+    "credit_balance_exhausted", "organization_spend_limit_exceeded", "insufficient_balance",
+}
 _BALANCE = (
     "credit balance is too low",
     "exceeded your current quota, please check your plan and billing details",
     "billing hard limit has been reached",
+    "余额不足", "积分不足", "insufficient credits", "insufficient balance",
 )
 _DASHSCOPE_GENERAL = {
     "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com",
 }
 _DASHSCOPE_RPM = {"throttling.ratequota", "limitrequests", "limit_requests"}
 _DASHSCOPE_TPM = {"throttling.allocationquota", "insufficient_quota"}
-_MINIMAX_HOSTS = {"api.minimax.cn"}
-_MINIMAX_PLAN_LIMIT = re.compile(r"已达到\s*token\s+plan\s*用量上限")
+_PLAN_LIMIT = re.compile(r"已达到\s*token\s+plan\s*用量上限")
+_FIVE_HOURS = 5 * 3600
+_FIVE_HOUR_LIMIT = re.compile(
+    r"(?<![\d.])5[\s-]*(?:hours?|hrs?|h)\b(?:\s+(?:rolling|usage|token|request|rate|window))*"
+    r"[\s-]+(?:limit|quota|cap)\b|(?<![\d.])5\s*小时(?:内|的|滚动|窗口|用量|使用|请求|调用)*"
+    r"(?:额度|限额|配额|上限)"
+)
+_EXHAUSTED = re.compile(r"\b(?:exceeded|reached|exhausted|hit|used up)\b|达到|用尽|耗尽|用完|超出|超过|触发")
 _MINUTE_SIGNALS = {
     "requests": ("requests per min", "(rpm)"),
     "tokens": ("tokens per min", "(tpm)"),
@@ -150,7 +160,7 @@ def _coding_plan(
     next_monday = (china_now + timedelta(days=7 - china_now.weekday())).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
-    fallback = {"hour": now + 5 * 3600, "week": next_monday.timestamp(), "month": None}
+    fallback = {"hour": now + _FIVE_HOURS, "week": next_monday.timestamp(), "month": None}
     # An aggregate Retry-After applies to the rejected request. Explicit
     # window deadlines can be later. Use fallbacks only without either signal.
     deadlines = [
@@ -162,6 +172,40 @@ def _coding_plan(
         retry = max(t for t in (*deadlines, retry_at) if t is not None)
     estimated = retry_at is None and any(reset is None for reset in windows.values())
     return LimitSignal("window", retry, tuple(sorted(windows)), estimated=estimated)
+
+
+def _quota_timing(
+    errors: list[Mapping[str, Any]], headers: Mapping[str, str], retry_at: float | None, now: float
+) -> tuple[bool, float | None]:
+    """Use explicit exhausted windows only. A long wait alone cannot identify a plan."""
+    five_hour = headers.get("anthropic-ratelimit-unified-5h-status") == "rejected"
+    resets = [retry_at]
+    reset = headers.get("x-ratelimit-reset", "")
+    duration = _duration(reset)
+    resets.append(now + duration if duration is not None else _timestamp(reset))
+    if five_hour:
+        resets.append(_timestamp(headers.get("anthropic-ratelimit-unified-5h-reset")))
+    for name in ("primary", "secondary"):
+        prefix = f"x-codex-{name}-"
+        if (_number(headers.get(prefix + "used-percent")) or 0) >= 100:
+            five_hour |= _number(headers.get(prefix + "window-minutes")) == 300
+            resets.append(_timestamp(headers.get(prefix + "reset-at")))
+    for item in errors:
+        message = _strings(item, "message")
+        five_hour |= (
+            _number(item.get("limit_window_minutes")) == 300
+            or _strings(item, "window") == "5h"
+            or any(
+                _FIVE_HOUR_LIMIT.search(clause) and _EXHAUSTED.search(clause)
+                for clause in re.split(r"[。！？;；\n]|\.\s+", message)
+            )
+        )
+        resets.extend(_timestamp(item.get(key)) for key in ("reset_at", "resets_at"))
+        seconds = _number(item.get("resets_in_seconds"))
+        if seconds is not None:
+            resets.append(now + seconds)
+    deadline = max((t for t in resets if t is not None and now < t < _HORIZON), default=None)
+    return five_hour, deadline
 
 
 def classify_limit(
@@ -197,22 +241,6 @@ def classify_limit(
         if reset is not None and reset >= now:
             return LimitSignal("window", max(reset, retry_at or now), ("month",))
     host = urlsplit(base_url).hostname
-    # MiniMax reports exhausted Token Plan credit (2056) as a generic rate limit.
-    if (
-        host in _MINIMAX_HOSTS and status == 429
-        and not any(
-            name in {"retry-after", "retry-after-ms"}
-            or (name.startswith(("ratelimit-", "x-ratelimit-", "anthropic-ratelimit-"))
-                and "reset" in name)
-            for name in headers
-        )
-        and any(
-            _strings(item, "type") == "rate_limit_error"
-            and _MINIMAX_PLAN_LIMIT.search(_strings(item, "message"))
-            for item in errors
-        )
-    ):
-        return LimitSignal("budget")
     dashscope = host in _DASHSCOPE_GENERAL or host in _DASHSCOPE_HOSTS
     if host in _DASHSCOPE_HOSTS and status not in (401, 403):
         plan = _coding_plan(errors, retry_at, now)
@@ -233,6 +261,21 @@ def classify_limit(
         return LimitSignal("budget")
     if status != 429 and not codes & {"rate_limit_error", "rate_limit_exceeded"}:
         return None
+    if status == 429:
+        five_hour, retry_at = _quota_timing(errors, headers, retry_at, now)
+        if five_hour:
+            return LimitSignal(
+                "window", retry_at or now + _FIVE_HOURS, ("5h",), estimated=retry_at is None
+            )
+        if (
+            retry_at is None and _PLAN_LIMIT.search(message)
+            and ("rate_limit_error" in codes or "购买积分" in message)
+            and not any(
+                name.startswith(("ratelimit-", "x-ratelimit-", "anthropic-ratelimit-"))
+                and "reset" in name for name in headers
+            )
+        ):
+            return LimitSignal("budget")
     dimensions = [
         name for name, signals in _MINUTE_SIGNALS.items()
         if any(signal in message for signal in signals)

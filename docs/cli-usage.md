@@ -734,8 +734,10 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 
 ### 模型限额恢复
 
-- RPM / TPM 优先按供应商的 `Retry-After` 等待，缺少时使用已触发额度的重置信息，再回退至约 60 秒。原因未确认的 HTTP 429 同样遵守有效的等待提示，并在有限预算内探测。每个请求最多自动短重试两次，累计等待最多两分钟。服务端要求更长等待时可延后探测。
-- 套餐以已触发窗口中最晚的可信恢复时间为准。阿里云 Coding Plan 的 5 小时窗口缺少明确期限时，从限额响应起等满 5 小时再探测一次。周窗口按 UTC+8 周一零点恢复。月窗口需要供应商给出可信期限，缺少时等待手动恢复。余额不足或需要调整的硬预算直接暂停，补充余额或调整预算后可继续。MiniMax 中国站（`api.minimax.cn`）返回 HTTP 429，明确提示已达到 Token Plan 用量上限且未给出重试或重置时间时，Snow 按配额耗尽直接暂停，返回 `model_quota_exhausted`。 [OpenAI 限流](https://developers.openai.com/api/docs/guides/rate-limits#rate-limits-in-headers) · [Anthropic 限流](https://platform.claude.com/docs/en/api/rate-limits) · [阿里云 Coding Plan FAQ](https://www.alibabacloud.com/help/en/model-studio/coding-plan-faq)
+- `agent run`、聊天和 Goal 对各供应商及代理返回的 HTTP 429 使用同一套重试策略。短时限流或原因未确认时，优先遵守有效的 `Retry-After` 和已触发额度的重置时间。没有期限时依次等待 5、10、20、30 秒，每次额外随机延迟 0–10%。同一请求最多自动短重试 4 次，累计短等待不超过 120 秒。供应商明确要求单次等待超过 120 秒时可延后探测一次。
+- 多次重试后仍无法确认原因，累计短等待达到一分钟并暂停时，`details.recovery` 保留 `kind: unknown` 并标记 `suspected_window: true`，提示检查套餐重置时间或切换模型。仅凭连续 429 不推断具体窗口或重置时刻。
+- 响应明确指出 5 小时额度耗尽时，优先按给出的恢复时间重试。没有明确期限时，从收到限额响应起等满 5 小时探测一次。阿里云 Coding Plan 还支持周窗口（UTC+8 周一零点恢复）与月窗口（缺少期限时手动恢复）。同时触发多个窗口时按最晚的可信恢复时间处理。每个窗口自动探测一次，同一请求最多再按供应商明确延后的期限追加一次探测。
+- 余额不足、硬预算耗尽，或明确提示已达到 Token Plan 用量上限且无等待或重置信息时，直接暂停并返回 `model_quota_exhausted`，补充余额或调整预算后可继续。 [OpenAI 限流](https://developers.openai.com/api/docs/guides/rate-limits#rate-limits-in-headers) · [Anthropic 限流](https://platform.claude.com/docs/en/api/rate-limits) · [阿里云 Coding Plan FAQ](https://www.alibabacloud.com/help/en/model-studio/coding-plan-faq)
 - 等待时会显示原因和预计重试时间。在聊天中，等待期间把待发消息提升为 Steer 会立即结束等待并重试：此次重试仍受限并进入等待时，活动行显示 `limited again` 和当前重试时间。同一限额的短等待沿用原期限与剩余重试次数，延后探测计入重试次数。`ctrl+c` 或 `/retry cancel` 取消待恢复请求。`/exit` 保留进度，有定时恢复的请求在下次打开该会话时按原期限继续等待或立即续接。手动暂停的请求使用 `/retry` 续接。前台命令将等待状态写到标准错误，可用 `snow-agent agent run --session ID` 或 `snow-agent agent run --continue` 手动续接。用 `agent sessions show ID --json` 查看 `recovery` 状态和 UTC 期限。
 - 续接使用原会话和此前已配对的工具结果。聊天中暂停的请求可用 `/model` 换模型，请求改在新模型上续接，旧模型的期限与重试预算不再沿用；之后可用空草稿 enter 将待发消息提升为 Steer 续接，`/retry` 直接续接。Plan 轮次从聊天中恢复。Goal Worker 在会话打开期间继续原轮与验收，重新打开后可续接保存的 Worker 请求。Goal 编排进度由当前进程持有。子 Agent 和 Reviewer 的独立请求随各自的内存会话结束。
 

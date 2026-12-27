@@ -87,8 +87,8 @@ def _transport(monkeypatch: pytest.MonkeyPatch, replies: list[Any]) -> list[http
         reply = replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
-        status, content = reply
-        return httpx2.Response(status, content=content, request=request)
+        status, content, *headers = reply
+        return httpx2.Response(status, content=content, request=request, headers=headers[0] if headers else {})
 
     monkeypatch.setattr(httpx2.AsyncClient, "send", send)
     return calls
@@ -285,11 +285,15 @@ def test_decision_check_reports_minimax_token_plan_exhaustion(monkeypatch):
     endpoint = DecisionEndpoint("systemone", "https://api.minimax.cn/anthropic/v1")
     choice = DecisionModel("minimax", "test-model", DecisionKey("k"), endpoint)
     error = {"type": "rate_limit_error", "message": "已达到 Token Plan 用量上限 (2056)"}
-    calls = _transport(monkeypatch, [(429, json.dumps({"error": error}).encode())])
+    body = json.dumps({"error": error}).encode()
+    calls = _transport(monkeypatch, [(429, body), (429, body, {"Retry-After": "15"})])
     with pytest.raises(SnowError) as failed:
         asyncio.run(verify_decision(choice, ()))
     assert failed.value.code == "model_quota_exhausted"
     assert len(calls) == 1
+    with pytest.raises(SnowError) as limited:
+        asyncio.run(verify_decision(choice, ()))
+    assert limited.value.code == "model_rate_limited" and len(calls) == 2
 
 
 def test_directory_models_are_verified_until_one_answers(

@@ -546,11 +546,21 @@ def test_agent_run_json_exhausts_empty_continuations(
     assert all(marker not in str(output) for marker in (_KEY, _BODY, _USER, url))
 
 
-def test_agent_run_pauses_on_first_minimax_token_plan_429(
-    tmp_path, capsys, info_logs, monkeypatch,
+@pytest.mark.parametrize("exhausted", [True, False])
+def test_agent_run_handles_proxied_429_with_a_bounded_retry_budget(
+    tmp_path, capsys, info_logs, monkeypatch, exhausted,
 ):
     requests = []
-    message = "已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)"
+    waits = []
+    message = (
+        "已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)"
+        if exhausted else _BODY
+    )
+
+    async def record_wait(retry_at, cancel):
+        waits.append(retry_at)
+
+    monkeypatch.setattr("snow_agent.core.agent_recovery._wait_until", record_wait)
 
     class Handler(_QuietHandler):
         def do_POST(self) -> None:
@@ -562,30 +572,35 @@ def test_agent_run_pauses_on_first_minimax_token_plan_429(
 
     config = tmp_path / "models.yaml"
     (tmp_path / "key.txt").write_text(_KEY)
-    config.write_text(
-        "models:\n  - id: test-model\n    model: test-model\n    provider: minimax\n"
-        "    protocol: anthropic\n    base_url: https://api.minimax.cn/anthropic/v1\n"
-        "    api_key_file: key.txt\n"
-    )
     with _loopback(Handler) as url:
-        # Redirect only the SDK connection, keeping the configured host for classification.
-        monkeypatch.setattr("snow_agent.core.model_transport._anthropic_base_url", lambda _: url)
-        monkeypatch.setattr("snow_agent.core.agent_recovery.DEFAULT_RETRY_SECONDS", 0)
+        config.write_text(
+            "models:\n  - id: test-model\n    model: test-model\n    provider: proxy\n"
+            f"    protocol: anthropic\n    base_url: {url}\n    api_key_file: key.txt\n"
+        )
         code = run_cli([
             "agent", "run", "--config", str(config), "--cwd", str(tmp_path), _USER, "--json",
         ])
     output = capsys.readouterr()
     payload = json.loads(output.out)
     assert code == 1 and payload["ok"] is False
-    assert len(requests) == 1
     error = payload["error"]
+    assert "agent_transport_retry" not in output.err
+    assert all(marker not in str(payload) + output.err for marker in ("(2056)", "购买积分", _KEY, _BODY))
+    if not exhausted:
+        assert len(requests) == 5 and len(waits) == 4
+        assert "Possible temporary rate limit" in output.err and "Repeated rate limit" in output.err
+        assert error["code"] == "model_rate_limited"
+        assert error["details"]["recovery"] == {
+            "kind": "unknown", "state": "paused", "retry_at": None, "windows": [],
+            "suspected_window": True,
+        }
+        return
+    assert len(requests) == 1 and not waits and "retry at" not in output.err
     assert error["code"] == "model_quota_exhausted"
     assert error["next_steps"][0] == "Add credits or adjust the provider's spending limit."
     assert error["details"]["recovery"] == {
         "kind": "budget", "state": "paused", "retry_at": None, "windows": [],
     }
-    assert "agent_transport_retry" not in output.err and "retry at" not in output.err
-    assert all(marker not in str(payload) + output.err for marker in ("(2056)", "购买积分", _KEY))
 
 
 @pytest.mark.parametrize("last", ["tool_then_truncated", 529])
