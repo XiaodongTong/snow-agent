@@ -20,7 +20,6 @@ from . import agent_runtime as rt
 from .agent_goal import GoalStateChanged
 from .errors import SnowError
 
-_TITLE = "snow-agent"
 _TTY = "/dev/tty"
 _SUPPORTED = sys.platform == "darwin"
 #: ``TERM_PROGRAM`` of terminals that turn a notification sequence into their
@@ -30,18 +29,19 @@ _OSC9_TERMINALS = frozenset({"ghostty", "WezTerm", "kitty"})
 #: A multiplexer consumes sequences meant for the terminal behind it.
 _MULTIPLEXER_VARS = ("TMUX", "STY")
 _BODY_LIMIT = 200
-_SUBTITLE_LIMIT = 60
+_TITLE_LIMIT = 40
 #: ``SNOW_AGENT_NOTIFY=0`` keeps automation and the test suite silent.
 _DISABLE_ENV = "SNOW_AGENT_NOTIFY"
 _OFF_VALUES = frozenset({"0", "off", "false", "no"})
 #: Stops the person asked for: they are at the terminal that sent them.
 _USER_STOP_CODES = frozenset({"turn_cancelled", "goal_cancelled"})
 _GOAL_MESSAGES = {"achieved": "Goal achieved", "failed": "Goal failed", "paused": "Goal paused"}
-#: Joins a state label to the content that explains it.
 _JOINER = " · "
 _ELLIPSIS = "…"
 _FENCE = "```"
-_HEADING = re.compile(r"#{1,6}\s+")
+_HEADING = re.compile(r"^#{1,6}\s+")
+_LINK = re.compile(r"!?\[([^\[\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))*\)")
+_LEAD_END = re.compile(r"\n|(?<=[。！？])\s*|(?<=[.!?])\s+")
 #: Emphasis that only makes sense once the reply is rendered.
 _MARKUP = ("**", "`")
 
@@ -81,12 +81,8 @@ def _clean(text: str) -> str:
     return " ".join(kept.split())
 
 
-def _excerpt(text: str, limit: int) -> str:
-    """Abbreviate a reply to at most ``limit`` characters for someone reading a banner.
-
-    Fenced code blocks, heading markers and emphasis are dropped; what remains
-    is flattened to one line and, once it does not fit, cut with an ellipsis.
-    """
+def _plain_text(text: str) -> str:
+    """Keep line boundaries until the reply lead has been selected."""
     lines: list[str] = []
     fenced = False
     for raw in text.splitlines():
@@ -94,21 +90,30 @@ def _excerpt(text: str, limit: int) -> str:
         if line.startswith(_FENCE):
             fenced = not fenced
             continue
-        if not fenced:
-            lines.append(_HEADING.sub("", line))
-    flat = _clean(" ".join(lines))
-    for mark in _MARKUP:
-        flat = flat.replace(mark, "")
-    if len(flat) <= limit:
-        return flat
-    return flat[: max(limit, 1) - 1].rstrip() + _ELLIPSIS
+        if fenced:
+            continue
+        line = _LINK.sub(r"\1", _HEADING.sub("", line))
+        for mark in _MARKUP:
+            line = line.replace(mark, "")
+        if line := _clean(line):
+            lines.append(line)
+    return "\n".join(lines)
 
 
-def _labelled(label: str, content: str) -> str:
-    """``label · content`` with the content abbreviated to the room the label leaves."""
-    room = _BODY_LIMIT - len(label) - len(_JOINER)
-    content = _excerpt(content, room) if room > 0 else ""
-    return f"{label}{_JOINER}{content}" if content else label
+def _post_reply(reply: str, fallback: str) -> bool:
+    """Use a short opening line or sentence once, only when there is more to say."""
+    text = _plain_text(reply)
+    boundary = _LEAD_END.search(text, 0, _TITLE_LIMIT + 1)
+    if boundary and 4 <= boundary.start() <= _TITLE_LIMIT:
+        body = text[boundary.end() :].lstrip()
+        if body:
+            return post_notification(body, title=text[: boundary.start()])
+    return post_notification(text or fallback)
+
+
+def _post_goal(label: str, objective: str) -> bool:
+    content = _plain_text(objective)
+    return post_notification(content, title=label) if content else post_notification(label)
 
 
 def _encode(text: str) -> str:
@@ -125,17 +130,18 @@ def can_notify() -> bool:
     return program == _RICH_TERMINAL or program in _OSC9_TERMINALS
 
 
-def _native_sequence(body: str, subtitle: str) -> str | None:
+def _native_sequence(body: str, title: str) -> str | None:
     program = os.environ.get("TERM_PROGRAM", "")
     if program == _RICH_TERMINAL:
-        parts = [f"title={_encode(_TITLE)}"]
-        if subtitle:
-            parts.append(f"subtitle={_encode(subtitle)}")
+        parts = [f"title={_encode(title)}"] if title else []
         parts.append(f"message={_encode(body)}")
         return "\x1b]1337;Notification=" + ";".join(parts) + "\x1b\\"
     if program in _OSC9_TERMINALS:
-        prefix = f"{_TITLE} [{subtitle}]" if subtitle else _TITLE
-        return f"\x1b]9;{prefix}: {body}\x1b\\"
+        message = f"{title}{_JOINER}{body}" if title else body
+        # A leading numeric command such as 4; selects another OSC 9 operation.
+        if re.match(r"[0-9]+;", message):
+            message = " " + message
+        return f"\x1b]9;{message}\x1b\\"
     return None
 
 
@@ -156,7 +162,7 @@ def _write_tty(sequence: str) -> bool:
     return True
 
 
-def post_notification(body: str, *, subtitle: str = "") -> bool:
+def post_notification(body: str, *, title: str = "") -> bool:
     """Hand one notification to the terminal and tell whether it was written.
 
     Only a terminal with its own notification sequence gets one. Unsupported
@@ -165,18 +171,13 @@ def post_notification(body: str, *, subtitle: str = "") -> bool:
     """
     if not can_notify():
         return False
-    body, subtitle = _clean(body)[:_BODY_LIMIT], _clean(subtitle)[:_SUBTITLE_LIMIT]
+    body = _clean(body)
     if not body:
         return False
-    if subtitle == _TITLE:
-        subtitle = ""
-    sequence = _native_sequence(body, subtitle)
+    if len(body) > _BODY_LIMIT:
+        body = body[: _BODY_LIMIT - 1].rstrip() + _ELLIPSIS
+    sequence = _native_sequence(body, _clean(title)[:_TITLE_LIMIT])
     return sequence is not None and _write_tty(sequence)
-
-
-def _workspace_label(workspace: str | None) -> str:
-    path = os.path.normpath(workspace or os.getcwd())
-    return os.path.basename(path) or path
 
 
 def _stdout_is_terminal() -> bool:
@@ -189,7 +190,6 @@ def _stdout_is_terminal() -> bool:
 def notify_run_finished(
     error: SnowError | None,
     *,
-    workspace: str | None = None,
     subject: str = "Task",
     reply: str = "",
     objective: str = "",
@@ -205,19 +205,18 @@ def notify_run_finished(
         return False
     if error is None:
         label = f"{subject} finished"
-        body = _labelled(label, objective) if objective else (_excerpt(reply, _BODY_LIMIT) or label)
-    elif error.code in _USER_STOP_CODES:
+        if objective:
+            return _post_goal(label, objective)
+        return _post_reply(reply, label)
+    if error.code in _USER_STOP_CODES:
         return False
-    else:
-        body = f"{subject} failed [{error.code}]"
-    return post_notification(body, subtitle=_workspace_label(workspace))
+    return post_notification(f"{subject} failed [{error.code}]")
 
 
 def notify_chat_turn(
     outcome: str,
     *,
     error: SnowError | None = None,
-    workspace: str | None = None,
     reply: str = "",
 ) -> bool:
     """Announce a finished reply by an abbreviation of it, or a failed turn.
@@ -225,20 +224,16 @@ def notify_chat_turn(
     A cancelled turn stays silent.
     """
     if outcome == "finished":
-        body = _excerpt(reply, _BODY_LIMIT) or "Reply finished"
-    elif outcome == "failed":
-        body = f"Turn failed [{error.code}]" if error is not None else "Turn failed"
-    else:
-        return False
-    return post_notification(body, subtitle=_workspace_label(workspace))
+        return _post_reply(reply, "Reply finished")
+    if outcome == "failed":
+        return post_notification(f"Turn failed [{error.code}]" if error else "Turn failed")
+    return False
 
 
-def notify_chat_goal(status: str, *, workspace: str | None = None, objective: str = "") -> bool:
+def notify_chat_goal(status: str, *, objective: str = "") -> bool:
     """Announce that a Goal reached a state where nothing continues on its own."""
-    body = _GOAL_MESSAGES.get(status)
-    if body is None:
-        return False
-    return post_notification(_labelled(body, objective), subtitle=_workspace_label(workspace))
+    label = _GOAL_MESSAGES.get(status)
+    return _post_goal(label, objective) if label else False
 
 
 __all__ = [

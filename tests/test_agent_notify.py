@@ -1,7 +1,7 @@
 """Desktop notifications: terminal sequences and the rules of each entry point.
 
 Nothing reaches a terminal. ``delivered`` makes the module believe it runs in
-iTerm2 and records the ``(body, subtitle)`` of each notification it hands
+iTerm2 and records the ``(body, title)`` of each notification it hands
 over; ``terminal`` records the raw sequence a terminal with its own
 notifications receives instead.
 """
@@ -48,18 +48,19 @@ def _on_a_mac(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _decode(sequence: str) -> tuple[str, str]:
-    """The ``(body, subtitle)`` an iTerm2 notification sequence carries."""
+    """The ``(body, title)`` an iTerm2 notification sequence carries."""
     payload = sequence.removeprefix("\x1b]1337;Notification=").removesuffix("\x1b\\")
     fields = dict(part.split("=", 1) for part in payload.split(";"))
+    assert fields.keys() <= {"title", "message"}
     body = base64.b64decode(fields["message"]).decode()
-    subtitle = base64.b64decode(fields.get("subtitle", "")).decode()
-    return body, subtitle
+    title = base64.b64decode(fields.get("title", "")).decode()
+    return body, title
 
 
 def record_notifications(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     """Make the module believe it runs in iTerm2 and record what it tells it.
 
-    Returns the ``(body, subtitle)`` of each notification, whatever terminal
+    Returns the ``(body, title)`` of each notification, whatever terminal
     runs the test suite.
     """
     posted: list[tuple[str, str]] = []
@@ -73,7 +74,7 @@ def record_notifications(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str
 
 @pytest.fixture
 def delivered(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
-    """Record each ``(body, subtitle)`` a terminal with its own notifications gets."""
+    """Record each ``(body, title)`` a terminal with its own notifications gets."""
     return record_notifications(monkeypatch)
 
 
@@ -92,11 +93,9 @@ def _unexpected_tty(sequence: str) -> bool:
     raise AssertionError(f"a sequence reached a terminal that cannot post it: {sequence!r}")
 
 
-def _rich(body: str, subtitle: str = "") -> str:
+def _rich(body: str, title: str = "") -> str:
     """The sequence iTerm2 turns into a notification with a title of its own."""
-    parts = [f"title={base64.b64encode(b'snow-agent').decode()}"]
-    if subtitle:
-        parts.append(f"subtitle={base64.b64encode(subtitle.encode()).decode()}")
+    parts = [f"title={base64.b64encode(title.encode()).decode()}"] if title else []
     parts.append(f"message={base64.b64encode(body.encode()).decode()}")
     return "\x1b]1337;Notification=" + ";".join(parts) + "\x1b\\"
 
@@ -126,23 +125,38 @@ def test_iterm_gets_a_notification_with_its_own_title(
 ) -> None:
     _in_terminal(monkeypatch, "iTerm.app")
 
-    assert post_notification('  said "hi"\n ', subtitle="ws") is True
+    assert post_notification('  said "hi"\n ', title="ws") is True
 
     assert terminal == [
-        "\x1b]1337;Notification=title=c25vdy1hZ2VudA==;subtitle=d3M="
+        "\x1b]1337;Notification=title=d3M="
         ";message=c2FpZCAiaGki\x1b\\"
     ]
 
 
-def test_iterm_omits_only_a_workspace_matching_the_title(
-    terminal: list[str], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("reply", "title", "body"),
+    [
+        ("## 修复浏览器操作引导\n这轮共修改 14 个文件。", "修复浏览器操作引导", "这轮共修改 14 个文件。"),
+        (
+            "已改 [作品描述](episodes/a(b)/publish.md#标题)，标题没动。去掉了示例。",
+            "已改 作品描述，标题没动。",
+            "去掉了示例。",
+        ),
+        ("Done. All checks passed.", "Done.", "All checks passed."),
+        ("收到。稍后确认。", "", "收到。稍后确认。"),
+        ("已提交。", "", "已提交。"),
+        ("很" * 41 + "。后文", "", "很" * 41 + "。后文"),
+    ],
+)
+def test_iterm_uses_only_reply_content(
+    terminal: list[str], monkeypatch: pytest.MonkeyPatch, reply: str, title: str, body: str
 ) -> None:
     _in_terminal(monkeypatch, "iTerm.app")
+    monkeypatch.setattr(agent_notify.sys, "stdout", _TerminalStdout(io.StringIO()))
 
-    for name in ("snow-agent", "snow-agent-evals"):
-        assert notify_chat_turn("finished", workspace=f"/work/{name}", reply="已提交。")
-
-    assert terminal == [_rich("已提交。"), _rich("已提交。", "snow-agent-evals")]
+    assert notify_chat_turn("finished", reply=reply)
+    assert notify_run_finished(None, reply=reply)
+    assert terminal == [_rich(body, title)] * 2
 
 
 @pytest.mark.parametrize("program", ["ghostty", "WezTerm", "kitty"])
@@ -151,14 +165,14 @@ def test_osc9_terminals_get_the_message(
 ) -> None:
     _in_terminal(monkeypatch, program)
 
-    assert post_notification("Reply finished", subtitle="ws") is True
-    assert post_notification("All good.", subtitle="snow-agent") is True
-    assert post_notification("Goal paused") is True
+    assert post_notification("Reply finished") is True
+    assert notify_chat_turn("finished", reply="## Test results\nAll good.") is True
+    assert notify_chat_goal("paused", objective="test") is True
 
     assert terminal == [
-        "\x1b]9;snow-agent [ws]: Reply finished\x1b\\",
-        "\x1b]9;snow-agent: All good.\x1b\\",
-        "\x1b]9;snow-agent: Goal paused\x1b\\",
+        "\x1b]9;Reply finished\x1b\\",
+        "\x1b]9;Test results · All good.\x1b\\",
+        "\x1b]9;Goal paused · test\x1b\\",
     ]
 
 
@@ -181,7 +195,7 @@ def test_other_terminals_and_multiplexers_get_nothing(
     if multiplexer is not None:
         monkeypatch.setenv(multiplexer, "/tmp/socket,1,0")
 
-    assert post_notification("Reply finished", subtitle="ws") is False
+    assert post_notification("Reply finished") is False
 
     assert terminal == []
 
@@ -210,10 +224,11 @@ def test_the_text_cannot_end_the_sequence_early(
 ) -> None:
     _in_terminal(monkeypatch, "ghostty")
 
-    assert post_notification('done\x1b\\\x07\tbell', subtitle="w\x07s") is True
+    assert post_notification('done\x1b\\\x07\tbell', title="w\x07s") is True
 
-    # Only ESC and BEL leave: the backslash and the tab are ordinary text.
-    assert terminal == ["\x1b]9;snow-agent [ws]: done\\ bell\x1b\\"]
+    # A numeric prefix must stay text, too.
+    assert post_notification("4;1;50") is True
+    assert terminal == ["\x1b]9;ws · done\\ bell\x1b\\", "\x1b]9; 4;1;50\x1b\\"]
 
 
 def test_long_text_is_cut_and_control_characters_are_dropped(
@@ -222,11 +237,11 @@ def test_long_text_is_cut_and_control_characters_are_dropped(
     _in_terminal(monkeypatch, "iTerm.app")
 
     body = 'said "hi"\x00 ' + "x" * 300
-    subtitle = "ws\x00name" + "y" * 80
+    title = "ws\x00name" + "y" * 80
 
-    assert post_notification(body, subtitle=subtitle) is True
+    assert post_notification(body, title=title) is True
 
-    assert terminal == [_rich('said "hi" ' + "x" * 190, "wsname" + "y" * 54)]
+    assert terminal == [_rich('said "hi" ' + "x" * 189 + "…", "wsname" + "y" * 34)]
 
 
 def test_the_sequence_reaches_the_terminal_device_itself(
@@ -267,17 +282,17 @@ def test_chat_and_run_rules_feed_the_terminal_the_same_news(
 ) -> None:
     _in_terminal(monkeypatch, "iTerm.app")
 
-    assert notify_chat_turn("failed", error=_error("model_rate_limited"), workspace="/w") is True
-    assert notify_chat_turn("cancelled", workspace="/w") is False
-    assert notify_chat_goal("achieved", workspace="/w") is True
+    assert notify_chat_turn("failed", error=_error("model_rate_limited")) is True
+    assert notify_chat_turn("cancelled") is False
+    assert notify_chat_goal("achieved") is True
     monkeypatch.setattr(agent_notify.sys, "stdout", _TerminalStdout(io.StringIO()))
-    assert notify_run_finished(None, workspace="/w", subject="Goal") is True
-    assert notify_run_finished(_error("goal_cancelled"), workspace="/w", subject="Goal") is False
+    assert notify_run_finished(None, subject="Goal") is True
+    assert notify_run_finished(_error("goal_cancelled"), subject="Goal") is False
 
     assert terminal == [
-        _rich("Turn failed [model_rate_limited]", "w"),
-        _rich("Goal achieved", "w"),
-        _rich("Goal finished", "w"),
+        _rich("Turn failed [model_rate_limited]", ""),
+        _rich("Goal achieved", ""),
+        _rich("Goal finished", ""),
     ]
 
 
@@ -301,7 +316,7 @@ def test_other_platforms_and_the_switch_stay_silent(
 
 def test_a_body_without_printable_text_is_dropped(delivered: list[tuple[str, str]]) -> None:
     assert post_notification(" \n\t\x00") is False
-    assert post_notification("", subtitle="ws") is False
+    assert post_notification("", title="ws") is False
     assert delivered == []
 
 
@@ -313,25 +328,25 @@ def test_run_finished_needs_a_terminal_stdout(
 ) -> None:
     piped, terminal = io.StringIO(), _TerminalStdout(io.StringIO())
     monkeypatch.setattr(agent_notify.sys, "stdout", piped)
-    assert notify_run_finished(None, workspace=str(tmp_path / "ws")) is False
+    assert notify_run_finished(None) is False
     monkeypatch.setattr(agent_notify.sys, "stdout", terminal)
-    assert notify_run_finished(None, workspace=str(tmp_path / "ws")) is True
-    assert delivered == [("Task finished", "ws")]
+    assert notify_run_finished(None) is True
+    assert delivered == [("Task finished", "")]
     monkeypatch.chdir(tmp_path)
     assert notify_run_finished(None) is True
-    assert delivered[-1][1] == tmp_path.name
+    assert delivered[-1] == ("Task finished", "")
 
 
 def test_run_failed_reports_the_code_unless_the_person_stopped_it(
     monkeypatch: pytest.MonkeyPatch, delivered: list[tuple[str, str]]
 ) -> None:
     monkeypatch.setattr(agent_notify.sys, "stdout", _TerminalStdout(io.StringIO()))
-    assert notify_run_finished(_error("model_auth_failed"), workspace="/w") is True
-    assert notify_run_finished(_error("goal_cancelled"), workspace="/w", subject="Goal") is False
-    assert notify_run_finished(None, workspace="/w", subject="Goal") is True
+    assert notify_run_finished(_error("model_auth_failed")) is True
+    assert notify_run_finished(_error("goal_cancelled"), subject="Goal") is False
+    assert notify_run_finished(None, subject="Goal") is True
     assert delivered == [
-        ("Task failed [model_auth_failed]", "w"),
-        ("Goal finished", "w"),
+        ("Task failed [model_auth_failed]", ""),
+        ("Goal finished", ""),
     ]
 
 
@@ -341,14 +356,14 @@ def test_run_failed_reports_the_code_unless_the_person_stopped_it(
 def test_chat_turn_announces_the_reply_itself_or_the_failure(
     delivered: list[tuple[str, str]],
 ) -> None:
-    assert notify_chat_turn("finished", reply="All good.", workspace="/w") is True
-    assert notify_chat_turn("failed", error=_error("model_rate_limited"), workspace="/w") is True
-    assert notify_chat_turn("cancelled", reply="half said", workspace="/w") is False
-    assert notify_chat_turn("failed", workspace="/w") is True
+    assert notify_chat_turn("finished", reply="All good.") is True
+    assert notify_chat_turn("failed", error=_error("model_rate_limited")) is True
+    assert notify_chat_turn("cancelled", reply="half said") is False
+    assert notify_chat_turn("failed") is True
     assert delivered == [
-        ("All good.", "w"),
-        ("Turn failed [model_rate_limited]", "w"),
-        ("Turn failed", "w"),
+        ("All good.", ""),
+        ("Turn failed [model_rate_limited]", ""),
+        ("Turn failed", ""),
     ]
 
 
@@ -356,8 +371,8 @@ def test_chat_turn_announces_the_reply_itself_or_the_failure(
 def test_a_turn_without_readable_text_keeps_the_plain_label(
     delivered: list[tuple[str, str]], reply: str
 ) -> None:
-    assert notify_chat_turn("finished", reply=reply, workspace="/w") is True
-    assert delivered == [("Reply finished", "w")]
+    assert notify_chat_turn("finished", reply=reply) is True
+    assert delivered == [("Reply finished", "")]
 
 
 def test_the_reply_is_abbreviated_to_fit_the_banner(delivered: list[tuple[str, str]]) -> None:
@@ -368,10 +383,10 @@ def test_the_reply_is_abbreviated_to_fit_the_banner(delivered: list[tuple[str, s
         "后文不再重要。"
     ) + "细" * 300
 
-    assert notify_chat_turn("finished", reply=reply, workspace="/w") is True
+    assert notify_chat_turn("finished", reply=reply) is True
 
-    ((body, subtitle),) = delivered
-    assert subtitle == "w"
+    ((body, title),) = delivered
+    assert title == ""
     assert body.startswith("结论 可以。 agent_notify.py 已改好。 后文不再重要。细细细")
     assert len(body) == 200 and body.endswith("…")
 
@@ -380,24 +395,25 @@ def test_the_goal_names_its_objective_after_the_state(
     delivered: list[tuple[str, str]],
 ) -> None:
     for status in ("working", "verifying"):
-        assert notify_chat_goal(status, workspace="/w", objective="make it so") is False
+        assert notify_chat_goal(status, objective="make it so") is False
     for status in ("achieved", "failed", "paused"):
-        assert notify_chat_goal(status, workspace="/w", objective="make it so") is True
-    assert notify_chat_goal("paused", workspace="/w") is True
+        assert notify_chat_goal(status, objective="make it so") is True
+    assert notify_chat_goal("paused") is True
     assert delivered == [
-        ("Goal achieved · make it so", "w"),
-        ("Goal failed · make it so", "w"),
-        ("Goal paused · make it so", "w"),
-        ("Goal paused", "w"),
+        ("make it so", "Goal achieved"),
+        ("make it so", "Goal failed"),
+        ("make it so", "Goal paused"),
+        ("Goal paused", ""),
     ]
 
 
 def test_a_long_objective_leaves_room_for_the_goal_state(
     delivered: list[tuple[str, str]],
 ) -> None:
-    assert notify_chat_goal("achieved", workspace="/w", objective="目标" * 300) is True
-    ((body, _),) = delivered
-    assert body.startswith("Goal achieved · " + "目标" * 10) and body.endswith("…")
+    assert notify_chat_goal("achieved", objective="目标" * 300) is True
+    ((body, title),) = delivered
+    assert title == "Goal achieved"
+    assert body.startswith("目标" * 10) and body.endswith("…")
     assert len(body) == 200
 
 
@@ -423,7 +439,7 @@ def test_agent_run_tells_the_terminal_when_the_task_ends(
     code, out, err = cli(capsys, *_run_args(models_yaml, workspace, "Say something"))
 
     assert code == 0 and err == "" and "all good" in out
-    assert posted == [("all good", "ws")]
+    assert posted == [("all good", "")]
 
 
 def test_agent_run_leaves_its_output_alone_when_iterm_posts_the_notification(
@@ -441,7 +457,7 @@ def test_agent_run_leaves_its_output_alone_when_iterm_posts_the_notification(
 
     assert code == 0 and err == "" and "all good" in out
     assert "\x1b" not in out
-    assert written == [_rich("all good", "ws")]
+    assert written == [_rich("all good", "")]
 
 
 def test_agent_run_stays_silent_in_a_terminal_without_its_own_notifications(
@@ -471,7 +487,7 @@ def test_agent_run_announces_a_failure_with_its_code(
     code, _, err = cli(capsys, *_run_args(models_yaml, workspace, "task text"))
 
     assert code == 1 and "model_auth_failed" in err
-    assert posted == [("Task failed [model_auth_failed]", "ws")]
+    assert posted == [("Task failed [model_auth_failed]", "")]
 
 
 def test_agent_run_stays_silent_without_a_terminal(
@@ -519,4 +535,4 @@ def test_agent_run_goal_announces_an_achieved_goal(
     )
 
     assert code == 0 and err == ""
-    assert posted == [("Goal finished · make it so", "ws")]
+    assert posted == [("make it so", "Goal finished")]

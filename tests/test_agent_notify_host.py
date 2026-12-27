@@ -94,8 +94,8 @@ def test_two_terminals_share_one_notification(tmp_path, monkeypatch, outcome):
                 await terminal.detach(host)
 
     asyncio.run(scenario())
-    body = "Done now" if outcome == "finished" else "Turn failed [test_error]"
-    assert posted == [(body, tmp_path.name)]
+    expected = ("now", "Done") if outcome == "finished" else ("Turn failed [test_error]", "")
+    assert posted == [expected]
 
 
 @pytest.mark.parametrize("status", ["paused", "achieved"])
@@ -120,7 +120,7 @@ def test_goal_terminal_is_live_only(tmp_path, monkeypatch, status):
             await terminal.through(end)
             await peer.through(end)
             peer.view.goal_terminal.assert_called_once_with(state.snapshot)
-            assert posted == [(f"Goal {status} · make a.md", tmp_path.name)]
+            assert posted == [("make a.md", f"Goal {status}")]
             rejoined = await Terminal.attach(host)
             marker = rt.RuntimeNote(sid, "caught up")
             host.chat.observe(marker)
@@ -131,7 +131,7 @@ def test_goal_terminal_is_live_only(tmp_path, monkeypatch, status):
             await rejoined.detach(host)
 
     asyncio.run(scenario())
-    assert posted == [(f"Goal {status} · make a.md", tmp_path.name)]
+    assert posted == [("make a.md", f"Goal {status}")]
 
 
 def test_switch_transfers_notification_and_isolates_run_ids(tmp_path, monkeypatch):
@@ -161,7 +161,7 @@ def test_switch_transfers_notification_and_isolates_run_ids(tmp_path, monkeypatc
             end = rt.TurnEnded(sid, 1, "finished", "user", reply="old answer")
             old.chat.observe(end)
             await staying.through(end)
-            assert posted == [("old answer", "old")]
+            assert posted == [("old answer", "")]
             new.chat.observe(rt.TurnStarted(destination, 2, "new prompt", "user"))
             end = rt.TurnEnded(destination, 2, "finished", "user", reply="new answer")
             new.chat.observe(end)
@@ -170,7 +170,7 @@ def test_switch_transfers_notification_and_isolates_run_ids(tmp_path, monkeypatc
             await staying.detach(old)
 
     asyncio.run(scenario())
-    assert posted == [("old answer", "old"), ("new answer", "new")]
+    assert posted == [("old answer", ""), ("new answer", "")]
 
 
 @pytest.mark.parametrize("after_commit", [False, True])
@@ -195,7 +195,7 @@ def test_rejoin_before_end_even_without_replayed_start(tmp_path, monkeypatch, af
             await second.detach(host)
 
     asyncio.run(scenario())
-    assert posted == [("reply", tmp_path.name)]
+    assert posted == [("reply", "")]
 
 
 @pytest.mark.parametrize("setting", ["SNOW_AGENT_NOTIFY", "TMUX", "STY", "TERM_PROGRAM"])
@@ -225,7 +225,7 @@ def test_silent_subscriber_cannot_take_notification(tmp_path, monkeypatch, setti
             await active.detach(host)
 
     asyncio.run(scenario())
-    assert posted == [("active", tmp_path.name)]
+    assert posted == [("active", "")]
 
 
 def test_offline_goal_and_cancelled_turn_stay_silent_on_reconnect(tmp_path, monkeypatch):
@@ -260,4 +260,4 @@ def test_offline_goal_and_cancelled_turn_stay_silent_on_reconnect(tmp_path, monk
             await terminal.detach(host)
 
     asyncio.run(scenario())
-    assert posted == [("Goal achieved · target", tmp_path.name)]
+    assert posted == [("target", "Goal achieved")]

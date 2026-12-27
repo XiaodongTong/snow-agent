@@ -51,13 +51,13 @@ def recorders(monkeypatch: pytest.MonkeyPatch) -> tuple[list[Any], list[Any]]:
     goals: list[Any] = []
 
     def record_turn(
-        outcome: str, *, error: Any = None, workspace: Any = None, reply: str = ""
+        outcome: str, *, error: Any = None, reply: str = ""
     ) -> bool:
-        turns.append((outcome, {"error": error, "workspace": workspace, "reply": reply}))
+        turns.append((outcome, {"error": error, "reply": reply}))
         return True
 
-    def record_goal(status: str, *, workspace: Any = None, objective: str = "") -> bool:
-        goals.append((status, {"workspace": workspace, "objective": objective}))
+    def record_goal(status: str, *, objective: str = "") -> bool:
+        goals.append((status, {"objective": objective}))
         return True
 
     monkeypatch.setattr(session_module, "notify_chat_turn", record_turn)
@@ -76,7 +76,7 @@ async def _settle(app: Any, pilot: Any) -> None:
     await pilot.pause()
 
 
-def test_finished_turn_notifies_once_with_workspace(
+def test_finished_turn_notifies_once_with_reply(
     tmp_path: Path, recorders: tuple[list[Any], list[Any]]
 ) -> None:
     turns, goals = recorders
@@ -93,7 +93,7 @@ def test_finished_turn_notifies_once_with_workspace(
     asyncio.run(scenario())
     # The adapter hands over the reply verbatim; abbreviating it is the notifier's job.
     assert turns == [
-        ("finished", {"error": None, "workspace": app._chat.runtime.cwd, "reply": "Done.\n"})
+        ("finished", {"error": None, "reply": "Done.\n"})
     ]
     assert goals == []
 
@@ -120,7 +120,6 @@ def test_failed_turn_notifies_the_error_code_once(
     assert call[0] == "failed"
     error = call[1]["error"]
     assert error is not None and error.code == "model_auth_failed"
-    assert call[1]["workspace"] == app._chat.runtime.cwd
     assert call[1]["reply"] == ""
     assert goals == []
 
@@ -175,7 +174,7 @@ def test_goal_achieved_notifies_goal_only(
 
     asyncio.run(scenario())
     # The Goal reports once with its objective; worker replies stay out of it.
-    expected = {"workspace": app._chat.runtime.cwd, "objective": "make a.md"}
+    expected = {"objective": "make a.md"}
     assert goals == [("achieved", expected)]
     # Goal worker rounds and the goal's own TurnEnded never notify per round.
     assert turns == []
@@ -202,7 +201,7 @@ def test_goal_budget_pause_notifies_paused_only(
             await _settle(app, pilot)
 
     asyncio.run(scenario())
-    expected = {"workspace": app._chat.runtime.cwd, "objective": "make the marker"}
+    expected = {"objective": "make the marker"}
     assert goals == [("paused", expected)]
     assert turns == []
 
@@ -265,7 +264,7 @@ def test_reply_that_could_not_be_saved_still_announces_itself(
         )
     )
 
-    assert turns == [("finished", {"error": save_error, "workspace": "/w", "reply": "said"})]
+    assert turns == [("finished", {"error": save_error, "reply": "said"})]
     assert goals == []
 
 
@@ -288,5 +287,5 @@ def test_only_turns_that_started_are_announced(
     # Each run is announced once: its id is forgotten when it ends.
     runtime.observer(TurnEnded(session_id="s", run_id=2, outcome="finished", source="user"))
 
-    assert turns == [("finished", {"error": None, "workspace": "/w", "reply": ""})]
+    assert turns == [("finished", {"error": None, "reply": ""})]
     assert goals == []

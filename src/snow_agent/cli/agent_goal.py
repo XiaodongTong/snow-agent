@@ -125,9 +125,9 @@ def run_goal_command(parsed: ParsedInvocation, objective: str) -> int:
             report_recovery=lambda message: print(message, file=sys.stderr, flush=True),
         )
     except SnowError as err:
-        notify_run_finished(err, workspace=workspace, subject="Goal")
+        notify_run_finished(err, subject="Goal")
         raise
-    notify_run_finished(None, workspace=workspace, subject="Goal", objective=objective)
+    notify_run_finished(None, subject="Goal", objective=objective)
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
         return 0

@@ -215,9 +215,9 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
             steer_socket=parsed.options.get("--steer-socket"),
         )
     except SnowError as err:
-        notify_run_finished(err, workspace=workspace)
+        notify_run_finished(err)
         raise
-    notify_run_finished(None, workspace=workspace, reply=result["reply"])
+    notify_run_finished(None, reply=result["reply"])
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
         return 0

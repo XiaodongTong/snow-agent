@@ -575,14 +575,10 @@ class ChatSession:
 
     def _notify(self, event: RuntimeEvent) -> None:
         if isinstance(event, TurnEnded):
-            notify_chat_turn(
-                event.outcome, error=event.error, workspace=self.runtime.cwd, reply=event.reply
-            )
+            notify_chat_turn(event.outcome, error=event.error, reply=event.reply)
         elif isinstance(event, GoalEventObserved) and isinstance(event.event, GoalStateChanged):
             snapshot = event.event.snapshot
-            notify_chat_goal(
-                snapshot.status, workspace=self.runtime.cwd, objective=snapshot.objective
-            )
+            notify_chat_goal(snapshot.status, objective=snapshot.objective)
 
     async def _present_turn_event(self, event: TurnEvent) -> None:
         await self._presentation.show_event(event)
