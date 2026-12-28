@@ -2,7 +2,7 @@
 
 import asyncio
 import io
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -30,9 +30,80 @@ def test_console_modes_restore_after_failure(monkeypatch):
     with pytest.raises(SnowError) as error:
         win.check_terminal()
     assert error.value.code == "terminal_unsupported"
+    assert console.api.SetConsoleMode.call_args_list == [
+        call(12, 7),
+        call(11, 7),
+        call(12, 2),
+    ]
     console.api.SetConsoleCP.assert_called_with(936)
     console.api.SetConsoleOutputCP.assert_called_with(437)
     assert console.before is None
+
+
+def test_console_modes_restore_after_input_mode_failure(monkeypatch):
+    console = object.__new__(win._Console)
+    console.input, console.output = 11, 12
+    console.api = Mock()
+    console._mode = Mock(side_effect=[7, 2])
+    console.api.GetConsoleCP.return_value = 936
+    console.api.GetConsoleOutputCP.return_value = 437
+    console.api.SetConsoleMode.side_effect = [True, False, True, True]
+    monkeypatch.setattr(win, "_Console", lambda: console)
+    with pytest.raises(SnowError) as error:
+        win.check_terminal()
+    assert error.value.code == "terminal_unsupported"
+    assert console.api.SetConsoleMode.call_args_list == [
+        call(12, 7),
+        call(11, 0x288),
+        call(11, 7),
+        call(12, 2),
+    ]
+    console.api.SetConsoleCP.assert_called_with(936)
+    console.api.SetConsoleOutputCP.assert_called_with(437)
+    assert console.before is None
+
+
+def test_start_application_mode_failure_cleans_up(monkeypatch):
+    async def run():
+        console = Mock()
+        console.viewport.return_value = (80, 24)
+        monkeypatch.setattr(win, "_enable_console", lambda: console)
+        driver = win.EofAwareWindowsInlineDriver(Mock())
+        driver._file = io.StringIO()
+        driver._send_size = Mock(side_effect=RuntimeError("boom"))
+        with pytest.raises(RuntimeError, match="boom"):
+            driver.start_application_mode()
+        console.restore.assert_called_once()
+        assert driver._console is None
+
+    asyncio.run(run())
+
+
+def test_write_and_flush_oserror_exit_on_input_end():
+    async def run():
+        for method_name in ("write", "flush"):
+            driver = win.EofAwareWindowsInlineDriver(Mock())
+            driver.exit_on_input_end = Mock()
+            driver._file = Mock()
+            getattr(driver._file, method_name).side_effect = OSError("broken pipe")
+            if method_name == "write":
+                driver.write("hello")
+            else:
+                driver.flush()
+            driver.exit_on_input_end.assert_called_once()
+
+    asyncio.run(run())
+
+
+def test_stop_application_mode_is_noop_when_console_is_none():
+    async def run():
+        driver = win.EofAwareWindowsInlineDriver(Mock())
+        driver._file = Mock()
+        driver.stop_application_mode()
+        driver._file.write.assert_not_called()
+        driver._file.flush.assert_not_called()
+
+    asyncio.run(run())
 
 
 def test_inline_console_sequences_and_viewport(monkeypatch):

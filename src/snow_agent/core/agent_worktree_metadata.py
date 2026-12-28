@@ -12,7 +12,7 @@ from .agent_worktree_git import RepoIdentity, compute_repo_key
 from .config import resolve_config_dir
 from .config_yaml import atomic_write_yaml
 from .errors import SnowError
-from .platform_fs import is_symlink_or_junction
+from .platform_fs import is_symlink_or_junction, same_path
 
 WORKTREES_DIRNAME = "worktrees"
 META_DIRNAME = ".meta"
@@ -280,5 +280,5 @@ def metadata_entries(
         if path.name.startswith(".") or path.suffix != ".json" or is_symlink_or_junction(path):
             continue
         meta = read_meta(path)
-        if meta is None or meta.common_dir.resolve() == repo.common_dir:
+        if meta is None or same_path(meta.common_dir, repo.common_dir):
             yield path, meta

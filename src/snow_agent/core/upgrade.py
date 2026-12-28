@@ -832,8 +832,7 @@ def fetch_pypi_payload(opener=None) -> dict[str, Any]:
         raise SnowError(
             "upgrade_check_failed",
             "PyPI did not return JSON for the snow-agent project.",
-            next_steps=(_WINDOWS_RETRY if getattr(err, "winerror", None) in (5, 32)
-                        else ("Retry 'snow-agent upgrade'.",)),
+            next_steps=("Retry 'snow-agent upgrade'.",),
             details={"reason": _failure_reason(err)},
         ) from err
     if not isinstance(payload, dict):
@@ -970,8 +969,11 @@ def _invoke(argv: list[str]) -> subprocess.CompletedProcess[str]:
         raise SnowError(
             "upgrade_failed",
             f"The upgrade command could not be started ({type(err).__name__}).",
-            next_steps=(_WINDOWS_RETRY if getattr(err, "winerror", None) in (5, 32)
-                        else ("Retry 'snow-agent upgrade'.",)),
+            next_steps=(
+                _WINDOWS_RETRY
+                if getattr(err, "winerror", None) in (5, 32)
+                else ("Retry 'snow-agent upgrade'.",)
+            ),
             details={"reason": _failure_reason(err)},
         ) from err
 

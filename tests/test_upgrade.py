@@ -202,6 +202,30 @@ def test_fetch_rejects_non_json() -> None:
         fetch_pypi_payload(opener=open)
     assert caught.value.code == "upgrade_check_failed"
     assert "Expecting value" in caught.value.details["reason"]
+    assert caught.value.next_steps == ("Retry 'snow-agent upgrade'.",)
+    assert all(isinstance(step, str) for step in caught.value.next_steps)
+
+
+def test_invoke_oserror_next_steps_are_flat(monkeypatch) -> None:
+    def raise_generic(argv):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(upgrade_mod, "run_command", raise_generic)
+    with pytest.raises(SnowError) as caught:
+        upgrade_mod._invoke(["pip"])
+    assert caught.value.next_steps == ("Retry 'snow-agent upgrade'.",)
+    assert all(isinstance(step, str) for step in caught.value.next_steps)
+
+    def raise_win_busy(argv):
+        err = OSError("locked")
+        err.winerror = 32
+        raise err
+
+    monkeypatch.setattr(upgrade_mod, "run_command", raise_win_busy)
+    with pytest.raises(SnowError) as caught_win:
+        upgrade_mod._invoke(["pip"])
+    assert caught_win.value.next_steps == upgrade_mod._WINDOWS_RETRY
+    assert all(isinstance(step, str) for step in caught_win.value.next_steps)
 
 
 def test_fetch_rejects_an_oversized_body() -> None:

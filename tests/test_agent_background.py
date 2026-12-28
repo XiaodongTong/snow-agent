@@ -593,7 +593,11 @@ def test_background_exit_does_not_repeat_files_reported_by_an_earlier_turn(
         "while (!(Test-Path ../release)) {Start-Sleep -Milliseconds 20}",
     )
     if rewrite:
-        command += "; printf before > 0.md; printf late > new.md"
+        command += shell_command(
+            "; printf before > 0.md; printf late > new.md",
+            "; Set-Content -NoNewline -Encoding ascii 0.md before"
+            "; Set-Content -NoNewline -Encoding ascii new.md late",
+        )
     session, _, tools = _build_session(
         ws,
         monkeypatch,
@@ -604,7 +608,11 @@ def test_background_exit_does_not_repeat_files_reported_by_an_earlier_turn(
                     "fg",
                     "Bash",
                     {
-                        "command": 'for file in *.md; do printf after > "$file"; done',
+                        "command": shell_command(
+                            'for file in *.md; do printf after > "$file"; done',
+                            "Get-ChildItem -Filter *.md | ForEach-Object {"
+                            " Set-Content -NoNewline -Encoding ascii $_.FullName after }",
+                        ),
                     },
                 )
             ),

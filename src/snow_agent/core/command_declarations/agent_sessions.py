@@ -250,7 +250,7 @@ AGENT_SESSIONS = CommandDecl(
         "The built-in agent persists every finished turn of 'agent chat' and"
         " 'agent run' in sessions/<id>.jsonl, one message per line,"
         " indexed by agent_sessions.sqlite3 under the configuration"
-        " directory (mode 0600, entirely separate from delegated-task"
+        " directory (POSIX mode 0600, entirely separate from delegated-task"
         " storage). List the saved sessions with their workspace, model and"
         " title, inspect one session's turns or full protocol-neutral"
         " messages, resume one with 'agent chat --session ID' or"

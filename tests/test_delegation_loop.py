@@ -29,7 +29,7 @@ pytestmark = [pytest.mark.e2e, pytest.mark.e2e_delegation]
 
 def make_short_config_dir(prefix: str = "snow-test-") -> Path:
     """Use the original in-task socket layout for short-path deployments."""
-    return Path(tempfile.mkdtemp(prefix=prefix, dir="/tmp"))
+    return Path(tempfile.mkdtemp(prefix=prefix, dir="/tmp" if os.name != "nt" else None))
 
 
 def inject_fast_test_timings(monkeypatch: pytest.MonkeyPatch) -> None:

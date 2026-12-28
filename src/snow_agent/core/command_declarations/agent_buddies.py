@@ -35,7 +35,7 @@ AGENT_BUDDIES_ADD = _leaf(
     examples=("snow-agent agent buddies add reviewer --prompt 'Explain the main reply.' --tools Glob,Grep,Read --json",),
     output="stdout: saved Buddy. --json: {schema_version, ok, config_path, buddy:{...}}.",
     errors=(("buddy_already_exists", "A Buddy with this name already exists."), ("invalid_arguments", "Check Buddy name, tools and fields."), ("buddies_write_failed", "Cannot save buddies.yaml.")),
-    side_effects="Writes buddies.yaml atomically in the configuration directory (0600).",
+    side_effects="Writes buddies.yaml atomically in the configuration directory (POSIX 0600).",
 )
 AGENT_BUDDIES_UPDATE = _leaf(
     path=("agent", "buddies", "update"), summary="Update a Buddy configuration.",
@@ -44,7 +44,7 @@ AGENT_BUDDIES_UPDATE = _leaf(
     examples=("snow-agent agent buddies update mentor --activation-prompt 'Only clarify missing steps.'",),
     output="stdout: saved Buddy. --json: {schema_version, ok, config_path, buddy:{...}}.",
     errors=(("buddy_not_found", "No Buddy has this name."), ("invalid_arguments", "Check Buddy fields."), ("buddies_write_failed", "Cannot save buddies.yaml.")),
-    side_effects="Writes buddies.yaml atomically in the configuration directory (0600).",
+    side_effects="Writes buddies.yaml atomically in the configuration directory (POSIX 0600).",
 )
 AGENT_BUDDIES_REMOVE = _leaf(
     path=("agent", "buddies", "remove"), summary="Remove a configured Buddy.",
@@ -52,7 +52,7 @@ AGENT_BUDDIES_REMOVE = _leaf(
     examples=("snow-agent agent buddies remove reviewer --json",),
     output="stdout: removed Buddy. --json: {schema_version, ok, config_path, removed}.",
     errors=(("buddy_not_found", "No configured Buddy has this name."),),
-    side_effects="Writes buddies.yaml atomically in the configuration directory (0600).",
+    side_effects="Writes buddies.yaml atomically in the configuration directory (POSIX 0600).",
 )
 AGENT_BUDDIES = CommandDecl(
     path=("agent", "buddies"), summary="Manage project companion agents (Buddies).",

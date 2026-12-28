@@ -827,7 +827,9 @@ def test_bash_setsid_escapee_holding_pipe_returns_bounded(workspace: Path) -> No
     call still returns bounded instead of blocking on its pipes."""
     tools = make_tools(workspace)
     if WINDOWS:
-        # Simulate an external process holding a duplicate write handle open.
+        # Windows Job Objects prevent POSIX-style setsid escape; this unit check
+        # covers _drain's stop flag only because Windows pipe handles cannot be
+        # verified E2E on macOS.
         reader, writer = os.pipe()
         stop = threading.Event()
         thread = threading.Thread(

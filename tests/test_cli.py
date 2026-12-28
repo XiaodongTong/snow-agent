@@ -312,14 +312,14 @@ def test_init_and_command_lifecycle(capsys, config: Path) -> None:
     assert code == 0 and payload["created"] is False
 
     code, payload = json_out(
-        capsys, "command", "add", "sh", "--bin", "/bin/sh", "--json"
+        capsys, "command", "add", "sh", "--bin", sys.executable, "--json"
     )
     assert code == 0
-    assert payload["command"] == {"name": "sh", "bin": "/bin/sh", "cwd": None}
+    assert payload["command"] == {"name": "sh", "bin": sys.executable, "cwd": None}
 
     code, payload = json_out(capsys, "command", "show", "sh", "--json")
     assert code == 0
-    assert payload["command"] == {"name": "sh", "bin": "/bin/sh", "cwd": None}
+    assert payload["command"] == {"name": "sh", "bin": sys.executable, "cwd": None}
 
     code, payload = json_out(capsys, "command", "list", "--json")
     assert code == 0 and [c["name"] for c in payload["commands"]] == ["sh"]

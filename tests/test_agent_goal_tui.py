@@ -457,11 +457,14 @@ def test_goal_tool_detail_prints_check_output(tmp_path: Path,entries) -> None:
             await pilot.press("ctrl+o")
             # The printed marker is assembled by the shell, so it can only
             # reach the transcript through the check's captured output.
+            check_cmd = shell_command(
+                "printf 'DETAIL-%s\\n' MARKER",
+                "Write-Output ('DETAIL-{0}' -f 'MARKER')",
+            )
             await start_goal(
                 app,
                 pilot,
-                "/goal --check \"printf 'DETAIL-%s\\n' MARKER\" --no-review --max-rounds 1"
-                " detail on",
+                f'/goal --check "{check_cmd}" --no-review --max-rounds 1 detail on',
             )
             await wait_goal_status(app, pilot, "achieved")
             text = transcript(app)

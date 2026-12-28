@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from rich.cells import cell_len
+from rich.color import ColorType
 from rich.console import Console
 from textual._compositor import InlineUpdate
 from textual._loop import loop_last
@@ -39,6 +41,10 @@ class FrameSnapshot:
     height: int
     cursor: Offset
     block_ends: tuple[int, ...] = ()
+    #: Per-line indices of wide glyphs without a truecolor RGB background.
+    #: Populated only on tmux 3.8, whose reflow counts those compact padding
+    #: cells as an extra width-1 column.
+    padded_wide: tuple[frozenset[int], ...] = ()
 
 
 def _erased_region_frame(
@@ -144,35 +150,92 @@ def render_inline_update(
     return "".join(sequences), tuple(plain_lines)
 
 
-def wrapped_row_count(line: str, width: int) -> int:
+def _detect_tmux_padded_reflow() -> bool:
+    """Detect tmux 3.8's compact wide-glyph padding-cell reflow bug."""
+    tmux_env = os.environ.get("TMUX")
+    if not tmux_env:
+        return False
+    socket = tmux_env.split(",", 1)[0]
+    cmd = (
+        ["tmux", "-S", socket, "display-message", "-p", "#{version}"]
+        if socket
+        else ["tmux", "-V"]
+    )
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=0.2, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    return proc.stdout.strip() in ("3.8", "tmux 3.8")
+
+
+def _strip_padded_wide_indices(strip: Strip) -> frozenset[int]:
+    """Indices of wide characters lacking a truecolor RGB background in ``strip``."""
+    indices: list[int] = []
+    idx = 0
+    for segment in strip._segments:
+        text = segment.text
+        if not text or segment.control:
+            continue
+        style = segment.style
+        bgcolor = style.bgcolor if style is not None else None
+        compact = bgcolor is None or bgcolor.type != ColorType.TRUECOLOR
+        for ch in text:
+            if compact and cell_len(ch) == 2:
+                indices.append(idx)
+            idx += 1
+    return frozenset(indices)
+
+
+def wrapped_row_count(
+    line: str, width: int, *, padded_wide: frozenset[int] | None = None
+) -> int:
     """Physical terminal rows ``line`` occupies after wrapping at ``width`` cells."""
     if width <= 0 or not line:
         return 1
     rows = 1
     col = 0
-    for ch in line:
+    pending_pad = False
+    for idx, ch in enumerate(line):
         cw = cell_len(ch)
         if cw <= 0:
             continue
+        if pending_pad:
+            rows += 1
+            col = 1
+            pending_pad = False
         if col + cw > width and col > 0:
             rows += 1
             col = cw
         else:
             col += cw
+        if padded_wide and cw == 2 and idx in padded_wide:
+            if col >= width:
+                pending_pad = True
+            else:
+                col += 1
     return rows
 
 
-def cursor_sub_row(line: str, cursor_x: int, width: int) -> int:
+def cursor_sub_row(
+    line: str, cursor_x: int, width: int, *, padded_wide: frozenset[int] | None = None
+) -> int:
     """0-based wrapped sub-row within ``line`` holding cell column ``cursor_x``."""
     if width <= 0 or cursor_x <= 0:
         return 0
     sub_row = 0
     col = 0
     target = 0
-    for ch in line:
+    pending_pad = False
+    for idx, ch in enumerate(line):
         cw = cell_len(ch)
         if cw <= 0:
             continue
+        if pending_pad:
+            sub_row += 1
+            col = 1
+            pending_pad = False
         if target >= cursor_x:
             break
         if col + cw > width and col > 0:
@@ -180,12 +243,26 @@ def cursor_sub_row(line: str, cursor_x: int, width: int) -> int:
             col = cw
         else:
             col += cw
+        if padded_wide and cw == 2 and idx in padded_wide:
+            if col >= width:
+                pending_pad = True
+            else:
+                col += 1
         target += cw
     if target < cursor_x:
+        if pending_pad:
+            sub_row += 1
+            col = 1
         extra = cursor_x - target
         if col + extra > width:
             sub_row += (col + extra - 1) // width
     return sub_row
+
+
+def _line_padded(frame: FrameSnapshot, index: int) -> frozenset[int] | None:
+    if not frame.padded_wide or index >= len(frame.padded_wide):
+        return None
+    return frame.padded_wide[index]
 
 
 def rows_above_cursor(frame: FrameSnapshot | None, width: int) -> int:
@@ -193,21 +270,38 @@ def rows_above_cursor(frame: FrameSnapshot | None, width: int) -> int:
     if frame is None or not frame.lines:
         return 0
     py = max(0, min(frame.cursor.y, len(frame.lines) - 1))
-    total = sum(wrapped_row_count(frame.lines[i], width) for i in range(py))
-    return total + cursor_sub_row(frame.lines[py], frame.cursor.x, width)
+    total = sum(
+        wrapped_row_count(frame.lines[i], width, padded_wide=_line_padded(frame, i))
+        for i in range(py)
+    )
+    return total + cursor_sub_row(
+        frame.lines[py], frame.cursor.x, width, padded_wide=_line_padded(frame, py)
+    )
 
 
 def live_region_rows(frame: FrameSnapshot | None, width: int) -> int:
     """Physical rows the last live region occupies after wrapping at ``width``."""
     if frame is None or not frame.lines:
         return 1
-    return max(1, sum(wrapped_row_count(line, width) for line in frame.lines))
+    return max(
+        1,
+        sum(
+            wrapped_row_count(line, width, padded_wide=_line_padded(frame, i))
+            for i, line in enumerate(frame.lines)
+        ),
+    )
 
 
 def scrolled_block_prefix(
     blocks: list[tuple[str, ...]] | tuple[tuple[str, ...], ...],
     rows: int,
     width: int,
+    *,
+    padded_wide: (
+        list[tuple[frozenset[int], ...]]
+        | tuple[tuple[frozenset[int], ...], ...]
+        | None
+    ) = None,
 ) -> tuple[int, int]:
     """How much of the page the terminal has already scrolled above the viewport.
 
@@ -220,13 +314,17 @@ def scrolled_block_prefix(
         return (0, 0)
     consumed = 0
     whole = 0
-    for lines in blocks:
+    for block_idx, lines in enumerate(blocks):
         if consumed >= rows:
             break
         if not lines:
             whole += 1
             continue
-        heights = [wrapped_row_count(line, width) for line in lines]
+        flags = padded_wide[block_idx] if padded_wide and block_idx < len(padded_wide) else ()
+        heights = [
+            wrapped_row_count(line, width, padded_wide=flags[i] if i < len(flags) else None)
+            for i, line in enumerate(lines)
+        ]
         if consumed + sum(heights) <= rows:
             consumed += sum(heights)
             whole += 1
@@ -339,6 +437,7 @@ class InlineResizeCoordinator:
         self._frame_console = app.console
         if os.environ.get("TMUX") and app.console.color_system in ("standard", "256"):
             self._frame_console = Console(color_system="truecolor", force_terminal=True)
+        self._tmux_padded_reflow = _detect_tmux_padded_reflow()
         self.pending = False
         self._generation = 0
         self._last_frame: FrameSnapshot | None = None
@@ -472,21 +571,31 @@ class InlineResizeCoordinator:
         # Streaming can grow or evict blocks during a drag. Only the rows
         # actually written to the terminal can have entered scrollback.
         blocks = []
+        padded_blocks = []
         start = 0
         for end in frame.block_ends:
             blocks.append(frame.lines[start:end])
+            padded_blocks.append(frame.padded_wide[start:end] if frame.padded_wide else ())
             start = end
-        whole, omit = scrolled_block_prefix(blocks, above, width)
+        padded_arg = padded_blocks if frame.padded_wide else None
+        whole, omit = scrolled_block_prefix(blocks, above, width, padded_wide=padded_arg)
         retained = 0
         if whole < len(blocks):
-            before = sum(
-                wrapped_row_count(line, width) for block in blocks[:whole] for line in block
-            )
+            def block_height(block_idx: int) -> int:
+                flags = padded_blocks[block_idx] if padded_arg else ()
+                return sum(
+                    wrapped_row_count(
+                        line, width, padded_wide=flags[i] if i < len(flags) else None
+                    )
+                    for i, line in enumerate(blocks[block_idx])
+                )
+
+            before = sum(block_height(i) for i in range(whole))
             boundary = blocks[whole]
             # A leading separator can be dropped independently. Never use
             # a count of folded rows to slice source text or ANSI sequences.
             if above > before and not (omit == 1 and not boundary[0] and above == before + 1):
-                retained = before + sum(wrapped_row_count(line, width) for line in boundary) - above
+                retained = before + block_height(whole) - above
                 whole += 1
                 omit = 0
         self._app._turn_tail.discard_scrolled(whole, omit)
@@ -595,12 +704,18 @@ class InlineResizeCoordinator:
                 # presents this update with its cursor part-way through.
                 terminal_sequence = _SYNC_BEGIN + terminal_sequence + _SYNC_END
             app._previous_cursor_position = cursor_position
+            padded_wide = (
+                tuple(_strip_padded_wide_indices(strip) for strip in renderable.strips)
+                if self._tmux_padded_reflow
+                else ()
+            )
             self._last_frame = FrameSnapshot(
                 lines=plain_lines,
                 width=app.size.width,
                 height=app.size.height,
                 cursor=cursor_position,
                 block_ends=app._turn_tail._block_ends if screen is app.screen_stack[0] else (),
+                padded_wide=padded_wide,
             )
             self._last_rendered = (rendered_body, cursor_position)
         except Exception as error:  # noqa: BLE001 - delegate to Textual handler

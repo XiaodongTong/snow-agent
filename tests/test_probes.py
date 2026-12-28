@@ -62,17 +62,19 @@ def test_command_check_cwd_unavailable(snow_config: Path) -> None:
     assert any("--cwd" in step for step in report["next_steps"])
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows space + PATHEXT resolution")
+def test_command_check_windows_space_and_pathext(snow_config: Path) -> None:
+    path = snow_config / "with space.cmd"
+    path.write_text("@exit /b 1")
+    store = register_command(snow_config, bin_path=str(path.with_suffix("")))
+    assert Path(probes.check_command("probe", store=store)["resolved_path"]) == path
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX polluted stdout path validation")
 def test_command_check_resolved_path_is_validated(
     snow_config: Path, monkeypatch
 ) -> None:
     """A polluted first stdout line is not claimed as the resolved path."""
-
-    if os.name == "nt":
-        path = snow_config / "with space.cmd"
-        path.write_text("@exit /b 1")
-        store = register_command(snow_config, bin_path=str(path.with_suffix("")))
-        assert Path(probes.check_command("probe", store=store)["resolved_path"]) == path
-        return
 
     def _finished(stdout: str) -> ExecutionResult:
         return ExecutionResult(

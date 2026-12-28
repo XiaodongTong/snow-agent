@@ -1,7 +1,7 @@
 # Claude Code CLI 被委派执行能力调研报告
 
 - 调研日期:2026-11-15
-- 任务书:[proposals/agent-delegation-research/claude-code.md](../../proposals/agent-delegation-research/claude-code.md)
+- 任务书:`proposals/agent-delegation-research/claude-code.md`（原提案文档已移出仓库）
 - 证据等级标注:【官方文档】= 官方文档佐证;【实测通过】= 本报告实验实测;【个人推断】= 由实测/文档推理,未单独验证;【未验证+障碍】= 未能实测并写明障碍。
 
 ## 1. 一句话接入结论
@@ -294,6 +294,8 @@ Daemon 重启/断线后:stream 文件无 `result` 且 transcript 存在 → 以 
 无原生"任务 id → 状态查询"接口(除 `--bg` 的 `claude agents --json`);无官方完成事件 webhook,完成只能靠 stream result/轮询;额度余量无查询接口;`--max-budget-usd` 在中转计费下的口径未验证。
 
 ## 7. 跨设备适配结论(主力机 Daemon + 备用机 SSH 提交)
+
+> **历史调研快照**：Snow 已移除跨设备配对链路，当前委派仅在本机执行；本节仅保留早先调研记录。
 
 **可行,已实测**(R1–R3 全部经 `ssh -o BatchMode=yes` 完成于备用机发起、主力机执行)。条件与要点:
 

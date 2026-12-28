@@ -47,7 +47,7 @@
 
 ## 安装
 
-支持 macOS、Linux 和 Windows。通过 pip 安装需要 Python 3.10 或更高版本。[1.6.5 已发布至 PyPI](https://pypi.org/project/snow-agent/1.7.0/)。
+支持 macOS、Linux 和 Windows。通过 pip 安装需要 Python 3.10 或更高版本。[1.7.0 已发布至 PyPI](https://pypi.org/project/snow-agent/1.7.0/)。
 
 ```bash
 pip install snow-agent
@@ -112,7 +112,7 @@ snow task list                                          # 进度；task show / a
 | `claude-code` | Claude Code CLI | 复用本机登录态 |
 | `opencode` | OpenCode CLI | 自动识别凭据与模型 |
 | `antigravity` | Antigravity CLI (`agy`) | 全权限执行，建议在独立沙盒仓库中使用 |
-| `zcode` | ZCode Desktop | 经桌面端无头执行，需要完整的桌面端资源，非标准位置可设置 `SNOW_ZCODE_CJS_PATH` |
+| `zcode` | ZCode Desktop | 经桌面端无头执行，账号运行时当前需要完整的 macOS 桌面端，非标准位置可设置 `SNOW_ZCODE_CJS_PATH` |
 | `cursor` / `grok` / `grok-build` | Grok Build 或 Cursor Agent CLI | 三个名字共用一个目标，本机装了哪个就用哪个；`grok login`、`XAI_API_KEY` 或 `CURSOR_API_KEY` |
 
 为了无人值守，Codex、Claude Code 等外部 Agent 都以全权限运行，请只在可信仓库里委派。

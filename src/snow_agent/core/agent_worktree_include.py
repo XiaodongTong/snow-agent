@@ -84,7 +84,7 @@ def _ignored_files(
             continue
         entry = raw.decode("utf-8", errors="surrogateescape")
         parts = tuple(entry.rstrip("/").split("/"))
-        if not all(parts) or ".git" in parts or ".." in parts:
+        if not all(parts) or any(os.path.normcase(p) == ".git" for p in parts) or ".." in parts:
             continue
         if not entry.endswith("/"):
             yield parts
@@ -96,7 +96,7 @@ def _ignored_files(
                     if os.path.normcase(d) != ".git" and not fs.is_symlink_or_junction(cur / d)
                 )
                 for name in sorted(files):
-                    if name != ".git":
+                    if os.path.normcase(name) != ".git":
                         yield (cur / name).relative_to(origin).parts
 
 

@@ -14,8 +14,10 @@ prove business success — decided by the workflow core. A private account
 configuration pins Start Plan or the connected Coding Plan per task. Cancellation is
 SIGTERM then SIGKILL on the process group (SIGTERM exits cleanly within
 seconds). There is no timeout flag; the worker enforces deadlines at the
-process layer. Bundle discovery covers the macOS install paths today; other
-platforms point ``SNOW_ZCODE_CJS_PATH`` at their zcode.cjs explicitly.
+process layer. Bundle discovery covers the macOS and Windows install paths today
+(other platforms point ``SNOW_ZCODE_CJS_PATH`` at their zcode.cjs explicitly),
+while ``_prepare_model`` currently requires the macOS Desktop runtime
+(``MacOS/ZCode`` and ``Info.plist``).
 The bundled provider source is discovered next to the CLI or under Desktop
 Resources/config and supplied consistently to probes, starts and resumes.
 """

@@ -14,7 +14,7 @@ _READ_ERRORS = (("rules_config_invalid", "Cannot read or validate rules.yaml."),
 _WRITE_ERRORS = _READ_ERRORS + (("rules_write_failed", "Cannot save rules.yaml."),)
 _MISSING = ("rule_not_found", "No rule has this ID. Check 'agent rules list'.")
 _INVALID = ("invalid_arguments", "Check the prompt, directory and scope options.")
-_WRITE = "Writes rules.yaml atomically in the configuration directory (0600)."
+_WRITE = "Writes rules.yaml atomically in the configuration directory (POSIX 0600)."
 _OUTPUT = "stdout: ID and scope. --json: {schema_version, ok, config_path, rule:{id,path,prompt}}."
 
 

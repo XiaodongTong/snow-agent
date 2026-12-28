@@ -17,7 +17,7 @@ from .util import process_start_time
 
 LOCK_DIRNAME = "session_locks"
 _IN_PROCESS_LOCK = threading.Lock()
-_IN_PROCESS_HELD: set[Path] = set()
+_IN_PROCESS_HELD: set[str] = set()
 
 # ---- exclusive session lock -----------------------------------------------------
 
@@ -75,6 +75,7 @@ class SessionLock:
         self.base_dir = Path(resolve_config_dir(base_dir))
         self.path = _lock_path(self.base_dir, self.session_id)
         self._fd: int | None = None
+        self._held_key: str | None = None
 
     @property
     def held(self) -> bool:
@@ -83,7 +84,8 @@ class SessionLock:
     def acquire(self, *, mode: str) -> SessionLock:
         """Take the exclusive lock or raise ``session_in_use``."""
         with _IN_PROCESS_LOCK:
-            if self.path in _IN_PROCESS_HELD or self._fd is not None:
+            key = fs.path_key(self.path)
+            if key in _IN_PROCESS_HELD or self._fd is not None:
                 raise _in_use_error(
                     self.session_id, {"pid": os.getpid(), "mode": "this process"}
                 )
@@ -91,7 +93,8 @@ class SessionLock:
                 fd = self._try_flock(mode)
                 if fd is not None:
                     self._fd = fd
-                    _IN_PROCESS_HELD.add(self.path)
+                    self._held_key = key
+                    _IN_PROCESS_HELD.add(key)
                     return self
             # Two rounds of open/flock/inode mismatches: someone is racing
             # deletions on this session; refuse rather than double-lock.
@@ -105,7 +108,11 @@ class SessionLock:
             if not lock_fd(fd, blocking=False):
                 holder = _read_holder(self.path)
                 raise _in_use_error(self.session_id, holder) from None
-            if os.fstat(fd).st_ino != os.stat(self.path).st_ino:
+            try:
+                same_inode = os.fstat(fd).st_ino == os.stat(self.path).st_ino
+            except FileNotFoundError:
+                same_inode = False
+            if not same_inode:
                 # The file we locked was replaced or removed between open and
                 # flock; drop this descriptor and start over on the real file.
                 unlock_fd(fd)
@@ -132,8 +139,9 @@ class SessionLock:
         """Idempotent unlock; also forget the in-process registration."""
         with _IN_PROCESS_LOCK:
             fd, self._fd = self._fd, None
-            if fd is not None:
-                _IN_PROCESS_HELD.discard(self.path)
+            held_key, self._held_key = self._held_key, None
+            if fd is not None and held_key is not None:
+                _IN_PROCESS_HELD.discard(held_key)
         if fd is None:
             return
         try:
@@ -160,7 +168,7 @@ class SessionLock:
 def is_session_locked(session_id: str, *, base_dir: Path | str | None = None) -> bool:
     """Read-only occupancy probe for listings and the session picker."""
     path = _lock_path(Path(resolve_config_dir(base_dir)), session_id)
-    if path in _IN_PROCESS_HELD:
+    if fs.path_key(path) in _IN_PROCESS_HELD:
         return True
     if not path.exists():
         return False

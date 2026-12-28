@@ -82,9 +82,9 @@ perl -pi -e 's/^__version__ = "\d+\.\d+\.\d+"$/__version__ = "'"$NEW_VERSION"'"/
 grep -q '^__version__ = "'"$NEW_VERSION"'"$' "$VERSION_FILE" \
   || die "版本号改写失败，$VERSION_FILE 未包含 $NEW_VERSION"
 
-# 同步 README 中的 PyPI 版本链接；没有该链接时跳过并提示
+# 同步 README 中的 PyPI 版本链接与文案；没有该链接时跳过并提示
 if grep -q 'pypi.org/project/snow-agent/[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*/' "$README_FILE"; then
-  perl -pi -e 's{pypi\.org/project/snow-agent/\d+\.\d+\.\d+/}{pypi.org/project/snow-agent/'"$NEW_VERSION"'/}g' "$README_FILE"
+  perl -pi -e 's{\[\d+\.\d+\.\d+([^]]*)\]\(https://pypi\.org/project/snow-agent/\d+\.\d+\.\d+/\)}{['"$NEW_VERSION"'$1](https://pypi.org/project/snow-agent/'"$NEW_VERSION"'/)}g; s{pypi\.org/project/snow-agent/\d+\.\d+\.\d+/}{pypi.org/project/snow-agent/'"$NEW_VERSION"'/}g' "$README_FILE"
 else
   echo "提示: $README_FILE 中未发现 PyPI 版本链接，跳过 README 同步。"
 fi

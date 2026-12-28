@@ -84,7 +84,7 @@ AGENT_SETUP = _leaf(
         " unverified levels are available only by explicit choice."
         " With --dry-run, reports the"
         " discovered models without writing models.yaml; otherwise atomically"
-        " merges the provider section into models.yaml (mode 0600)."
+        " merges the provider section into models.yaml (POSIX mode 0600)."
     ),
     options=(
         _value(
@@ -192,7 +192,7 @@ AGENT_SETUP = _leaf(
     side_effects=(
         "Contacts the provider's model listing endpoint (and the models.dev"
         " catalog when needed). Unless --dry-run is set, atomically writes the"
-        " provider section to models.yaml (mode 0600)."
+        " provider section to models.yaml (POSIX mode 0600)."
     ),
     next_steps=(
         "snow-agent agent models",
@@ -543,7 +543,12 @@ AGENT_RUN = _leaf(
         ),
     ),
     options=(
-        _value("--steer-socket", "PATH", "Private local endpoint for live instructions."),
+        _value(
+            "--steer-socket",
+            "PATH",
+            "Local Unix socket (POSIX, 0600) or private loopback TCP endpoint"
+            " (Windows) for live instructions.",
+        ),
         _value("--timeout", "DURATION", "Wall-clock time to work before cleanup (ordinary run)."),
         _value(
             "--reasoning", "LEVEL",

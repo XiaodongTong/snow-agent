@@ -293,7 +293,7 @@ class SessionStore:
         conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=30.0)
         conn.row_factory = sqlite3.Row
         if os.name == "nt":
-            conn.create_function("path_key", 1, os.path.normcase, deterministic=True)
+            conn.create_function("path_key", 1, fs.path_key, deterministic=True)
         try:
             enable_session_wal(conn)
         except BaseException:
@@ -346,7 +346,7 @@ class SessionStore:
         """Merge a single pin change with other chats' changes under the write lock."""
         if model_id not in available:
             raise ValueError("Unknown model")
-        key = f"model_pins:{config_path.resolve()}"
+        key = f"model_pins:{fs.path_key(config_path)}"
         self._ensure_schema()
         with closing(self.connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -796,7 +796,7 @@ class SessionStore:
         if conn is None:
             return ModelFavorites()
         with closing(conn):
-            pins = _model_pins(conn, f"model_pins:{config_path.resolve()}", available)
+            pins = _model_pins(conn, f"model_pins:{fs.path_key(config_path)}", available)
             ranked = []
             for row in conn.execute(
                 "SELECT model_id FROM session_turns LEFT JOIN session_forks USING(session_id)"

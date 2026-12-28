@@ -48,7 +48,7 @@ AGENT_SEARCH_ADD = _leaf(
     ),
     details=(
         "Stores the API key of one WebSearch provider in search.yaml"
-        " (configuration directory, mode 0600). The key is read from standard"
+        " (configuration directory, POSIX mode 0600). The key is read from standard"
         " input (--api-key-stdin, saved inline) or referenced from a key file"
         " (--api-key-file PATH, saved as api_key_file); secrets are never"
         " accepted as command-line arguments and never appear in output or"
@@ -106,7 +106,7 @@ AGENT_SEARCH_ADD = _leaf(
         ("search_config_invalid", "The existing search.yaml could not be parsed for merging."),
     ),
     side_effects=(
-        "Atomically writes the provider entry to search.yaml (mode 0600) in the"
+        "Atomically writes the provider entry to search.yaml (POSIX mode 0600) in the"
         " configuration directory."
     ),
     next_steps=(

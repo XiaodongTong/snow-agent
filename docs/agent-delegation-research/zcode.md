@@ -389,6 +389,8 @@ export interface ZCodeAdapter {
 
 ## 6. 跨设备适配结论
 
+> **历史调研快照**：Snow 已移除跨设备配对链路，当前委派仅在本机执行；本节仅保留早先调研记录。
+
 在“主力机常驻 Snow Daemon + ZCode Desktop，备用机通过 SSH 提交任务”场景下：
 
 1. **主力机前置条件**：

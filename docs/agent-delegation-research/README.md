@@ -1,6 +1,8 @@
 # 外部 Agent 被委派执行能力调研结果
 
-本目录收纳 [proposals/agent-delegation-research/](../../proposals/agent-delegation-research/) 各任务书的实测回填报告。调研目标:Snow 能否在指定主机与项目路径,用用户已有登录态无人值守启动原生 Agent、可靠取得结果/失败/会话/取消状态,以支撑 `snow-agent delegate submit --agent <name>`。
+本目录收纳原 `proposals/agent-delegation-research/` 各任务书的实测回填报告（相关提案文档已移出仓库）。调研目标:Snow 能否在指定主机与项目路径,用用户已有登录态无人值守启动原生 Agent、可靠取得结果/失败/会话/取消状态,以支撑 `snow-agent delegate submit --agent <name>`。
+
+> **历史快照说明**：各报告保留了早先调研阶段的「跨设备 / 局域网 / 远控配对」结论，仅作历史参考；Snow 已移除跨设备配对链路，当前委派仅在本机执行。
 
 - 调研日期:2026-11-15
 - 实测环境:环境A = 本机 macOS 26.4 (25E246) arm64;环境B = Linux x86_64 沙盒环境
@@ -52,7 +54,7 @@ ZCode 供应商目录、实时权益、任务选模与续接限制见 [供应商
 
 ## 结果进入 Snow 的方式
 
-按 [proposals/agent-delegation-research/README.md](../../proposals/agent-delegation-research/) 的约定,各产品报告的 Adapter 草案(`inspectCapabilities` / `startTask` / `observeTask` / `getResult` / `cancelTask` / `recoverTask` + 错误映射)是 `delegate targets` / Preflight 与失败分类的实现依据;未经验证的能力一律不启用,缺少可靠完成判据时不得标记 completed、不得释放项目队列。
+按原 `proposals/agent-delegation-research/README.md` 的约定,各产品报告的 Adapter 草案(`inspectCapabilities` / `startTask` / `observeTask` / `getResult` / `cancelTask` / `recoverTask` + 错误映射)是 `delegate targets` / Preflight 与失败分类的实现依据;未经验证的能力一律不启用,缺少可靠完成判据时不得标记 completed、不得释放项目队列。
 
 ## Snow 接入现状
 

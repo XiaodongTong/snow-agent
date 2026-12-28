@@ -1,7 +1,7 @@
 # OpenCode CLI 被委派执行能力调研报告
 
 - 研究对象:OpenCode CLI(opencode.ai,sst/opencode)
-- 任务书:[proposals/agent-delegation-research/opencode.md](../../proposals/agent-delegation-research/opencode.md)
+- 任务书:`proposals/agent-delegation-research/opencode.md`（原提案文档已移出仓库）
 - 调研日期:2026-11-15(1.18.x);2026-12-14 在 2.5.1 上复测(E10),与 Snow 现行实现相关的结论以 E10 为准
 - 报告人:外部 Agent 委派能力调研员(Snow Agent 委派)
 - 证据等级标注:【官方文档】=官方文档/官方 CLI help;【实测通过】=本调研真实执行并记录;【社区方案】=社区经验,未实测;【个人推断】=由已有证据推演;【未验证+障碍】=未能执行,写明原因。
@@ -334,6 +334,8 @@ serve 健康(可选)             GET /global/health(带 basic auth)    server �
 ---
 
 ## 6. 跨设备适配结论(主力机 Daemon + 备用机 SSH 提交)
+
+> **历史调研快照**：Snow 已移除跨设备配对链路，当前委派仅在本机执行；本节仅保留早先调研记录。
 
 - 可靠成立【实测通过】:备用机 `ssh -o BatchMode=yes 主力机` 提交任务,三种姿势均验证——(1) 同步 `ssh … opencode run`(R1,EXIT=0);(2) 主力机常驻 serve + 备用机经 SSH 隧道/本地 curl 提交 `prompt_async`,SSH 断线任务照跑(R2);(3) `nohup … opencode run </dev/null` 后台化,SSH 立即返回,任务独立完成并留退出码(R3)。
 - 无需图形登录会话、无 TTY 要求、无弹窗/MFA(纯 CLI + auth.json 订阅凭据);每台机器各自维护 `auth.json` 与订阅登录,跨机不共享也不需要共享。

@@ -940,7 +940,12 @@ def test_goal_logs_carry_metadata_only(tmp_path: Path, caplog: pytest.LogCapture
     machine = make_machine(
         objective="SECRET-OBJECTIVE-TEXT",
         criteria=GoalCriteria(
-            checks=("printf 'SECRET-CHECK-OUTPUT' >&2; echo SECRET-STDOUT-TEXT",)
+            checks=(
+                shell_command(
+                    "printf 'SECRET-CHECK-OUTPUT' >&2; echo SECRET-STDOUT-TEXT",
+                    "[Console]::Error.Write('SECRET-CHECK-OUTPUT'); Write-Output SECRET-STDOUT-TEXT",
+                ),
+            )
         ),
     )
     worker = _FakeSession(["SECRET-WORKER-REPLY", "SECRET-WORKER-REPLY-2"])

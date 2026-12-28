@@ -738,10 +738,8 @@ def test_child_keeps_its_selected_model_and_thinking_after_parent_switch(tmp_pat
 def _write_skill(root: Path, name: str, description: str, body: str | None = None) -> Path:
     directory = root / name
     directory.mkdir(parents=True, exist_ok=True)
-    text = (
-        f"---\nname: {name}\ndescription: {description}\n---\n\n"
-        f"{body or f'# {name}\\n\\nBody of {name}.'}\n"
-    )
+    default_body = f"# {name}\\n\\nBody of {name}."
+    text = f"---\nname: {name}\ndescription: {description}\n---\n\n{body or default_body}\n"
     skill_md = directory / "SKILL.md"
     skill_md.write_text(text, encoding="utf-8")
     return skill_md

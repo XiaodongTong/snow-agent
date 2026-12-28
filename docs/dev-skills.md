@@ -51,7 +51,7 @@ bash script/s-tag.sh [1|2|3|X.Y.Z]
 - `publish-pypi`：依次校验 tag 版本和源码字节预算，构建并验证 sdist 与 wheel，再通过 PyPI Trusted Publishing（OIDC）发布。
 - `build-standalone`：在 `linux-x86_64`、`macos-arm64` 与 `windows-x86_64` 上经 `script/build_standalone.py`（PyInstaller `onedir` 模式）构建并冒烟验证免 Python 环境的独立可执行压缩包。Linux 和 macOS 使用 tar.gz，`snow-agent` 软链接到 `snow`。Windows 另验隔离安装的 wheel，独立 ZIP 中的 `snow.exe` 和 `snow-agent.exe` 共用 `_internal`。所有压缩包的 SHA-256 汇入 `SHA256SUMS.txt` 后由 `publish-github-release` 附着到对应 tag 的 GitHub Release。
 
-仓库不再配置测试工作流，一次打版只触发 tag 上的 Release 一次运行。
+仓库不配置 push/PR 自动测试工作流，一次打版只触发 tag 上的 Release 一次运行；`.github/workflows/windows.yml` 提供手动 `workflow_dispatch` 的 Windows 验证工作流（见 [Windows 验证](testing.md#windows-验证)）。
 
 - 仓库不存放 PyPI token；发布凭据由 PyPI 侧的 Trusted Publisher 颁发，已在 PyPI 的 snow-agent 项目设置中登记：owner `XiaodongTong`、repo `snow-agent`、workflow `release.yml`（environment 留空）。发布失败时先核对该登记与工作流是否匹配，修复后删除该 tag 重新打版。
 - npm 发布未接入：npm 壳包尚未实施，当前工作流发布 PyPI 与 GitHub Releases 独立可执行包。npm 包落地后在同一工作流追加 publish job，skill 与本文档同步更新。

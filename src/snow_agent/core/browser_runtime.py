@@ -233,10 +233,16 @@ def subprocess_env_for_node(
     env = dict(os.environ if base_env is None else base_env)
     if node is not None and node.path:
         node_dir = str(Path(node.path).parent)
-        existing = env.get("PATH", "")
+        path_key = "PATH"
+        if os.name == "nt" and "PATH" not in env:
+            for key in env:
+                if key.upper() == "PATH":
+                    path_key = key
+                    break
+        existing = env.get(path_key, "")
         parts = existing.split(os.pathsep) if existing else []
         if not parts or parts[0] != node_dir:
-            env["PATH"] = f"{node_dir}{os.pathsep}{existing}" if existing else node_dir
+            env[path_key] = f"{node_dir}{os.pathsep}{existing}" if existing else node_dir
     return env
 
 

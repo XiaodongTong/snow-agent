@@ -440,9 +440,9 @@ _DEADLINE_SCALE = 2 if os.name == "nt" else 1
 
 @pytest.fixture
 def harbor_run(models_yaml, workspace, monkeypatch, capsys):
-    # Preserve the 600s/900s ratio and leave time for CLI cleanup.
+    # Preserve the bash limit / deadline ordering with extra slack for CLI cleanup.
     limit = 2 * _DEADLINE_SCALE
-    external_timeout = 3 * _DEADLINE_SCALE
+    external_timeout = 4 * _DEADLINE_SCALE
     monkeypatch.setattr(RunBashLimits, "from_env", classmethod(lambda cls: cls(limit, 10)))
     monkeypatch.setattr(agent_shell, "BACKGROUND_HANDOFF_SECONDS", 0.1)
     wait = AgentRuntime.wait_for_completion
@@ -494,7 +494,7 @@ def test_run_deadline_stops_late_background_command(harbor_run, workspace, log_c
         probe_pid(int((workspace / "late.pid").read_text()))
 
 
-def test_run_deadline_spans_background_continuations(harbor_run):
+def test_run_deadline_spans_background_continuations(harbor_run, workspace):
     from test_agent_runtime import _reply, _tool_call, _user_texts
 
     cancelled = False
@@ -506,17 +506,25 @@ def test_run_deadline_spans_background_continuations(harbor_run):
         finally:
             cancelled = True
 
+    def release_and_reply(index: int):
+        async def step(_history, _tools):
+            (workspace / f"release-{index}").write_text("go", encoding="utf-8")
+            return _reply(f"saved reply {index}")
+
+        return step
+
     steps = []
     for index in range(3):
         steps.extend([
             _tool_call(f"job-{index}", "Bash", {
                 "command": shell_command(
-                    f"sleep 0.6; echo finished-{index}",
-                    f"Start-Sleep -Milliseconds 600; Write-Output finished-{index}",
+                    f"while [ ! -f release-{index} ]; do sleep 0.02; done; echo finished-{index}",
+                    f"while (!(Test-Path release-{index})) {{ Start-Sleep -Milliseconds 20 }};"
+                    f" Write-Output finished-{index}",
                 ),
                 "background": True,
             }),
-            _reply(f"saved reply {index}"),
+            release_and_reply(index),
         ])
     code, result, requests = harbor_run([*steps, stalled_continuation])
 
@@ -562,6 +570,74 @@ def test_run_deadline_before_first_commit_returns_error(harbor_run):
     assert code == 1 and not result["ok"]
     assert result["error"]["code"] == "agent_run_timeout"
     assert len(requests) == 1
+
+
+def test_run_timeout_rejects_goal(capsys):
+    code, result = json_out(capsys, "agent", "run", "--timeout", "5s", "--goal", "--json", "task")
+    assert code == 1 and not result["ok"]
+    assert result["error"]["code"] == "invalid_arguments"
+
+
+@pytest.mark.parametrize("duration", ["0s", "-1s", "inf", "nan", "9" * 400 + "s"])
+def test_run_timeout_rejects_invalid_durations(capsys, duration):
+    code, result = json_out(capsys, "agent", "run", "--timeout", duration, "--json", "task")
+    assert code == 1 and not result["ok"]
+    assert result["error"]["code"] == "invalid_duration"
+
+
+def test_run_deadline_text_mode_prints_reply_without_deadline_note(
+    models_yaml, workspace, monkeypatch, capsys
+):
+    from test_agent_runtime import _reply, _ScriptedAdapter, _tool_call
+
+    monkeypatch.setattr(agent_shell, "BACKGROUND_HANDOFF_SECONDS", 0.1)
+    adapter = _ScriptedAdapter([
+        _tool_call("bg", "Bash", {
+            "command": shell_command(
+                "sleep 30",
+                "Start-Sleep -Seconds 30",
+            ),
+            "background": True,
+        }),
+        _reply("saved reply"),
+    ])
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: adapter)
+    code, out, err = cli(
+        capsys, "agent", "run", "--config", str(models_yaml), "--cwd", str(workspace),
+        "--timeout", f"{0.8 * _DEADLINE_SCALE}s", "run a task",
+    )
+    assert code == 0 and err == ""
+    assert "saved reply" in out
+    assert "session: " in out
+    # Current cli/agent.py text mode omits any deadline notice.
+    assert "deadline" not in out.lower()
+
+
+def test_run_deadline_with_resumed_session_before_new_commit_returns_error(
+    models_yaml, workspace, monkeypatch, capsys
+):
+    from test_agent_runtime import _reply, _ScriptedAdapter
+
+    first_adapter = _ScriptedAdapter([_reply("first turn")])
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: first_adapter)
+    code, first = json_out(
+        capsys, "agent", "run", "--config", str(models_yaml), "--cwd", str(workspace),
+        "--json", "first task",
+    )
+    assert code == 0 and first["ok"]
+
+    async def stalled_request(_history, _tools):
+        await asyncio.Event().wait()
+
+    second_adapter = _ScriptedAdapter([stalled_request])
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: second_adapter)
+    code, second = json_out(
+        capsys, "agent", "run", "--config", str(models_yaml), "--cwd", str(workspace),
+        "--session", first["session_id"], "--timeout", f"{0.4 * _DEADLINE_SCALE}s",
+        "--json", "second task",
+    )
+    assert code == 1 and not second["ok"]
+    assert second["error"]["code"] == "agent_run_timeout"
 
 
 @pytest.mark.parametrize("stderr_tty,stdout_tty,expected", [
@@ -1966,24 +2042,26 @@ def test_steer_socket_rejects_before_main_turn():
     import asyncio
     import tempfile
 
-    from snow_agent.core import agent_steer
+    from snow_agent.core import agent_steer, platform_ipc
 
     class Idle:
         turn_running = False
+
+    def send_raw(path, message):
+        with platform_ipc.connect_local_sync(path, timeout=5) as sock:
+            sock.sendall(json.dumps({"type": "steer", "text": message}).encode() + b"\n")
+            with sock.makefile("rb") as stream:
+                return json.loads(stream.readline(4096))
 
     async def check(path):
         async with agent_steer.listen(Idle(), str(path)):
             assert_private(path, 0o600)
             for message, code in [("early", "steer_not_running"), ("  ", "invalid_task_input")]:
-                reader, writer = await asyncio.open_unix_connection(path)
-                writer.write(json.dumps({"type": "steer", "text": message}).encode() + b"\n")
-                reply = json.loads(await reader.readline())
+                reply = await asyncio.to_thread(send_raw, path, message)
                 assert reply["ok"] is False and reply["error"]["code"] == code
-                writer.close()
-                await writer.wait_closed()
         assert not path.exists()
 
-    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(dir="/tmp" if os.name != "nt" else None) as directory:
         asyncio.run(check(Path(directory) / "steer.sock"))
 
 
@@ -2008,7 +2086,10 @@ def test_agent_run_steer_socket_delivers_to_running_turn(tmp_path, snow_config):
     endpoint = Endpoint()
     try:
         _chat_env(snow_config, endpoint)
-        with tempfile.TemporaryDirectory(dir="/tmp") as directory, ThreadPoolExecutor(1) as pool:
+        with (
+            tempfile.TemporaryDirectory(dir="/tmp" if os.name != "nt" else None) as directory,
+            ThreadPoolExecutor(1) as pool,
+        ):
             path = Path(directory) / "steer.sock"
             future = pool.submit(
                 services.agent_run_task, "initial", None, None, str(tmp_path),

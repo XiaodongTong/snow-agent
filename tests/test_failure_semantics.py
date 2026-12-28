@@ -34,8 +34,9 @@ def run(argv: list[str], **kwargs):
 
 
 def test_total_timeout_is_unknown_with_timeout_reason() -> None:
-    # The grandchild keeps the pipes open, so output completeness cannot be
-    # claimed for the killed tree.
+    # On POSIX, proc.kill() leaves the grandchild holding the pipes open, so
+    # output completeness cannot be claimed. On Windows, the Job Object kills
+    # the entire tree, allowing drain to reach a clean EOF.
     result = run(sh("sleep 5 & wait"), timeout=0.5)
     assert (result.status, result.execution) == ("unknown", "unknown")
     assert result.exit_code is None

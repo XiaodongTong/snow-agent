@@ -38,6 +38,11 @@ sys.stdin.read()
             assert owner.stdout.readline().strip() == b"ok"
             assert probe_holder(path) == {"pid": 7}
             assert path.read_bytes() == b'{"pid": 7}'
+            contended = locks.open_lock(path)
+            try:
+                assert locks.lock_fd(contended, blocking=False) is False
+            finally:
+                os.close(contended)
         finally:
             owner.kill()
     fd = locks.open_lock(path)
@@ -126,7 +131,9 @@ def test_windows_shell_and_exit_hint(monkeypatch):
     monkeypatch.setattr(pp, "powershell", lambda: "pwsh")
     args = pp.powershell_argv("Write-Output 雪")
     assert args[0] == "pwsh" and "UTF8Encoding" in args[-1]
+    assert "$global:LASTEXITCODE = $null" in args[-1]
     assert "$LASTEXITCODE" in args[-1]
+    assert "NativeCommandError*" in args[-1]
     monkeypatch.setattr(sys, "platform", "win32")
     assert (
         exit_cwd.exit_cwd_command(r"C:\it's here") == "Set-Location -LiteralPath 'C:\\it''s here'\n"
@@ -140,9 +147,136 @@ def test_windows_pathext_under_working_directory(tmp_path, monkeypatch):
     folder.mkdir()
     path = folder / "test.cmd"
     path.touch()
+    py_tool = folder / "tool.py"
+    py_tool.touch()
+    decoy = folder / "missing.cmd.exe"
+    decoy.touch()
+    plain = folder / "noext"
+    plain.touch()
     assert pp.resolve_program("程序 files/test", tmp_path) == str(path)
     assert pp.resolve_program(str(path)) == str(path)
+    assert pp.resolve_program("程序 files/tool.py", tmp_path) == str(py_tool)
+    assert pp.resolve_program("程序 files/missing.cmd", tmp_path) is None
+    assert pp.resolve_program("程序 files/noext", tmp_path) is None
     assert pp.resolve_program("程序 files/other", tmp_path) is None
+
+
+def test_posix_resolve_program_requires_executable(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("POSIX execute-bit semantics")
+    monkeypatch.setattr(pp, "WINDOWS", False)
+    non_exec = tmp_path / "tool.sh"
+    non_exec.write_text("#!/bin/sh\n")
+    non_exec.chmod(0o644)
+    assert pp.resolve_program(str(non_exec)) is None
+    non_exec.chmod(0o755)
+    assert pp.resolve_program(str(non_exec)) == str(non_exec)
+
+
+def test_windows_case_insensitive_path_lookup(tmp_path, monkeypatch):
+    from snow_agent.core import browser_runtime
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake = bindir / "mytool"
+    fake.write_text("#!/bin/sh\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(pp, "WINDOWS", True)
+    monkeypatch.setattr(pp.shutil, "which", lambda name, path=None: str(fake) if path == str(bindir) else None)
+    assert pp.resolve_argv(["mytool", "--flag"], env={"Path": str(bindir)}) == [str(fake), "--flag"]
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        browser_runtime, "os", SimpleNamespace(name="nt", pathsep=";", environ=os.environ)
+    )
+    node = browser_runtime.NodeInfo(source="managed", path=str(tmp_path / "node_dir" / "node.exe"))
+    env = browser_runtime.subprocess_env_for_node(node, base_env={"Path": r"C:\Windows\System32"})
+    assert "PATH" not in env
+    assert env["Path"] == f"{tmp_path / 'node_dir'};" + r"C:\Windows\System32"
+
+
+def test_stale_descriptor_expires_for_dead_or_mismatched_pid(tmp_path, monkeypatch):
+    monkeypatch.setattr(ipc, "WINDOWS", True)
+    monkeypatch.setattr(ipc, "process_alive", lambda pid, started: False)
+    path = tmp_path / "stale.sock"
+    path.write_text(
+        json.dumps(
+            {
+                "v": 1,
+                "host": "127.0.0.1",
+                "port": 43210,
+                "pid": 12345,
+                "token": "a" * 64,
+                "started_at": "win:999",
+            }
+        )
+    )
+    assert ipc.endpoint_exists(path) is False
+    assert not path.exists()
+
+
+def test_stop_verified_tree_swallows_timeout_and_oserror(monkeypatch):
+    monkeypatch.setattr(pp, "windows_start_time", lambda pid: "win:100")
+    monkeypatch.setattr(pp.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+
+    def raise_timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], 10)
+
+    def raise_missing(*args, **kwargs):
+        raise FileNotFoundError("taskkill.exe")
+
+    monkeypatch.setattr(pp.subprocess, "run", raise_timeout)
+    pp.stop_verified_tree(42, "win:100")
+    monkeypatch.setattr(pp.subprocess, "run", raise_missing)
+    pp.stop_verified_tree(42, "win:100")
+
+
+def test_install_async_interrupt_ignores_closed_loop(monkeypatch):
+    import signal as sigmod
+
+    handlers = {}
+
+    class _FakeLoop:
+        def add_signal_handler(self, sig, cb):
+            raise NotImplementedError
+
+        def call_soon_threadsafe(self, cb):
+            raise RuntimeError("Event loop is closed")
+
+    monkeypatch.setattr(pp.signal, "getsignal", lambda sig: sigmod.SIG_DFL)
+    monkeypatch.setattr(pp.signal, "signal", lambda sig, fn: handlers.__setitem__(sig, fn))
+    restore = pp.install_async_interrupt(_FakeLoop(), lambda: None, sig=sigmod.SIGINT)
+    handlers[sigmod.SIGINT](sigmod.SIGINT, None)
+    restore()
+
+
+def test_session_lock_retries_when_unlinked_during_stat(tmp_path, monkeypatch):
+    from snow_agent.core import agent_session_codec as codec
+    from snow_agent.core import agent_session_lock as sl
+
+    lock = sl.SessionLock(codec.new_session_id(), base_dir=tmp_path)
+    real_stat = sl.os.stat
+    calls = 0
+
+    def flaky_stat(path, *args, **kwargs):
+        nonlocal calls
+        if path == lock.path and calls == 0:
+            calls += 1
+            raise FileNotFoundError(path)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(sl.os, "stat", flaky_stat)
+    lock.acquire(mode="run")
+    try:
+        assert calls == 1
+        assert lock.held
+        assert sl.fs.path_key(lock.path) in sl._IN_PROCESS_HELD
+        monkeypatch.setattr(sl, "open_lock", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hit disk")))
+        assert sl.is_session_locked(lock.session_id, base_dir=tmp_path) is True
+    finally:
+        lock.release()
+    assert sl.fs.path_key(lock.path) not in sl._IN_PROCESS_HELD
 
 
 def test_loopback_sync_rejects_bad_auth_before_dispatch(tmp_path, monkeypatch):

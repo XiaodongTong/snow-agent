@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -68,7 +69,7 @@ def test_agent_executes_from_help_alone(
     # Run a one-shot command locally, discovering exec in the help.
     exec_help = help_text(capsys, "exec", "--help")
     assert "--json" in exec_help
-    code, payload = run_json(capsys, "exec", "--json", "--", "true")
+    code, payload = run_json(capsys, "exec", "--json", "--", sys.executable, "-c", "pass")
     assert code == 0
     assert (payload["status"], payload["execution"], payload["exit_code"]) == (
         "completed",
@@ -366,7 +367,7 @@ def test_agent_automates_a_job_from_help_alone(
     add_args = derive_example(add_help, "snow-agent command add")
     substituted = list(add_args)
     substituted[substituted.index("add") + 1] = probe_name  # the NAME argument
-    substituted[substituted.index("--bin") + 1] = "/bin/echo"
+    substituted[substituted.index("--bin") + 1] = sys.executable
     code, _payload = run_json(capsys, *substituted, "--json")
     assert code == 0
 

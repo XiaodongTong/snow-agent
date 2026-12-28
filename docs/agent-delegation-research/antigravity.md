@@ -204,6 +204,8 @@ git status --short                         # 产物核对
 
 ## 6. 跨设备适配结论
 
+> **历史调研快照**：Snow 已移除跨设备配对链路，当前委派仅在本机执行；本节仅保留早先调研记录。
+
 主力机 Daemon 持有项目与登录态、备用机经 SSH 提交的模式**可行且已实测**:① 本机 nohup+`env -i` 脱离父进程、无 TTY 完成(E7);② 远端 target(Linux)SSH BatchMode 非交互下缓存凭据可用且真实任务跑通(E14);两者都不需要图形会话、锁屏解锁或终端 TTY。约束:① 每台执行机必须先完成一次**交互式** `agy` 登录(缓存凭据机制,官方文档明示 headless 不做登录流程)【官方文档】;② **版本一致性问题已实测成坑**:1.1.22 写文件落 $HOME,1.5.3 正确——执行机应使用 1.5.3 及以上版本(Snow 的 `delegate targets` 只展示版本号、不设门槛),并对每台机器跑产物位置探针;③ CLI 与 GUI App 共享设置(App 内改 preset/权限会同步影响 headless 行为,官方 overview 明示 shared settings sync)【官方文档】,用户在 IDE 里的权限调整可能改变无人值守行为,Adapter 探针应在提交前跑;④ 备用机 SSH 提交与主力机本机提交共用同一 Adapter,仅 execution host 不同;本机 `agy --hub` 常驻进程(App/IDE 集成)与 CLI 并存无冲突(调研期间共存)。
 
 ## 7. 无人值守风险清单

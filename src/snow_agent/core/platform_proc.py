@@ -145,33 +145,47 @@ class ManagedProcessGroup:
             raise ct.WinError(ct.get_last_error())
 
 
+def _env_path(env) -> str | None:
+    if not env:
+        return None
+    if "PATH" in env:
+        return env["PATH"]
+    if WINDOWS:
+        for key, value in env.items():
+            if key.upper() == "PATH":
+                return value
+    return None
+
+
 def resolve_program(name: str, cwd=None, *, path=None) -> str | None:
     name = os.fspath(name)
     if os.path.dirname(name):
         candidate = Path(cwd or os.curdir, name).absolute()
         if WINDOWS:
             # Python 3.10/3.11 which() ignores PATHEXT for paths with a directory.
-            extensions = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
-            for ext in extensions.split(";"):
-                if ext.startswith("."):
-                    target = (
-                        candidate
-                        if name.lower().endswith(ext.lower())
-                        else Path(str(candidate) + ext)
-                    )
+            extensions = [
+                ext
+                for ext in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(";")
+                if ext.startswith(".")
+            ]
+            if candidate.suffix and candidate.is_file():
+                return str(candidate)
+            if not any(name.lower().endswith(ext.lower()) for ext in extensions):
+                for ext in extensions:
+                    target = Path(str(candidate) + ext)
                     if target.is_file():
                         return str(target)
             return None
-        if candidate.is_file():
+        if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
-        name = str(candidate)
+        return None
     return shutil.which(name, path=path)
 
 
 def resolve_argv(argv, cwd=None, env=None):
     if not WINDOWS:
         return argv
-    program = resolve_program(argv[0], cwd, path=env.get("PATH") if env else None)
+    program = resolve_program(argv[0], cwd, path=_env_path(env))
     return [program or argv[0], *argv[1:]]
 
 
@@ -208,12 +222,15 @@ def signal_group(proc, sig: int) -> None:
 
 def stop_verified_tree(pid: int, started_at: str | None) -> None:
     if started_at and windows_start_time(pid) == started_at:
-        subprocess.run(
-            ["taskkill.exe", "/PID", str(pid), "/T", "/F"],
-            capture_output=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            timeout=10,
-        )
+        try:
+            subprocess.run(
+                ["taskkill.exe", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=10,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            pass
 
 
 def spawn_detached(argv, **kwargs) -> subprocess.Popen:
@@ -228,8 +245,14 @@ def install_async_interrupt(loop, callback, sig=signal.SIGINT) -> Callable[[], N
     try:
         loop.add_signal_handler(sig, callback)
     except (RuntimeError, ValueError, NotImplementedError):
+        def _dispatch(*_args) -> None:
+            try:
+                loop.call_soon_threadsafe(callback)
+            except RuntimeError:
+                pass
+
         try:
-            signal.signal(sig, lambda *_: loop.call_soon_threadsafe(callback))
+            signal.signal(sig, _dispatch)
         except (RuntimeError, ValueError):
             return lambda: None
         return lambda: signal.signal(sig, previous)
@@ -246,8 +269,15 @@ def powershell_argv(command: str) -> list[str]:
         raise FileNotFoundError("PowerShell is required on Windows")
     wrapped = (
         "$OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = "
-        "[System.Text.UTF8Encoding]::new($false)\n" + command + "\n"
-        "if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }"
+        "[System.Text.UTF8Encoding]::new($false)\n"
+        "$global:LASTEXITCODE = $null\n"
+        "$_snow_err_count = $Error.Count\n"
+        + command
+        + "\n"
+        "if (-not $?) {"
+        " if ($LASTEXITCODE -is [int] -and ($Error.Count -eq $_snow_err_count"
+        " -or ($Error.Count -gt 0 -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*')))"
+        " { exit $LASTEXITCODE }; exit 1 }"
     )
     return [
         program,

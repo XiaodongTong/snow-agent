@@ -173,6 +173,8 @@ gtimeout 600 codex exec resume "$THREAD" --json '在 hello.py 末尾追加一行
 
 ## 6. 跨设备适配结论
 
+> **历史调研快照**：Snow 已移除跨设备配对链路，当前委派仅在本机执行；本节仅保留早先调研记录。
+
 主力机 Daemon 持有项目与登录态、备用机经 SSH 提交的模式**可行且已实测**(E7a/E7b):SSH 非交互(BatchMode、无 TTY、非交互 shell)可直接跑通完整任务;不需要图形会话、桌面解锁或终端 TTY;`auth.json` 在目标机用户目录即可。约束:① 目标机必须自行完成 `codex login`(交互 TUI,一次性);② 实测 Linux 主机沙盒不可用,远端默认只能 `danger-full-access` —— Snow 应在目标机 Preflight 用离线沙盒探针识别,并要求用户显式授权该模式或先执行官方 AppArmor 修复(需 sudo,不属于 Snow 可静默操作);③ 后台长任务一律走 `setsid nohup + 落盘` 模板,SSH 断开不影响执行,状态靠远端事件文件与 rollout 判定(E7b 双向验证);④ 外层用 GNU timeout 兜底。备用机 SSH 提交与主力机本机提交可共用同一 Adapter 逻辑,仅执行位置(execution host)不同。
 
 ## 7. 无人值守风险清单
