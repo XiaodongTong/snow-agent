@@ -19,7 +19,6 @@ established pairings persist and work again after the next
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import signal
@@ -31,9 +30,16 @@ from pathlib import Path
 from typing import Any
 
 from ..core import daemon_state, delegation, task_archive, task_locks
+from ..core import platform_fs as fs
+from ..core import platform_proc as pp
 from ..core.daemon_state import read_pid_file
 from ..core.errors import SnowError
 from ..core.pairing import lan_addresses
+from ..core.platform_locks import (
+    lock_fd,
+    open_lock,
+    unlock_fd,
+)
 from ..core.runtime_exec import module_command
 from ..core.task_store import TASK_STATES, TaskStore
 from ..core.util import process_alive
@@ -161,20 +167,19 @@ class DaemonControl:
         log_path = self.store.logs_dir / "daemon.log"
         log = open(log_path, "ab", buffering=0)
         try:
-            os.chmod(log_path, 0o600)
+            fs.chmod_private(log_path, 0o600)
         except OSError:
             pass
         argv = module_command("snow_agent.runtime.daemon", "--run")
         if port is not None:
             argv += ["--port", str(port)]
         try:
-            subprocess.Popen(
+            pp.spawn_detached(
                 argv,
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,
-                cwd="/",
+                cwd=str(self.store.base_dir) if pp.WINDOWS else "/",
             )
         finally:
             log.close()
@@ -209,7 +214,10 @@ class DaemonControl:
         if pid is None:
             return {"stopped": False, "was_running": False}
         try:
-            os.kill(pid, signal.SIGTERM)
+            if pp.WINDOWS:
+                (self.store.base_dir / "daemon.stop").write_text(str(pid), encoding="ascii")
+            else:
+                os.kill(pid, signal.SIGTERM)
         except OSError as err:
             raise SnowError(
                 "daemon_stop_failed",
@@ -241,38 +249,47 @@ def _request_stop(signum, frame) -> None:  # noqa: ARG001
 def _hold_instance_lock(store: TaskStore):
     """Acquire the single-instance lock; returns the held fd or None."""
     store.ensure_layout()
-    fd = os.open(_lock_path(store), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = open_lock(_lock_path(store))
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+        if lock_fd(fd, blocking=False):
+            return fd
+    except BaseException:
         os.close(fd)
-        return None
-    return fd
+        raise
+    os.close(fd)
+    return None
 
 
 def _spawn_worker(store: TaskStore, task: dict[str, Any]) -> int:
     log_path = store.logs_dir / f"worker-{task['task_id']}.log"
     log = open(log_path, "ab", buffering=0)
     try:
-        os.chmod(log_path, 0o600)
+        fs.chmod_private(log_path, 0o600)
     except OSError:
         pass
     try:
-        proc = subprocess.Popen(
+        proc = pp.spawn_detached(
             module_command("snow_agent.runtime.worker", task["task_id"]),
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
-            cwd="/",
+            cwd=str(store.base_dir) if pp.WINDOWS else "/",
         )
     finally:
         log.close()
+    if pp.WINDOWS:
+        _WORKERS.append(proc)
     return proc.pid
+
+
+_WORKERS: list[subprocess.Popen] = []
 
 
 def _reap_children() -> None:
     """Reap finished worker children so liveness checks see them as gone."""
+    if pp.WINDOWS:
+        _WORKERS[:] = [child for child in _WORKERS if child.poll() is None]
+        return
     while True:
         try:
             pid, _status = os.waitpid(-1, os.WNOHANG)
@@ -415,7 +432,7 @@ def run_loop(port: int | None = None) -> int:
         except OSError as err:
             print(f"[daemon] cannot listen on port {port}: {err}", flush=True)
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                unlock_fd(lock_fd)
                 os.close(lock_fd)
             except OSError:
                 pass
@@ -429,8 +446,11 @@ def run_loop(port: int | None = None) -> int:
     if port is not None:
         pid_payload["listen_port"] = port
     pid_file = store.base_dir / "daemon.pid"
+    stop_file = store.base_dir / "daemon.stop"
+    if pp.WINDOWS:
+        stop_file.unlink(missing_ok=True)
     pid_file.write_text(json.dumps(pid_payload) + "\n", encoding="utf-8")
-    os.chmod(pid_file, 0o600)
+    fs.chmod_private(pid_file, 0o600)
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
     spawned: dict[str, tuple[int, float]] = {}
@@ -444,7 +464,22 @@ def run_loop(port: int | None = None) -> int:
                 _job_hook("tick")
             except Exception:  # noqa: BLE001 - the scheduler loop must survive
                 pass  # transient failures; the next tick retries
-            time.sleep(TICK_S)
+            if not pp.WINDOWS:
+                time.sleep(TICK_S)
+                continue
+            deadline = time.monotonic() + TICK_S
+            while True:
+                try:
+                    if stop_file.read_text(encoding="ascii") == str(os.getpid()):
+                        _STOP["requested"] = True
+                        stop_file.unlink(missing_ok=True)
+                        break
+                except (OSError, UnicodeError):
+                    pass
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.25, remaining))
     finally:
         try:
             pid_file.unlink()
@@ -453,7 +488,7 @@ def run_loop(port: int | None = None) -> int:
         if listener is not None:
             listener.shutdown()
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            unlock_fd(lock_fd)
             os.close(lock_fd)
         except OSError:
             pass

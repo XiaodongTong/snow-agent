@@ -264,6 +264,7 @@ def _zcode_home(
             json.dumps(plan), encoding="utf-8"
         )
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("ZCODE_DATA_BASE_DIR", str(home))
 
 
 def _available_plan() -> dict:

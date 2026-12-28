@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import codecs
 import contextlib
-import os
 import re
 import tempfile
 import time
@@ -37,6 +36,7 @@ from secrets import token_hex
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+from . import platform_fs as fs
 from .web_http import AbortScope, WebHttpError, WebResponse, fetch
 
 #: Redirect hops WebFetch follows before failing with ``too_many_redirects``.
@@ -435,7 +435,7 @@ def _save(text: str, directory: Path, scope: AbortScope) -> str | None:
             handle.write(text)  # newlines stay as read, so the lines are Read's
         scope.check()
         # Publish only complete pages, never overwrite a concurrent fetch.
-        os.link(temporary, directory / name)
+        fs.atomic_link_or_replace(temporary, directory / name)
     except OSError:
         return None
     finally:

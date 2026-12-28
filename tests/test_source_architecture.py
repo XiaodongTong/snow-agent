@@ -374,6 +374,11 @@ INDEPENDENT_MODULES = [
     *[
         f"{CORE}.{module}"
         for module in (
+            "platform_fs",
+            "platform_ipc",
+            "platform_locks",
+            "platform_proc",
+            "agent_session_lock",
             "agent_goal",
             "agent_goal_service",
             "agent_goal_verify",

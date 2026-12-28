@@ -15,9 +15,9 @@ probe reports whatever ``claude auth status`` says without touching tokens.
 from __future__ import annotations
 
 import json
-import signal
 from pathlib import Path
 
+from ..core import platform_proc as pp
 from ..core.agent_adapters import (
     AgentStartSpec,
     ProbeResult,
@@ -31,7 +31,7 @@ from ..core.model_selection import ModelSelection
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "claude-code"
-STOP_SEQUENCE = ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0))
+STOP_SEQUENCE = ((pp.STOP_TERM, 10.0), (pp.STOP_KILL, 5.0))
 _BASE_ARGV = (
     "-p",
     "--output-format",

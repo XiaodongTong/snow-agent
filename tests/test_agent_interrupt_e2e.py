@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 
+from _platform_checks import powershell_child, shell_command
 from test_agent_first_run_e2e import (
     LocalEndpoints,
     PtyCli,
@@ -30,16 +31,17 @@ from test_agent_first_run_e2e import (
     _wait_chat_requests,
 )
 
-pytestmark = [
-    pytest.mark.e2e,
-    pytest.mark.skipif(os.name != "posix", reason="the PTY harness is POSIX-only"),
-]
+pytestmark = pytest.mark.e2e
+_pty = pytest.mark.skipif(os.name != "posix", reason="the PTY harness is POSIX-only")
 
 _CTRL_C = "\x03"
 
 #: The scripted command: the Bash process and one background child both
 #: write their pids into the workspace, then the command blocks on the child.
-_PID_COMMAND = "echo $$ > self.pid; sleep 30 & echo $! > child.pid; wait"
+_PID_COMMAND = shell_command(
+    "echo $$ > self.pid; sleep 30 & echo $! > child.pid; wait",
+    powershell_child("child.pid", "self.pid") + "$p.WaitForExit()",
+)
 
 
 def _wait_pid_files(workspace: Path, *, timeout: float = 15.0) -> tuple[int, int]:
@@ -95,6 +97,7 @@ class BashTurnEndpoints(LocalEndpoints):
         ]
 
 
+@_pty
 def test_chat_ctrl_c_interrupts_running_command_and_exits_cleanly(
     tmp_path: Path,
 ) -> None:
@@ -146,6 +149,7 @@ def test_chat_ctrl_c_interrupts_running_command_and_exits_cleanly(
         pytest.fail("the chat process group still has members after exit")
 
 
+@_pty
 def test_agent_run_ctrl_c_interrupts_running_command(tmp_path: Path) -> None:
     """Ctrl+C during ``agent run`` exits the CLI within seconds and leaves
     neither the command nor its child alive."""
@@ -175,6 +179,7 @@ def test_agent_run_ctrl_c_interrupts_running_command(tmp_path: Path) -> None:
         endpoints.stop()
 
 
+@_pty
 def test_agent_run_goal_ctrl_c_interrupts_running_check(tmp_path: Path) -> None:
     """Ctrl+C while a goal's deterministic ``--check`` command is running
     stops that command's process group at once and ends the CLI with
@@ -224,6 +229,7 @@ def test_agent_run_goal_ctrl_c_interrupts_running_check(tmp_path: Path) -> None:
         pytest.fail("the agent run process group still has members after exit")
 
 
+@_pty
 def test_agent_run_goal_ctrl_c_interrupts_worker_command(tmp_path: Path) -> None:
     """Ctrl+C while the goal's worker turn runs a command stops that command
     and its child and ends the CLI with ``goal_cancelled``: the loop's signal
@@ -415,6 +421,7 @@ def _last_user_text(body: dict) -> str:
     return ""
 
 
+@_pty
 def test_chat_steering_injects_at_boundary_and_queue_starts_next_turn(
     tmp_path: Path,
 ) -> None:
@@ -470,6 +477,7 @@ def test_chat_steering_injects_at_boundary_and_queue_starts_next_turn(
         endpoints.stop()
 
 
+@_pty
 def test_chat_steer_restarts_a_model_request_waiting_for_answer(tmp_path: Path) -> None:
     release_original = threading.Event()
     release_thinking = threading.Event()
@@ -542,6 +550,7 @@ def test_chat_steer_restarts_a_model_request_waiting_for_answer(tmp_path: Path) 
         endpoints.stop()
 
 
+@_pty
 def test_chat_queue_survives_ctrl_c_and_resumes_afterwards(tmp_path: Path) -> None:
     """ctrl+c during a running Bash keeps the queued item pending; enter
     resumes and the queue item starts as the next request."""

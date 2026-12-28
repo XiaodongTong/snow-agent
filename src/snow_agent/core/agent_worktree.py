@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import platform_fs as fs
 from .agent_plan import InvalidParams, _only_keys, _text
 from .agent_session_store import DB_FILENAME, is_session_locked, now_iso
 from .agent_worktree_git import (
@@ -145,7 +146,7 @@ def default_worktree_branch(
 def _resolve_effective_cwd(worktree_path: Path, relative_subpath: str) -> tuple[Path, bool]:
     root = worktree_path.resolve()
     candidate = root / relative_subpath
-    if candidate.is_dir() and not candidate.is_symlink():
+    if candidate.is_dir() and not fs.is_symlink_or_junction(candidate):
         resolved = candidate.resolve()
         if resolved.is_relative_to(root):
             return resolved, False
@@ -341,7 +342,7 @@ def _rollback_created_worktree(
 ) -> None:
     with contextlib.suppress(SnowError, OSError):
         git(repo_root, "worktree", "remove", "--force", str(wt_path), check=False)
-    if wt_path.exists() and not wt_path.is_symlink():
+    if wt_path.exists() and not fs.is_symlink_or_junction(wt_path):
         with contextlib.suppress(OSError):
             shutil.rmtree(wt_path)
     with contextlib.suppress(SnowError, OSError):
@@ -355,7 +356,7 @@ def _rollback_created_worktree(
 def inspect_worktree(meta: WorktreeMeta, *, config_dir: Path | str | None = None) -> WorktreeStatus:
     """Inspect a managed worktree's filesystem, git and session-lock state."""
     cfg = resolve_config_dir(config_dir)
-    exists = meta.worktree_path.is_dir() and not meta.worktree_path.is_symlink()
+    exists = meta.worktree_path.is_dir() and not fs.is_symlink_or_junction(meta.worktree_path)
     if exists:
         paths = git_status_paths(meta.worktree_path)
         dirty, changed = bool(paths), tuple(paths[:MAX_REPORTED_CHANGED_FILES])
@@ -469,7 +470,10 @@ def prune_worktrees(
     for entry, meta in metadata_entries(meta_dir, repo):
         if meta is not None:
             path = meta.worktree_path
-            live = path.is_dir() and not path.is_symlink() and path.resolve() in registered
+            live = (
+                path.is_dir() and not fs.is_symlink_or_junction(path)
+                and path.resolve() in registered
+            )
             if live or _active_session_ids_for_worktree(meta, cfg):
                 continue
         entry.unlink(missing_ok=True)

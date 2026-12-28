@@ -21,15 +21,18 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import platform_fs as fs
 from .config import ensure_state_layout, resolve_config_dir
 from .errors import SnowError
 
@@ -103,10 +106,14 @@ def runtime_node_dir(base_dir: str | Path | None = None) -> Path:
 
 
 def managed_node_bin(base_dir: str | Path | None = None) -> Path:
+    if sys.platform == "win32":
+        return runtime_node_dir(base_dir) / "node.exe"
     return runtime_node_dir(base_dir) / "bin" / "node"
 
 
 def managed_npm_bin(base_dir: str | Path | None = None) -> Path:
+    if sys.platform == "win32":
+        return runtime_node_dir(base_dir) / "npm.cmd"
     return runtime_node_dir(base_dir) / "bin" / "npm"
 
 
@@ -115,7 +122,8 @@ def playwright_tool_dir(base_dir: str | Path | None = None) -> Path:
 
 
 def managed_playwright_cli_bin(base_dir: str | Path | None = None) -> Path:
-    return playwright_tool_dir(base_dir) / "node_modules" / ".bin" / "playwright-cli"
+    cli = "playwright-cli.cmd" if sys.platform == "win32" else "playwright-cli"
+    return playwright_tool_dir(base_dir) / "node_modules" / ".bin" / cli
 
 
 def browser_root_dir(base_dir: str | Path | None = None) -> Path:
@@ -152,7 +160,7 @@ def _probe_binary_version(
         proc = subprocess.run(
             [str(binary), "--version"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=timeout_s,
             env=dict(env) if env is not None else None,
         )
@@ -165,6 +173,12 @@ def _probe_binary_version(
 
 
 def _npm_next_to_node(node_path: str) -> str | None:
+    if sys.platform == "win32":
+        for name in ("npm.cmd", "npm.exe"):
+            candidate = Path(node_path).parent / name
+            if candidate.is_file():
+                return str(candidate)
+        return shutil.which("npm")
     sibling = Path(node_path).resolve().parent / "npm"
     if sibling.is_file() and os.access(sibling, os.X_OK):
         return str(sibling)
@@ -250,7 +264,21 @@ def detect_playwright_cli(
 def detect_system_browsers() -> list[BrowserBinaryInfo]:
     """Detect installed system Chrome or Microsoft Edge binaries."""
     candidates: list[tuple[str, str, list[str]]] = []
-    if sys.platform == "darwin":
+    if sys.platform == "win32":
+        for channel, name, vendor, product in (
+            ("chrome", "Google Chrome", "Google", "Chrome"),
+            ("msedge", "Microsoft Edge", "Microsoft", "Edge"),
+        ):
+            exe = f"{channel}.exe"
+            paths = [
+                str(Path(os.environ[key], vendor, product, "Application", exe))
+                for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
+                if os.environ.get(key)
+            ]
+            if found_path := shutil.which(exe):
+                paths.append(found_path)
+            candidates.append((channel, name, paths))
+    elif sys.platform == "darwin":
         home = Path.home()
         candidates = [
             (
@@ -338,7 +366,7 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_path, 0o600)
+        fs.chmod_private(tmp_path, 0o600)
         os.replace(tmp_path, path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -352,7 +380,12 @@ def _node_platform_arch(
     """Map current OS/arch to ``(os_name, arch_name, archive_ext)`` for Node dist."""
     plat = (sys_platform or sys.platform).lower()
     arch = (machine or platform.machine()).lower()
-    if plat == "darwin":
+    if plat == "win32":
+        if arch in ("x86_64", "amd64"):
+            return "win", "x64", "zip"
+        if arch in ("arm64", "aarch64"):
+            return "win", "arm64", "zip"
+    elif plat == "darwin":
         if arch in ("arm64", "aarch64"):
             return "darwin", "arm64", "tar.gz"
         if arch in ("x86_64", "amd64"):
@@ -466,6 +499,25 @@ def _safe_extract_tar(archive_path: Path, target_dir: Path) -> None:
                 tar.extract(member, path=root)
 
 
+def _safe_extract_zip(archive_path: Path, target_dir: Path) -> None:
+    root = target_dir.resolve()
+    try:
+        with zipfile.ZipFile(archive_path) as archive:
+            for item in archive.infolist():
+                name = item.filename.replace("\\", "/")
+                parts = name.rstrip("/").split("/")
+                if (name.startswith("/") or ":" in name
+                        or any(not part or part.endswith((".", " ")) for part in parts)
+                        or stat.S_ISLNK(item.external_attr >> 16)
+                        or not (root / name).resolve().is_relative_to(root)):
+                    raise SnowError(
+                        "browser_node_extract_failed", f"Unsafe Node archive entry {name!r}."
+                    )
+            archive.extractall(root)
+    except zipfile.BadZipFile as err:
+        raise SnowError("browser_node_extract_failed", "Invalid Node ZIP archive.") from err
+
+
 def install_managed_node(
     base_dir: str | Path | None = None,
     *,
@@ -510,16 +562,21 @@ def install_managed_node(
             )
         extract_dir = staging / "extracted"
         extract_dir.mkdir(mode=0o700)
-        _safe_extract_tar(archive_path, extract_dir)
+        if ext == "zip":
+            _safe_extract_zip(archive_path, extract_dir)
+            node_bin = "node.exe"
+        else:
+            _safe_extract_tar(archive_path, extract_dir)
+            node_bin = "bin/node"
         unpacked = extract_dir / folder_name
-        if not (unpacked / "bin" / "node").is_file():
+        if not (unpacked / node_bin).is_file():
             children = [p for p in extract_dir.iterdir() if p.is_dir()]
-            if len(children) == 1 and (children[0] / "bin" / "node").is_file():
+            if len(children) == 1 and (children[0] / node_bin).is_file():
                 unpacked = children[0]
             else:
                 raise SnowError(
                     "browser_node_extract_failed",
-                    f"Extracted Node archive did not contain bin/node under {folder_name!r}.",
+                    f"Extracted Node archive did not contain {node_bin} under {folder_name!r}.",
                 )
         if target_dir.exists():
             backup_dir = Path(
@@ -592,7 +649,7 @@ def install_managed_playwright_cli(
             cwd=str(tool_dir),
             env=env,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired as err:
@@ -698,7 +755,7 @@ def install_playwright_browser(
             cwd=str(work_dir),
             env=env,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired as err:

@@ -47,14 +47,22 @@
 
 ## 安装
 
-支持 macOS 与 Linux，要求 Python >= 3.10。[1.6.4 已发布至 PyPI](https://pypi.org/project/snow-agent/1.6.4/)。
+支持 macOS、Linux 和 Windows。通过 pip 安装需要 Python 3.10 或更高版本。[1.6.4 已发布至 PyPI](https://pypi.org/project/snow-agent/1.6.4/)。
 
 ```bash
 pip install snow-agent
 snow --version
 ```
 
-也可以从 [GitHub Releases](https://github.com/XiaodongTong/snow-agent/releases) 下载免 Python 环境的独立可执行包（Linux x86_64、macOS arm64），解压即用。pip 安装的版本之后用 `snow upgrade` 升级。
+也可以从 [GitHub Releases](https://github.com/XiaodongTong/snow-agent/releases) 下载免 Python 环境的独立可执行包（Linux x86_64、macOS arm64 和 Windows x86_64），解压即用。pip 安装的版本之后用 `snow upgrade` 升级。
+
+### Windows
+
+使用 Windows 10 1903 及以上版本或 Windows 11，在 Windows Terminal 中打开 PowerShell 7 或 Windows PowerShell 5.1。代码委派和 worktree 需要 Git for Windows。内置 Agent 使用 PowerShell 执行命令，无需 WSL 或 Git Bash。
+
+- Python 安装可运行 `py -m pip install snow-agent`。Windows ARM64 请使用 Python 安装。定时任务使用 IANA 时区名时，若系统缺少时区数据，可运行 `py -m pip install tzdata`。
+- 使用独立包时，下载对应版本的 `snow-agent-v<版本>-windows-x86_64.zip` 和 `SHA256SUMS.txt`，用 `Get-FileHash .\snow-agent-v<版本>-windows-x86_64.zip` 核对 SHA-256。完整解压并保留 `_internal`，在解压目录运行 `.\snow.exe doctor --json` 或 `.\snow-agent.exe`。将该目录加入用户 PATH 后可直接运行 `snow`。
+- 首次运行 `snow daemon start --port 8801` 时，按 Windows 防火墙提示允许受信任的专用网络访问该端口。仅在本机使用时不需要开放端口。
 
 ## 三分钟上手
 
@@ -107,7 +115,7 @@ snow task list                                          # 进度；task show / a
 | `claude-code` | Claude Code CLI | 复用本机登录态 |
 | `opencode` | OpenCode CLI | 自动识别凭据与模型 |
 | `antigravity` | Antigravity CLI (`agy`) | 全权限执行，建议在独立沙盒仓库中使用 |
-| `zcode` | ZCode Desktop | 经桌面端无头执行，需要完整的 macOS 桌面版 |
+| `zcode` | ZCode Desktop | 经桌面端无头执行，需要完整的桌面端资源，非标准位置可设置 `SNOW_ZCODE_CJS_PATH` |
 | `cursor` / `grok` / `grok-build` | Grok Build 或 Cursor Agent CLI | 三个名字共用一个目标，本机装了哪个就用哪个；`grok login`、`XAI_API_KEY` 或 `CURSOR_API_KEY` |
 
 为了无人值守，Codex、Claude Code 等外部 Agent 都以全权限运行，请只在可信仓库里委派。

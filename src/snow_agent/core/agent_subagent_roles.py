@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import os
 import tempfile
 from collections.abc import Collection
 from dataclasses import dataclass, replace
@@ -13,6 +12,7 @@ from typing import Literal
 
 import yaml
 
+from . import platform_fs as fs
 from .agent_plan import EXPLORER_ROLE, READ_ONLY_TOOLS
 from .errors import SnowError
 
@@ -157,7 +157,7 @@ def _seed_role(path: Path, role_id: str) -> None:
             temporary = Path(file.name)
             file.write(template.read_bytes())
         with contextlib.suppress(FileExistsError):
-            os.link(temporary, path)
+            fs.atomic_link_or_replace(temporary, path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

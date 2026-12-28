@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 
+from _platform_checks import assert_private
 from snow_agent.core.agent_images import ImagePart, ImagePrompt, ImageSpan
 from snow_agent.core.agent_input_history import (
     _INPUT_HISTORY_COMPACT_OVER,
@@ -36,7 +37,7 @@ def test_history_is_kept_per_workspace_and_private(tmp_path: Path) -> None:
     (tmp_path / "link").symlink_to(one, target_is_directory=True)
     assert load_input_history(tmp_path / "link") == load_input_history(one)
     assert load_input_history(tmp_path / "one" / ".." / "one") == load_input_history(one)
-    assert _history_file().stat().st_mode & 0o777 == 0o600
+    assert_private(_history_file(), 0o600)
 
 
 def test_load_collapses_consecutive_duplicates_and_keeps_the_latest(tmp_path: Path) -> None:

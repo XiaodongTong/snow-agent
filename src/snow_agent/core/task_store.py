@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import platform_fs as fs
 from . import task_socket
 from .config import resolve_config_dir
 from .errors import SnowError
@@ -106,10 +107,10 @@ class TaskStore:
 
     def ensure_layout(self) -> None:
         self.base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(self.base_dir, 0o700)
+        fs.chmod_private(self.base_dir, 0o700)
         for sub in (self.tasks_root, self.locks_dir, self.logs_dir):
             sub.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.chmod(sub, 0o700)
+            fs.chmod_private(sub, 0o700)
 
     def task_dir(self, task_id: str) -> Path:
         return self.tasks_root / task_id
@@ -131,7 +132,7 @@ class TaskStore:
         root = self.task_dir(task_id)
         for sub in (root, self.products_dir(task_id), self.evidence_dir(task_id)):
             sub.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.chmod(sub, 0o700)
+            fs.chmod_private(sub, 0o700)
         return root
 
     @contextmanager

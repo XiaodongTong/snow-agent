@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from _platform_checks import assert_private
 from snow_agent.core.agent_models import ModelEntry, ThinkingChoice
 from snow_agent.core.agent_session_codec import (
     MAX_PREVIEW_CHARS,
@@ -591,9 +592,10 @@ def test_cross_process_lock_conflict_and_sigkill_recovery(config_dir: Path) -> N
     )
     holder = textwrap.dedent(
         f"""
-        import fcntl, os, sys, time
+        import os, sys, time
+        from snow_agent.core.platform_locks import lock_fd
         fd = os.open({str(store.lock_dir / (sid + '.lock'))!r}, os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert lock_fd(fd, blocking=False)
         os.write(fd, ('{{"pid": %d, "mode": "chat"}}' % os.getpid()).encode())
         sys.stderr.write("held\\n"); sys.stderr.flush()
         time.sleep(60)
@@ -782,8 +784,8 @@ def test_jsonl_index_tail_repair_limited_reads_and_integrity(config_dir):
     history = _rich_history()
     store.commit_turn(**args, delta_messages=history)
     path = config_dir / "sessions" / f"{sid}.jsonl"
-    assert path.stat().st_mode & 0o777 == 0o600
-    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert_private(path, 0o600)
+    assert_private(path.parent, 0o700)
     lines = path.read_bytes().splitlines(keepends=True)
     assert lines == [(serialize_message(m) + "\n").encode() for m in history]
     with sqlite3.connect(store.db_path) as db:

@@ -17,11 +17,13 @@ from __future__ import annotations
 import io
 import json
 import logging
+import sys
 import types
 from pathlib import Path
 
 import pytest
 
+from _platform_checks import assert_private
 from snow_agent.cli import app as cli_app
 from snow_agent.cli.app import run_cli
 from snow_agent.core.config import ConfigStore
@@ -104,9 +106,10 @@ def test_markers_stay_inside_the_output_fields(
             "exec",
             "--json",
             "--",
-            "/bin/sh",
+            sys.executable,
             "-c",
-            f"cat; printf {STDOUT_MARKER}; printf {STDERR_MARKER} >&2",
+            "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()); "
+            f"sys.stdout.write({STDOUT_MARKER!r}); sys.stderr.write({STDERR_MARKER!r})",
             ARGV_MARKER,
         ]
     )
@@ -328,12 +331,12 @@ models:
     # Private permissions on the store, the lock directory and its files.
     db = snow_config / "agent_sessions.sqlite3"
     locks = snow_config / "session_locks"
-    assert (db.stat().st_mode & 0o777) == 0o600
-    assert (locks.stat().st_mode & 0o777) == 0o700
+    assert_private(db, 0o600)
+    assert_private(locks, 0o700)
     for lock_file in locks.iterdir():
-        assert (lock_file.stat().st_mode & 0o777) == 0o600
+        assert_private(lock_file, 0o600)
     for backup in snow_config.glob("agent_sessions.sqlite3.v*-backup-*"):
-        assert (backup.stat().st_mode & 0o777) == 0o600
+        assert_private(backup, 0o600)
 
 
 @pytest.mark.usefixtures("stub_doctor_adapter_probes")
@@ -392,9 +395,9 @@ def test_ops_commands_never_leak_credentials(
         schedule_kind="interval",
         schedule_expr="1h",
         timezone="local",
-        collector={"kind": "exec", "argv": ["/bin/echo", "hi"], "timeout_s": 20},
+        collector={"kind": "exec", "argv": [sys.executable, "-c", "print(123)"], "timeout_s": 20},
         filter_spec={"mode": "always"},
-        action={"kind": "exec", "argv": ["/bin/true"]},
+        action={"kind": "exec", "argv": [sys.executable, "-c", "pass"]},
         overlap_policy="skip",
         next_run_at=None,
     )

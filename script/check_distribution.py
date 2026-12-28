@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import subprocess
@@ -89,13 +90,24 @@ with TemporaryDirectory() as root:
         )
 
 
+def glob_single(path: Path) -> str:
+    if path.is_file():
+        return str(path)
+    matches = glob.glob(str(path))
+    if len(matches) != 1:
+        raise SystemExit(f"Expected one artifact for {path}, found {len(matches)}")
+    return matches[0]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", type=Path)
     parser.add_argument("sdist", type=Path)
     args = parser.parse_args()
-    check_contents(args.wheel, args.sdist)
-    check_install(args.wheel)
+    # PowerShell passes wildcard arguments to native commands literally.
+    wheel, sdist = [Path(glob_single(path)) for path in (args.wheel, args.sdist)]
+    check_contents(wheel, sdist)
+    check_install(wheel)
     print("Distribution contents and isolated wheel smoke passed.")
 
 

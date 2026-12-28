@@ -30,6 +30,7 @@ from _agent_tui_harness import (
     type_text,
     wait_until,
 )
+from _platform_checks import assert_private
 from snow_agent import __version__ as snow_agent_version
 from snow_agent.core import model_transport
 from snow_agent.core.agent_input_history import append_input_history
@@ -872,7 +873,7 @@ def test_input_history_persists_per_workspace_across_chats(tmp_path: Path) -> No
     session = FakeTuiSession(first, script)
     asyncio.run(send_two(make_app(tmp_path, {first.id: session}, first, second)))
     history_file = Path(os.environ["SNOW_AGENT_CONFIG_DIR"]) / "input-history.jsonl"
-    assert history_file.stat().st_mode & 0o777 == 0o600
+    assert_private(history_file, 0o600)
 
     # a later chat in the same workspace recalls what was sent before
     app = make_app(tmp_path, {first.id: FakeTuiSession(first, [])}, first, second)

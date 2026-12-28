@@ -16,6 +16,7 @@ import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
+from . import platform_fs as fs
 from .agent_ignore import IgnoreFile
 from .agent_ignore import _parse as _parse_gitignore
 
@@ -67,7 +68,9 @@ def _unsafe_path(root: Path, rel_parts: tuple[str, ...]) -> bool:
     cur = root
     for index, part in enumerate(rel_parts):
         cur = cur / part
-        if cur.is_symlink() or (index < len(rel_parts) - 1 and cur.exists() and not cur.is_dir()):
+        if fs.is_symlink_or_junction(cur) or (
+            index < len(rel_parts) - 1 and cur.exists() and not cur.is_dir()
+        ):
             return True
     return False
 
@@ -88,7 +91,10 @@ def _ignored_files(
         elif _dir_might_match(rules, parts, raw_lines) and not _unsafe_path(origin, parts):
             for directory, dirs, files in os.walk(origin.joinpath(*parts), followlinks=False):
                 cur = Path(directory)
-                dirs[:] = sorted(d for d in dirs if d != ".git" and not (cur / d).is_symlink())
+                dirs[:] = sorted(
+                    d for d in dirs
+                    if os.path.normcase(d) != ".git" and not fs.is_symlink_or_junction(cur / d)
+                )
                 for name in sorted(files):
                     if name != ".git":
                         yield (cur / name).relative_to(origin).parts

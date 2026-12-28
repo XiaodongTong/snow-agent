@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core import agent_adapters, task_locks
+from ..core import platform_proc as pp
 from ..core.task_policy import env_float
 from ..core.task_store import TaskStore
 from ..core.util import group_alive
@@ -83,6 +84,7 @@ class AdoptedAgentProcess(agent_adapters.AgentProcess):
     def __init__(self, pgid: int, stop_sequence: tuple[tuple[int, float], ...]) -> None:
         super().__init__()
         self._pgid = pgid
+        self._started = pp.windows_start_time(pgid) if pp.WINDOWS else None
         self._stop_sequence = stop_sequence
 
     @property
@@ -109,6 +111,9 @@ class AdoptedAgentProcess(agent_adapters.AgentProcess):
         return group_alive(self._pgid)
 
     def stop(self, *, grace_s: float = 10.0) -> None:
+        if pp.WINDOWS:
+            pp.stop_verified_tree(self._pgid, self._started)
+            return
         for sig, wait_s in self._stop_sequence:
             try:
                 os.killpg(self._pgid, sig)

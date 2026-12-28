@@ -151,8 +151,7 @@ def current_branch(workspace: Path) -> str:
         result = subprocess.run(
             ["git", "-C", str(workspace), "symbolic-ref", "--quiet", "HEAD"],
             capture_output=True,
-            text=True,
-            errors="replace",
+            text=True, encoding="utf-8", errors="replace",
             timeout=1,
             check=False,
         )

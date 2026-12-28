@@ -22,6 +22,7 @@ from snow_agent.core import (
     task_stop,
     task_transport,
 )
+from snow_agent.core import platform_proc as pp
 from snow_agent.core.agent_adapters import probe_target
 from snow_agent.core.errors import SnowError
 from snow_agent.core.task_store import TaskStore
@@ -77,6 +78,12 @@ def _task_cards(text: str) -> list[dict]:
 
 def test_socket_path_uses_filesystem_bytes_and_isolates_deployments(monkeypatch) -> None:
     task_id = "t-0123456789abcdef"
+    if os.name == "nt":
+        root = Path.cwd() / ("配" * 50)
+        path = TaskStore(root).socket_path(task_id)
+        assert path == TaskStore(root).task_dir(task_id) / "task.sock"
+        assert path != TaskStore(root / "other").socket_path(task_id)
+        return
     base = Path("/tmp") / ("配" * 20)
     size = len(os.fsencode(TaskStore(base).task_dir(task_id) / "task.sock"))
     short = TaskStore(Path(str(base) + "x" * (103 - size)))
@@ -744,12 +751,11 @@ def test_codex_start_argv_bypasses_sandbox(
 def _spawn_codex_script(code: str):
     from snow_agent.adapters.codex import CodexProcess
 
-    proc = subprocess.Popen(
+    proc = pp.spawn_managed(
         [sys.executable, "-c", code],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        start_new_session=True,
     )
     return CodexProcess(proc, argv_label="codex")
 
@@ -940,12 +946,11 @@ def test_opencode_stop_interrupts_the_native_session_once_the_group_is_gone(
 
     log = tmp_path / "api-log.jsonl"
     monkeypatch.setenv("SNOW_FAKE_OPENCODE_API_LOG", str(log))
-    child = subprocess.Popen(
+    child = pp.spawn_managed(
         [sys.executable, "-c", "import time; time.sleep(60)"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        start_new_session=True,
     )
     try:
         process = opencode.OpenCodeProcess(
@@ -1051,10 +1056,9 @@ def test_stop_task_agents_settles_after_signalling_a_live_group(
     log = tmp_path / "api-log.jsonl"
     monkeypatch.setenv("SNOW_FAKE_OPENCODE_API_LOG", str(log))
     store, task = _task_with_session(snow_config, tmp_path)
-    child = subprocess.Popen(
+    child = pp.spawn_managed(
         [sys.executable, "-c", "import time; time.sleep(60)"],
         stdin=subprocess.DEVNULL,
-        start_new_session=True,
     )
     try:
         attempt = store.create_attempt(task["task_id"], "implement", "round")

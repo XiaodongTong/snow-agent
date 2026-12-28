@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
-import selectors
 import subprocess
 import sys
+import threading
+
+from ..core.platform_proc import resolve_argv
 
 _TAIL_BYTES = 8192
 _FOLDER_ERRORS = (
@@ -64,40 +67,48 @@ def _observe(proc: subprocess.Popen) -> tuple[bool, bytes]:
     started = False
     stderr = diagnostics = b""
     pending = bytearray()
-    with selectors.DefaultSelector() as pipes:
-        pipes.register(proc.stdout, selectors.EVENT_READ)
-        pipes.register(proc.stderr, selectors.EVENT_READ)
-        while pipes.get_map():
-            for key, _ in pipes.select():
-                block = os.read(key.fd, _TAIL_BYTES)
-                if not block:
-                    pipes.unregister(key.fileobj)
-                if key.fileobj is proc.stderr:
-                    stderr = (stderr + block)[-_TAIL_BYTES:]
-                    text = stderr
-                else:
-                    pending.extend(block)
-                    if block and b"\n" not in block and pending.startswith(b"{"):
-                        continue
-                    lines = pending.split(b"\n")
-                    pending = lines.pop() if block else bytearray()
-                    for line in lines:
-                        if not line.strip():
-                            continue
-                        if _is_event(line):
-                            started = True
-                        elif not started:
-                            diagnostics = (diagnostics + line + b"\n")[-_TAIL_BYTES:]
-                    # Never match a partial JSON event containing a user prompt.
-                    text = diagnostics
-                    if not pending.lstrip().startswith(b"{"):
-                        text += pending[-_TAIL_BYTES:]
-                if not started:
-                    text = _normalized(text)
-                    if any(prompt in text for prompt in _TRUST_PROMPTS):
-                        # stdin is closed and --trust was already supplied.
-                        proc.kill()
-                        return False, text
+    pipes = queue.Queue()
+
+    def drain(stream):
+        try:
+            while block := os.read(stream.fileno(), _TAIL_BYTES):
+                pipes.put((stream, block))
+        finally:
+            pipes.put((stream, b""))
+
+    for stream in (proc.stdout, proc.stderr):
+        threading.Thread(target=drain, args=(stream,), daemon=True).start()
+    remaining = 2
+    while remaining:
+        stream, block = pipes.get()
+        if not block:
+            remaining -= 1
+        if stream is proc.stderr:
+            stderr = (stderr + block)[-_TAIL_BYTES:]
+            text = stderr
+        else:
+            pending.extend(block)
+            if block and b"\n" not in block and pending.startswith(b"{"):
+                continue
+            lines = pending.split(b"\n")
+            pending = lines.pop() if block else bytearray()
+            for line in lines:
+                if not line.strip():
+                    continue
+                if _is_event(line):
+                    started = True
+                elif not started:
+                    diagnostics = (diagnostics + line + b"\n")[-_TAIL_BYTES:]
+            # Never match a partial JSON event containing a user prompt.
+            text = diagnostics
+            if not pending.lstrip().startswith(b"{"):
+                text += pending[-_TAIL_BYTES:]
+        if not started:
+            text = _normalized(text)
+            if any(prompt in text for prompt in _TRUST_PROMPTS):
+                # stdin is closed and --trust was already supplied.
+                proc.kill()
+                return False, text
     return started, _normalized(stderr + b"\n" + diagnostics)
 
 
@@ -105,7 +116,9 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     # The supervisor remains the process-group leader across both launches.
     while True:
-        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        with subprocess.Popen(
+            resolve_argv(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        ) as proc:
             started, text = _observe(proc)
             exit_code = proc.wait()
         if not started:

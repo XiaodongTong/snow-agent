@@ -9,10 +9,13 @@ re-pair or delegation guidance instead of probing anything.
 
 from __future__ import annotations
 
+import os
+
 from .config import ConfigStore
 from .errors import SnowError
 from .execution import execute
 from .models import ExecutionRequest
+from .platform_proc import resolve_program
 
 PROBE_TIMEOUT_S = 15.0
 
@@ -94,56 +97,71 @@ def check_command(name: str, *, store: ConfigStore | None = None) -> dict:
         )
     _require_local_command(cmd, data)
 
-    result = execute(
-        ExecutionRequest(
-            host=cmd.host,
-            argv=("/bin/sh", "-c", CHECK_SCRIPT, "snow-check", cmd.bin),
-            cwd=cmd.cwd,
-            timeout=PROBE_TIMEOUT_S,
-        ),
-        capture=True,
-        store=effective_store,
-    )
-
-    verdict = "unknown"
-    resolved: str | None = None
-    error = result.error
-    next_steps: list[str] = []
-
-    if result.execution == "finished":
-        if result.exit_code == 0:
-            verdict = "pass"
-            stripped = (result.stdout or "").strip()
-            first_line = stripped.splitlines()[0] if stripped else ""
-            resolved = first_line if _looks_like_path(first_line) else None
-        else:
-            verdict = "fail"
+    if os.name == "nt":
+        missing = cmd.cwd is not None and not os.path.isdir(cmd.cwd)
+        resolved = None if missing else resolve_program(cmd.bin, cmd.cwd)
+        verdict = "pass" if resolved else "fail"
+        next_steps = []
+        error = None
+        if missing:
+            error = SnowError("cwd_not_found", "Working directory not found.").to_dict()
+            next_steps.append("Fix the configured --cwd; it does not exist on this machine.")
+        elif not resolved:
             error = SnowError(
-                "remote_executable_not_found",
-                "The executable for this command could not be resolved locally.",
-                next_steps=(
-                    "Check the --bin value with 'snow-agent command show'.",
-                    "Register an absolute path if the program is not on the"
-                    " interactive PATH.",
-                    "Run 'snow-agent command check' again after adjusting the"
-                    " configuration.",
-                ),
+                "remote_executable_not_found", "The executable could not be resolved locally.",
+                next_steps=("Check --bin, PATH and PATHEXT.",),
             ).to_dict()
-    elif result.execution == "not_started":
-        verdict = "fail"
-        if (result.error or {}).get("code") == "cwd_not_found":
-            next_steps.append(
-                "Fix the configured --cwd; it does not exist on this machine."
-            )
+    else:
+        result = execute(
+            ExecutionRequest(
+                host=cmd.host,
+                argv=("/bin/sh", "-c", CHECK_SCRIPT, "snow-check", cmd.bin),
+                cwd=cmd.cwd,
+                timeout=PROBE_TIMEOUT_S,
+            ),
+            capture=True,
+            store=effective_store,
+        )
+
+        verdict = "unknown"
+        resolved: str | None = None
+        error = result.error
+        next_steps: list[str] = []
+
+        if result.execution == "finished":
+            if result.exit_code == 0:
+                verdict = "pass"
+                stripped = (result.stdout or "").strip()
+                first_line = stripped.splitlines()[0] if stripped else ""
+                resolved = first_line if _looks_like_path(first_line) else None
+            else:
+                verdict = "fail"
+                error = SnowError(
+                    "remote_executable_not_found",
+                    "The executable for this command could not be resolved locally.",
+                    next_steps=(
+                        "Check the --bin value with 'snow-agent command show'.",
+                        "Register an absolute path if the program is not on the"
+                        " interactive PATH.",
+                        "Run 'snow-agent command check' again after adjusting the"
+                        " configuration.",
+                    ),
+                ).to_dict()
+        elif result.execution == "not_started":
+            verdict = "fail"
+            if (result.error or {}).get("code") == "cwd_not_found":
+                next_steps.append(
+                    "Fix the configured --cwd; it does not exist on this machine."
+                )
+            else:
+                next_steps.append(
+                    "This machine lacks /bin/sh;"
+                    " snow-agent requires a POSIX shell for its execution entry."
+                )
         else:
             next_steps.append(
-                "This machine lacks /bin/sh;"
-                " snow-agent requires a POSIX shell for its execution entry."
+                "The check could not run; inspect the error and retry."
             )
-    else:
-        next_steps.append(
-            "The check could not run; inspect the error and retry."
-        )
 
     return {
         "schema_version": 1,

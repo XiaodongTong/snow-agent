@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -25,6 +24,7 @@ from _agent_tui_harness import (
     type_text,
     wait_until,
 )
+from _platform_checks import probe_pid, shell_command
 from snow_agent.core import agent_loop
 from snow_agent.core.agent_background import (
     BackgroundCommandInfo,
@@ -137,7 +137,7 @@ def _assert_pid_gone(pid: int, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            os.kill(pid, 0)
+            probe_pid(pid)
         except OSError:
             return
         time.sleep(0.05)
@@ -551,7 +551,10 @@ def test_tui_background_handoff_status_strip_bg_modal_and_auto_delivery(
         call_id="c_bg",
         name="Bash",
         arguments={
-            "command": "echo live-line-1; sleep 2.2; echo live-line-2",
+            "command": shell_command(
+                "echo live-line-1; sleep 2.2; echo live-line-2",
+                "echo live-line-1; Start-Sleep -Milliseconds 2200; echo live-line-2",
+            ),
             "timeout": 1,
         },
     )
@@ -619,12 +622,24 @@ def test_tui_bg_modal_stop_key_and_new_session_terminate_background_processes(
     call_1 = AdapterToolCall(
         call_id="c1",
         name="Bash",
-        arguments={"command": "echo $$ > p1.pid; sleep 30", "timeout": 1},
+        arguments={
+            "command": shell_command(
+                "echo $$ > p1.pid; sleep 30",
+                "Set-Content -Encoding ascii p1.pid $PID; sleep 30",
+            ),
+            "timeout": 1,
+        },
     )
     call_2 = AdapterToolCall(
         call_id="c2",
         name="Bash",
-        arguments={"command": "echo $$ > p2.pid; sleep 30", "timeout": 1},
+        arguments={
+            "command": shell_command(
+                "echo $$ > p2.pid; sleep 30",
+                "Set-Content -Encoding ascii p2.pid $PID; sleep 30",
+            ),
+            "timeout": 1,
+        },
     )
     app, _adapter, tools = _make_real_tui_app(
         tmp_path,
@@ -690,7 +705,13 @@ def test_tui_bg_subcommands_list_show_and_stop(
     call_bg = AdapterToolCall(
         call_id="c1",
         name="Bash",
-        arguments={"command": "echo $$ > sub.pid; echo hello-sub; sleep 30", "timeout": 1},
+        arguments={
+            "command": shell_command(
+                "echo $$ > sub.pid; echo hello-sub; sleep 30",
+                "Set-Content -Encoding ascii sub.pid $PID; echo hello-sub; sleep 30",
+            ),
+            "timeout": 1,
+        },
     )
     app, _adapter, tools = _make_real_tui_app(
         tmp_path,
@@ -738,7 +759,13 @@ def test_tui_goal_paused_holds_background_notifications_until_resumed(
     call_bg = AdapterToolCall(
         call_id="c_gbg",
         name="Bash",
-        arguments={"command": "sleep 1.6; echo goal-bg-done > marker.txt", "timeout": 1},
+        arguments={
+            "command": shell_command(
+                "sleep 1.6; echo goal-bg-done > marker.txt",
+                "Start-Sleep -Milliseconds 1600; Set-Content -Encoding ascii marker.txt goal-bg-done",
+            ),
+            "timeout": 1,
+        },
     )
     app, adapter, tools = _make_real_tui_app(
         tmp_path,

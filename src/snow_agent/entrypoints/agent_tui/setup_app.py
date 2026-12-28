@@ -7,7 +7,6 @@ starts. It mounts the same ``ProviderSetupFlow`` as the in-chat modal in
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -24,7 +23,7 @@ from .provider_setup import (
     _default_provider_saver,
 )
 from .setup_screen import _setup_flow_css
-from .terminal import EofAwareLinuxDriver
+from .terminal import build_fullscreen_driver_class
 
 
 class ProviderSetupApp(App[None]):
@@ -40,9 +39,7 @@ class ProviderSetupApp(App[None]):
 
     def get_driver_class(self) -> type:
         # Same end-of-input exit and IME/Kitty handling as the chat screen.
-        if sys.platform == "win32":
-            return super().get_driver_class()
-        return EofAwareLinuxDriver
+        return build_fullscreen_driver_class()
 
     CSS = _setup_flow_css("ProviderSetupApp")
 

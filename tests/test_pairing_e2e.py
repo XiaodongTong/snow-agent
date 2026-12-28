@@ -103,6 +103,10 @@ def _ensure_daemon_stopped(device: Device) -> None:
         pid = int(json.loads(pid_file.read_text())["pid"])
     except (OSError, ValueError, KeyError, TypeError):
         return
+    if os.name == "nt":
+        from snow_agent.core.platform_proc import stop_verified_tree
+        stop_verified_tree(pid, json.loads(pid_file.read_bytes()).get("started_at"))
+        return
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

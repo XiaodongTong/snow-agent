@@ -58,6 +58,8 @@ class Adapter:
             )
             return
         if self.mode == "kill":
+            if os.name == "nt":
+                os._exit(9)
             os.kill(os.getpid(), signal.SIGKILL)
         if self.mode == "cancel":
             self.entered.set()
@@ -125,7 +127,9 @@ async def _run(root, mode, sid=None):
 
 def _partial(root):
     (path,) = (root / "config/sessions").glob("partial-*.jsonl")
-    assert path.stat().st_mode & 0o777 == 0o600
+    from _platform_checks import assert_private
+
+    assert_private(path, 0o600)
     raw = path.read_text()
     assert KEY not in raw
     rows = [json.loads(line) for line in raw.splitlines()]
@@ -163,7 +167,7 @@ def test_sigkill_during_request_and_subsequent_commit(workspace, resume):
         capture_output=True,
         cwd=Path(__file__).resolve().parents[1],
     )
-    assert proc.returncode == -signal.SIGKILL, proc.stderr
+    assert proc.returncode == (9 if os.name == "nt" else -signal.SIGKILL), proc.stderr
     path, rows = _partial(workspace)
     assert rows[-1]["event"] == "request" and rows[-1]["request_no"] == 3
     assert rows[0]["turn_no"] == 1 + int(resume)

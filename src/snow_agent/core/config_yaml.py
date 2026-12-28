@@ -1,21 +1,27 @@
 """Locking and atomic private writes for user YAML configuration."""
 
-import fcntl
 import os
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import platform_fs as fs
+from .platform_locks import (
+    lock_fd,
+    open_lock,
+    unlock_fd,
+)
+
 
 @contextmanager
 def locked_yaml(path: Path, lock_name: str):
     """Serialise configuration writes across processes with flock."""
-    fd = os.open(path.parent / lock_name, os.O_CREAT | os.O_RDWR, 0o600)
+    fd = open_lock(path.parent / lock_name)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        lock_fd(fd)
         yield
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        unlock_fd(fd)
         os.close(fd)
 
 
@@ -26,13 +32,9 @@ def atomic_write_yaml(path: Path, text: str) -> None:
             handle.write(text.encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_name, 0o600)
+        fs.chmod_private(tmp_name, 0o600)
         os.replace(tmp_name, path)
-        dir_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        fs.sync_directory(path.parent)
     except BaseException:
         try:
             os.unlink(tmp_name)

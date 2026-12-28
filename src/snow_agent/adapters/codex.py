@@ -24,12 +24,12 @@ from __future__ import annotations
 import json
 import os
 import re
-import signal
 import subprocess
 import time
 from threading import Lock, Thread
 from typing import Any
 
+from ..core import platform_proc as pp
 from ..core.agent_adapters import (
     AgentProcess,
     AgentStartSpec,
@@ -273,8 +273,8 @@ class CodexProcess(AgentProcess):
         pid = self.pid
         if pid:
             try:
-                if os.getpgid(pid) == pid:
-                    os.killpg(pid, signal.SIGKILL)
+                if pp.WINDOWS or os.getpgid(pid) == pid:
+                    pp.signal_group(self._proc, pp.STOP_KILL)
             except (ProcessLookupError, PermissionError, OSError):
                 pass
         try:
@@ -415,7 +415,7 @@ class CodexProcess(AgentProcess):
         if pgid is None:
             return False
         try:
-            os.killpg(pgid, 0)
+            pp.signal_group(self._proc, 0)
         except ProcessLookupError:
             return False
         except PermissionError:
@@ -427,12 +427,12 @@ class CodexProcess(AgentProcess):
         pgid = self.pgid
         if pgid is None:
             return
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+        for sig in (pp.STOP_TERM, pp.STOP_KILL):
             try:
-                os.killpg(pgid, sig)
+                pp.signal_group(self._proc, sig)
             except (ProcessLookupError, PermissionError):
                 break
-            deadline = time.monotonic() + (grace_s if sig == signal.SIGTERM else 5)
+            deadline = time.monotonic() + (grace_s if sig == pp.STOP_TERM else 5)
             while time.monotonic() < deadline:
                 if self._proc.poll() is not None and not self.group_alive():
                     self.exit_code = self._proc.returncode
@@ -469,13 +469,12 @@ class CodexAdapter:
     def _spawn(self, argv: list[str], spec: AgentStartSpec) -> CodexProcess:
         env = {**os.environ, **spec.env}
         try:
-            proc = subprocess.Popen(
+            proc = pp.spawn_managed(
                 argv,
                 cwd=str(spec.cwd),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                start_new_session=True,
                 env=env,
             )
         except OSError as err:

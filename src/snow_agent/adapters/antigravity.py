@@ -20,8 +20,7 @@ operator, since a version floor cannot speak for newer releases either.
 
 from __future__ import annotations
 
-import signal
-
+from ..core import platform_proc as pp
 from ..core.agent_adapters import (
     AgentStartSpec,
     ProbeResult,
@@ -35,7 +34,7 @@ from ..core.model_selection import ModelSelection
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "antigravity"
-STOP_SEQUENCE = ((signal.SIGINT, 10.0), (signal.SIGTERM, 5.0), (signal.SIGKILL, 5.0))
+STOP_SEQUENCE = ((pp.STOP_INT, 10.0), (pp.STOP_TERM, 5.0), (pp.STOP_KILL, 5.0))
 _BASE_ARGV = ("--dangerously-skip-permissions", "--output-format", "stream-json")
 _EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 

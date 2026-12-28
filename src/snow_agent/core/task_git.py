@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import SnowError
+from .platform_fs import is_symlink_or_junction
 from .task_store import TaskStore
 
 _GIT_TIMEOUT_S = 60.0
@@ -45,7 +46,7 @@ def run_git(repo: Path, *args: str, env_extra: dict[str, str] | None = None) -> 
         proc = subprocess.run(
             ["git", "-C", str(repo), *args],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=_GIT_TIMEOUT_S,
             env=env,
         )
@@ -77,7 +78,7 @@ def is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
         proc = subprocess.run(
             ["git", "-C", str(repo), "merge-base", "--is-ancestor", ancestor, descendant],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=_GIT_TIMEOUT_S,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
@@ -191,11 +192,11 @@ def _scan_worktrees(root: Path) -> list[Path]:
                 continue
             children: list[Path] = []
             for entry in entries:
-                if entry.is_symlink() or entry.name == ".git":
+                if not entry.is_dir(follow_symlinks=False) or os.path.normcase(entry.name) == ".git":
                     continue
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
-                children.append(Path(entry.path))
+                child = Path(entry.path)
+                if not is_symlink_or_junction(child):
+                    children.append(child)
             skipped = _check_ignore(owner, children) if owner is not None else set()
             for child in children:
                 if child.resolve() in skipped:
@@ -282,7 +283,7 @@ def named_branch(repo: Path) -> str | None:
         proc = subprocess.run(
             ["git", "-C", str(repo), "symbolic-ref", "--quiet", "HEAD"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=_GIT_TIMEOUT_S,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
@@ -515,7 +516,7 @@ def check_pending_commit(
         ancestor = subprocess.run(
             ["git", "-C", str(repo_path), "merge-base", "--is-ancestor", baseline_head, head],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=_GIT_TIMEOUT_S,
         )
         if ancestor.returncode != 0:

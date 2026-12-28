@@ -26,6 +26,7 @@ def test_probe_with_provider_beside_cjs(
     state.mkdir(parents=True)
     (state / "credentials.json").write_text("{}", encoding="utf-8")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("ZCODE_DATA_BASE_DIR", str(home))
     assert probe_target("zcode").available
 
 
@@ -39,6 +40,7 @@ def test_rounds_run_with_official_app_version_env(
     state.mkdir(parents=True)
     (state / "credentials.json").write_text("{}", encoding="utf-8")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("ZCODE_DATA_BASE_DIR", str(home))
     env_dump = tmp_path / "env-dump.txt"
     monkeypatch.setenv("SNOW_FAKE_ZCODE_ENV_DUMP", str(env_dump))
     probe = probe_target("zcode")

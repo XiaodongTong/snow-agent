@@ -21,7 +21,6 @@ once and whole before the banner reopens at the top.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
@@ -30,7 +29,6 @@ import shutil
 import struct
 import subprocess
 import sys
-import termios
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -38,6 +36,10 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+
+if os.name == "posix":
+    import fcntl
+    import termios
 from rich.cells import cell_len
 
 from snow_agent.core.agent_session_store import SessionStore

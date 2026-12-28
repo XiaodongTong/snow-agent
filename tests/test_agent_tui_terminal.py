@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import io
 import os
-import pty
 import signal
 import sys
 import threading
@@ -19,7 +18,6 @@ from rich.segment import Segment
 from rich.style import Style
 from textual import events
 from textual._compositor import InlineUpdate
-from textual.drivers.linux_inline_driver import LinuxInlineDriver
 from textual.geometry import Offset
 from textual.strip import Strip
 from textual.widgets import TextArea
@@ -48,8 +46,6 @@ from snow_agent.entrypoints.agent_tui.inline_resize import (
 )
 from snow_agent.entrypoints.agent_tui.terminal import (
     _RESIZE_DEBOUNCE_SECONDS,
-    EofAwareLinuxDriver,
-    EofAwareLinuxInlineDriver,
     ImeAwareXTermParser,
     _apple_terminal_shift_reader,
     _DeadTerminalQuiet,
@@ -57,6 +53,18 @@ from snow_agent.entrypoints.agent_tui.terminal import (
     _filter_ime_burst_events,
     _run_eof_aware_input_thread,
 )
+
+if os.name == "posix":
+    import pty
+
+    from textual.drivers.linux_inline_driver import LinuxInlineDriver
+
+    from snow_agent.entrypoints.agent_tui.terminal import (
+        EofAwareLinuxDriver,
+        EofAwareLinuxInlineDriver,
+    )
+
+_posix = pytest.mark.skipif(os.name != "posix", reason="POSIX terminal driver and PTY")
 
 
 def test_launch_non_tty_returns_1_with_error(capsys) -> None:
@@ -94,6 +102,7 @@ def _typed(state: Any) -> bytes:
     return b"".join(arg for _, _, arg in state.typed)
 
 
+@_posix
 def test_follow_exit_cwd_types_cd_for_the_shell(typed_terminal, capsys) -> None:
     import termios
 
@@ -115,6 +124,7 @@ def test_follow_exit_cwd_types_cd_for_the_shell(typed_terminal, capsys) -> None:
     assert capsys.readouterr().out == ""
 
 
+@_posix
 def test_follow_exit_cwd_prints_cd_when_the_terminal_refuses_input(
     typed_terminal, capsys
 ) -> None:
@@ -133,6 +143,7 @@ def test_follow_exit_cwd_prints_cd_when_the_terminal_refuses_input(
     assert termios.tcgetattr(slave)[3] & termios.ECHO
 
 
+@_posix
 def test_launch_types_the_chat_workspace_after_the_app_closes(
     typed_terminal, tmp_path, monkeypatch
 ) -> None:
@@ -349,6 +360,7 @@ def test_shift_state_only_in_local_apple_terminal(monkeypatch) -> None:
     assert _apple_terminal_shift_reader() is None
 
 
+@_posix
 def test_inline_driver_eof_exits_promptly_after_ime_burst_and_enter(monkeypatch) -> None:
     """The shared inline input loop: burst-filtered Enter, standalone Enter,
     then a closed pty master ends the loop (no 100% CPU spin)."""
@@ -404,6 +416,7 @@ def test_inline_driver_eof_exits_promptly_after_ime_burst_and_enter(monkeypatch)
     os.close(slave)
 
 
+@_posix
 def test_inline_driver_writes_to_stdout_and_keeps_upstream_sequences() -> None:
     """Inline output shares stdout with the transcript; upstream start/write
     paths keep Kitty flag 1 and no alternate screen while replacing SIGWINCH."""
@@ -442,6 +455,7 @@ def test_inline_driver_writes_to_stdout_and_keeps_upstream_sequences() -> None:
     assert buffer.getvalue() == "plain text"
 
 
+@_posix
 def test_drivers_raise_modify_other_keys_with_kitty_and_reset_on_stop(
     monkeypatch,
 ) -> None:
@@ -492,6 +506,7 @@ def test_drivers_raise_modify_other_keys_with_kitty_and_reset_on_stop(
     asyncio.run(scenario())
 
 
+@_posix
 def test_inline_driver_start_application_mode_delegates_and_replaces_sigwinch(
     monkeypatch,
 ) -> None:
@@ -521,6 +536,7 @@ def test_inline_driver_start_application_mode_delegates_and_replaces_sigwinch(
     asyncio.run(scenario())
 
 
+@_posix
 def test_inline_driver_sigwinch_debounces_and_queries_cursor_row() -> None:
     class StubApp:
         def __init__(self) -> None:

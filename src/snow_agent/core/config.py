@@ -17,7 +17,6 @@ re-pair when used.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
@@ -29,7 +28,13 @@ from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
+from . import platform_fs as fs
 from .errors import SnowError
+from .platform_locks import (
+    lock_fd,
+    open_lock,
+    unlock_fd,
+)
 
 SCHEMA_VERSION = 2
 CONFIG_FILENAME = "config.json"
@@ -67,7 +72,7 @@ def ensure_state_layout(base_dir: str | Path) -> None:
     """Create the state directory (owner-only) without touching any file."""
     directory = Path(base_dir)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(directory, 0o700)
+    fs.chmod_private(directory, 0o700)
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -179,12 +184,12 @@ def validate_bin(value: str) -> None:
 
 
 def validate_cwd(value: str) -> None:
-    if not value or not value.startswith("/") or _CONTROL_RE.search(value):
+    if not value or not Path(value).is_absolute() or _CONTROL_RE.search(value):
         raise SnowError(
             "invalid_cwd",
             f"Invalid working directory {value!r}.",
             next_steps=(
-                "--cwd must be an absolute path on the target host, e.g. /Users/example/workspace.",
+                "--cwd must be an absolute path on the target host.",
             ),
         )
 
@@ -208,12 +213,12 @@ class ConfigStore:
     @contextmanager
     def _locked(self):
         self.ensure_layout()
-        fd = os.open(self.base_dir / LOCK_FILENAME, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = open_lock(self.base_dir / LOCK_FILENAME)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            lock_fd(fd)
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            unlock_fd(fd)
             os.close(fd)
 
     @staticmethod
@@ -250,13 +255,9 @@ class ConfigStore:
                 handle.write(payload.encode("utf-8"))
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.chmod(tmp_name, 0o600)
+            fs.chmod_private(tmp_name, 0o600)
             os.replace(tmp_name, self.config_path)
-            dir_fd = os.open(self.base_dir, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            fs.sync_directory(self.base_dir)
         except BaseException:
             try:
                 os.unlink(tmp_name)

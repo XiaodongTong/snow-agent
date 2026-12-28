@@ -4,8 +4,8 @@ Implements the ``Bash`` workspace tool as one :class:`BashTool` instance
 bound to a workspace root. The tool runs one command with the workspace (or
 the ``workdir`` the call names) as cwd in its own process group
 (``start_new_session=True``), non-interactively (``stdin`` is DEVNULL) with
-the inherited environment, via ``/bin/bash -c``
-(or ``sh`` from ``PATH`` when bash is missing). stdout and stderr are
+the inherited environment. POSIX runs Bash or sh. Windows runs PowerShell
+in a Job Object and uses PeekNamedPipe to check for output. stdout and stderr are
 drained concurrently by reader threads over ``os.dup`` copies of the raw
 fds with ``select`` and a stop flag, so no output volume on either stream
 can deadlock the call; each reader owns only its duplicate descriptor, the
@@ -72,7 +72,6 @@ import copy
 import os
 import select
 import shutil
-import signal
 import stat
 import subprocess
 import threading
@@ -82,6 +81,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import platform_proc as pp
 from .agent_background import (
     MAX_BASH_HARD_TIMEOUT_SECONDS as MAX_BASH_HARD_TIMEOUT_SECONDS,
 )
@@ -136,11 +136,16 @@ _PROCESS_GROUP_HELP = (
     " outside Snow's process group and must be managed separately."
 )
 
+if pp.WINDOWS:
+    _PROCESS_GROUP_HELP = " " + pp.POWERSHELL_HINT + " Snow cleans up the entire process tree."
+
 BASH_SCHEMA: dict[str, Any] = {
     "type": "function",
     "name": "Bash",
     "description": (
-        "Run a non-interactive shell command (/bin/bash -c or sh) with inherited"
+        ("Run a non-interactive PowerShell command with inherited" if pp.WINDOWS else
+         "Run a non-interactive shell command (/bin/bash -c or sh) with inherited")
+        +
         " environment and closed stdin. Returns stdout, stderr and exit code"
         " (negative for signals). Large outputs keep the head and tail."
         " Commands still running at timeout continue in the background."
@@ -298,11 +303,16 @@ class _StreamBuffer:
             head_bytes = bytes(self._head)
             tail_bytes = b"".join(self._tail)
             dropped = max(self.total - len(head_bytes) - self._tail_len, 0)
+
+        def decode(data: bytes) -> str:
+            text = data.decode("utf-8", errors="replace")
+            return text.replace("\r\n", "\n") if pp.WINDOWS else text
+
         if dropped != 0:
-            head = head_bytes.decode("utf-8", errors="replace")
-            tail = tail_bytes.decode("utf-8", errors="replace")
+            head = decode(head_bytes)
+            tail = decode(tail_bytes)
             return head, tail, dropped
-        text = (head_bytes + tail_bytes).decode("utf-8", errors="replace")
+        text = decode(head_bytes + tail_bytes)
         used = 0
         for index, char in enumerate(text):
             width = len(char.encode("utf-8"))
@@ -356,10 +366,15 @@ def _drain(fd: int, buffer: _StreamBuffer, stop: threading.Event) -> None:
     """
     try:
         while not stop.is_set():
-            ready, _, _ = select.select([fd], [], [], _POLL_SECONDS)
-            if not ready:
+            size = _CHUNK_BYTES
+            if pp.WINDOWS:
+                size = min(size, pp.pipe_available(fd))
+                if not size:
+                    stop.wait(_POLL_SECONDS)
+                    continue
+            elif not select.select([fd], [], [], _POLL_SECONDS)[0]:
                 continue
-            chunk = os.read(fd, _CHUNK_BYTES)
+            chunk = os.read(fd, size)
             if not chunk:
                 return
             buffer.append(chunk)
@@ -537,7 +552,7 @@ class BashTool:
     def _terminate_group(self, proc: subprocess.Popen[bytes]) -> None:
         """SIGTERM the whole process group (the command and its children)."""
         with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGTERM)
+            pp.signal_group(proc, pp.STOP_TERM)
 
     def _escalate(self, proc: subprocess.Popen[bytes]) -> None:
         """SIGKILL the group after the short grace; reap the direct child."""
@@ -545,21 +560,21 @@ class BashTool:
             proc.wait(timeout=_INTERRUPT_GRACE_SECONDS)
         except subprocess.TimeoutExpired:
             with contextlib.suppress(OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
+                pp.signal_group(proc, pp.STOP_KILL)
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             proc.wait(timeout=_TERM_GRACE_SECONDS)
 
     def _terminate_survivors(self, proc: subprocess.Popen[bytes]) -> str | None:
         """Report only signals actually sent and distinguish unconfirmed cleanup."""
         try:
-            os.killpg(proc.pid, 0)
+            pp.signal_group(proc, 0)
         except OSError:
             return None
         sent: list[str] = []
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+        for sig in (pp.STOP_TERM, pp.STOP_KILL):
             with contextlib.suppress(OSError):
-                os.killpg(proc.pid, sig)
-                sent.append(sig.name)
+                pp.signal_group(proc, sig)
+                sent.append("TerminateJobObject" if pp.WINDOWS else sig.name)
             signals = f" ({', then '.join(sent)})" if sent else ""
             unconfirmed = (
                 "Snow could not confirm termination of the shell's remaining"
@@ -567,7 +582,7 @@ class BashTool:
             )
             for remaining in reversed(range(20)):
                 try:
-                    os.killpg(proc.pid, 0)
+                    pp.signal_group(proc, 0)
                 except ProcessLookupError:
                     if not sent:  # The group disappeared before we could signal it.
                         return None
@@ -664,7 +679,9 @@ class BashTool:
         return target
 
     def _shell_argv(self, command: str) -> list[str]:
-        """``/bin/bash -c`` when available, else ``sh`` from ``PATH``."""
+        """Select PowerShell on Windows and Bash or sh on POSIX."""
+        if pp.WINDOWS:
+            return pp.powershell_argv(command)
         bash = "/bin/bash"
         if os.path.isfile(bash) and os.access(bash, os.X_OK):
             return [bash, "-c", command]
@@ -679,17 +696,16 @@ class BashTool:
         self, command: str, timeout: int, cwd: Path | None = None, *,
         background_timeout: int | None = None,
     ) -> dict[str, Any]:
-        argv = self._shell_argv(command)
         started_at = time.monotonic()
         try:
-            proc = subprocess.Popen(
+            argv = self._shell_argv(command)
+            proc = pp.spawn_managed(
                 argv,
                 cwd=str(self._root if cwd is None else cwd),
                 env=self._subprocess_env(),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                start_new_session=True,  # the command leads its own process group
             )
         except OSError as err:
             raise _ShellFailure("io_error", "Cannot start the command process.") from err
@@ -904,7 +920,7 @@ class BashTool:
             proc.wait(timeout=_TERM_GRACE_SECONDS)
         except subprocess.TimeoutExpired:
             with contextlib.suppress(OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
+                pp.signal_group(proc, pp.STOP_KILL)
         proc.wait()
 
     def _wait_or_timeout(self, proc: subprocess.Popen[bytes], timeout: int) -> bool:
@@ -957,7 +973,13 @@ class BashTool:
                 " marked in the text."
             )
         if include_exit and timed_out:
-            if hard_limit:
+            if pp.WINDOWS:
+                limit = (
+                    f"{_format_hard_cap(timeout)} hard runtime limit" if hard_limit
+                    else f"{timeout}s timeout"
+                )
+                notes.append(f"The command exceeded the {limit}. Snow terminated its Windows job.")
+            elif hard_limit:
                 notes.append(
                     f"The command exceeded the {_format_hard_cap(timeout)} hard"
                     " runtime limit and the process group was terminated"

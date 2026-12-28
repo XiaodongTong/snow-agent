@@ -30,7 +30,7 @@ class GitWorktree:
         """The paths ``git status`` lists; ``None`` when git could not answer for all of them."""
         groups: dict[str, list[str]] = {}
         for path in paths:
-            if path.startswith("/") or ".." in path.split("/"):
+            if os.path.isabs(path) or ".." in path.split("/"):
                 continue  # Outside the workspace: no repository here lists it.
             groups.setdefault(self._owner(posixpath.dirname(path)), []).append(path)
         found: set[str] = set()

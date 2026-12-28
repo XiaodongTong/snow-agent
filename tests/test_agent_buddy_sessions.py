@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import replace
 
+from _platform_checks import assert_private
 from snow_agent.core import agent_loop
 from snow_agent.core.agent_buddies import default_buddy
 from snow_agent.core.agent_runtime import INTERACTIVE_CAPABILITIES, AgentRuntime, RuntimeSpec
@@ -338,7 +339,7 @@ def test_migrate_existing_chat_to_buddy_schema_with_backup(tmp_path, monkeypatch
         try:
             await _ask(rt, default_buddy(), "new-question")
             (backup,) = store.db_path.parent.glob("*.v3-backup-*")
-            assert backup.stat().st_mode & 0o777 == 0o600
+            assert_private(backup, 0o600)
             with sqlite3.connect(backup) as conn:
                 assert conn.execute("SELECT turn_count FROM sessions").fetchone() == (1,)
             preview = rt.preview_buddy(rt.list_buddy_sessions()[0]["session_id"])
@@ -384,8 +385,8 @@ def test_buddy_jsonl_index_tail_repair_corruption_and_delete(tmp_path, monkeypat
             buddy_id = thread["session_id"]
             buddy_path = store.base_dir / "sessions" / f"{buddy_id}.jsonl"
             assert buddy_path.is_file()
-            assert buddy_path.stat().st_mode & 0o777 == 0o600
-            assert buddy_path.parent.stat().st_mode & 0o777 == 0o700
+            assert_private(buddy_path, 0o600)
+            assert_private(buddy_path.parent, 0o700)
 
             turns = read_buddy_turns(store, parent, "mentor")
             assert len(turns) == 1 and len(turns[0].messages) == 4

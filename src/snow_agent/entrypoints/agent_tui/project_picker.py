@@ -217,14 +217,17 @@ class ProjectPickerScreen(InlineCardScreen):
         self.run_worker(self._load(refresh))
 
     def _spin(self) -> None:
-        if not self._loading or not self.is_mounted:
+        if not self._loading or not self._alive():
             return
         frame = SPINNER_FRAMES[self._frame % len(SPINNER_FRAMES)]
         self._frame += 1
         self.query_one("#project-status", Static).update(f"{frame} Loading projects…")
 
     def _alive(self) -> bool:
-        return self.is_mounted and not self._cancelled.is_set()
+        return (
+            self.is_mounted and not self._cancelled.is_set()
+            and bool(self.query(PickerList))
+        )
 
     async def _load(self, refresh: bool) -> None:
         timer = self.set_interval(STATUS_TICK_SECONDS, self._spin)

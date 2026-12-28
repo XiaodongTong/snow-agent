@@ -15,7 +15,6 @@ pairing store never names the caller's local alias and vice versa.
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import html
 import json
@@ -31,12 +30,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import platform_fs as fs
 from .config import (
     resolve_config_dir,
     validate_host_name,
     validate_pairing_address,  # re-exported: pairing call sites validate here
 )
 from .errors import SnowError
+from .platform_locks import (
+    lock_fd,
+    open_lock,
+    unlock_fd,
+)
 
 SCHEMA_VERSION = 1
 PAIRINGS_FILENAME = "pairings.json"
@@ -141,17 +146,17 @@ class PairingStore:
 
     def _ensure_layout(self) -> None:
         self.base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(self.base_dir, 0o700)
+        fs.chmod_private(self.base_dir, 0o700)
 
     @contextmanager
     def _locked(self):
         self._ensure_layout()
-        fd = os.open(self.base_dir / LOCK_FILENAME, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = open_lock(self.base_dir / LOCK_FILENAME)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            lock_fd(fd)
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            unlock_fd(fd)
             os.close(fd)
 
     def _read_unlocked(self) -> list[PairingRecord]:
@@ -205,7 +210,7 @@ class PairingStore:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp, 0o600)
+        fs.chmod_private(tmp, 0o600)
         os.replace(tmp, self.pairings_path)
 
     def list_pairings(self) -> list[dict[str, str]]:

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 
 from . import logutil, util
+from . import platform_proc as pp
 from .errors import SnowError
 from .models import (
     CapturedStream,
@@ -45,7 +47,8 @@ class LocalExecutor:
                     ),
                 )
             stdin = request.stdin if request.stdin is not None else b""
-            proc = subprocess.Popen(
+            spawn = pp.spawn_managed if pp.WINDOWS else subprocess.Popen
+            proc = spawn(
                 list(request.argv),
                 cwd=request.cwd,
                 stdin=subprocess.PIPE,
@@ -102,7 +105,10 @@ class LocalExecutor:
         stop_reason: str | None = None
         out = err = b""
         try:
-            out, err = proc.communicate(input=stdin, timeout=request.timeout)
+            if pp.WINDOWS:
+                out, err = self._communicate_windows(proc, stdin, request.timeout)
+            else:
+                out, err = proc.communicate(input=stdin, timeout=request.timeout)
         except subprocess.TimeoutExpired:
             stop_reason = "timeout"
         except KeyboardInterrupt:
@@ -115,7 +121,10 @@ class LocalExecutor:
             # Keep whatever output was already captured and drain under a
             # deadline; killed writers mean completeness cannot be claimed
             # unless the drain reaches a clean EOF within the bound.
-            proc.kill()
+            if pp.WINDOWS:
+                proc.snow_group.kill()
+            else:
+                proc.kill()
             out, err, drained_complete = self._drain_after_kill(proc)
             out_stream = CapturedStream.decoded(out)
             err_stream = CapturedStream.decoded(err)
@@ -151,6 +160,19 @@ class LocalExecutor:
             stderr_raw=err or b"",
         )
         return self._done(request, result)
+
+    @staticmethod
+    def _communicate_windows(proc, stdin, timeout):
+        # Keep Windows reader thread joins interruptible, and send stdin once.
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            remaining = 0.1 if deadline is None else deadline - time.monotonic()
+            try:
+                return proc.communicate(input=stdin, timeout=max(0, min(0.1, remaining)))
+            except subprocess.TimeoutExpired:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise
+                stdin = None
 
     @staticmethod
     def _drain_after_kill(proc: subprocess.Popen) -> tuple[bytes, bytes, bool]:

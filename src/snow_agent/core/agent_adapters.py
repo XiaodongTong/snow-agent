@@ -16,6 +16,7 @@ from pathlib import Path
 from queue import Queue
 from typing import Any
 
+from . import platform_proc as pp
 from .delegation_targets import GROK_BUILD_NAMES
 from .errors import SnowError
 from .model_selection import ModelSelection
@@ -123,9 +124,9 @@ def probe_binary(program: str) -> tuple[str | None, str | None]:
 
 def run_probe(argv: list[str], *, timeout_s: float = 30.0) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        argv,
+        pp.resolve_argv(argv),
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8", errors="replace",
         timeout=timeout_s,
         env={**os.environ, "LC_ALL": "C"},
     )
@@ -229,9 +230,8 @@ def stop_sequence(agent: str) -> tuple[tuple[int, float], ...]:
     the way its product expects.
     """
     validate_agent_name(agent)
-    import signal as _signal
 
-    default = ((_signal.SIGTERM, 10.0), (_signal.SIGKILL, 5.0))
+    default = ((pp.STOP_TERM, 10.0), (pp.STOP_KILL, 5.0))
     return getattr(_adapter_module(agent), "STOP_SEQUENCE", default)
 
 

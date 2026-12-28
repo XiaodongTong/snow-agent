@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -31,7 +32,11 @@ def store(snow_config: Path) -> JobStore:
 
 
 def _register_command(name: str = "echo-cmd") -> None:
-    ConfigStore().add_command(name, "local", "/bin/echo", None)
+    ConfigStore().add_command(name, "local", "hostname" if os.name == "nt" else "/bin/echo", None)
+
+
+def _collect(text: str) -> list[str]:
+    return [sys.executable, "-c", "import sys; print(sys.argv[1])", text]
 
 
 def _spec(
@@ -55,7 +60,7 @@ def _spec(
     }
 
 
-ECHO_COLLECTOR = {"kind": "exec", "argv": ["/bin/echo", "hi"], "timeout_s": 20}
+ECHO_COLLECTOR = {"kind": "exec", "argv": _collect("hi"), "timeout_s": 20}
 ECHO_ACTION = {"kind": "command", "name": "echo-cmd"}
 
 
@@ -208,12 +213,15 @@ def test_job_run_now_exec_collector_and_json_path_action(
     _register_command()
     # The collector exits 0 with JSON; the json_path filter matches; the
     # command action receives the collector stdout on stdin.
-    job = job_add(store, _spec(
-        "matched",
-        collector={"kind": "exec", "argv": ["/bin/echo", '{"unread": 7}'], "timeout_s": 20},
-        filter_spec={"mode": "json_path", "path": "unread", "op": "gt", "value": 3},
-        action={"kind": "command", "name": "echo-cmd"},
-    ))
+    job = job_add(
+        store,
+        _spec(
+            "matched",
+            collector={"kind": "exec", "argv": _collect('{"unread": 7}'), "timeout_s": 20},
+            filter_spec={"mode": "json_path", "path": "unread", "op": "gt", "value": 3},
+            action={"kind": "command", "name": "echo-cmd"},
+        ),
+    )
     assert job["name"] == "matched"
     code = run_cli(["job", "run-now", "matched", "--json"])
     assert code == 0
@@ -226,12 +234,15 @@ def test_job_run_now_exec_collector_and_json_path_action(
     assert run_row["action_result"]["exit_code"] == 0
 
     # A filter non-match records 'filtered' and never runs the action.
-    job_add(store, _spec(
-        "quiet",
-        collector={"kind": "exec", "argv": ["/bin/echo", '{"unread": 0}'], "timeout_s": 20},
-        filter_spec={"mode": "json_path", "path": "unread", "op": "gt", "value": 3},
-        action={"kind": "command", "name": "echo-cmd"},
-    ))
+    job_add(
+        store,
+        _spec(
+            "quiet",
+            collector={"kind": "exec", "argv": _collect('{"unread": 0}'), "timeout_s": 20},
+            filter_spec={"mode": "json_path", "path": "unread", "op": "gt", "value": 3},
+            action={"kind": "command", "name": "echo-cmd"},
+        ),
+    )
     code = run_cli(["job", "run-now", "quiet", "--json"])
     assert code == 0
     run_row = json.loads(capsys.readouterr().out)["run"]
@@ -300,17 +311,20 @@ def test_job_delegate_action_lands_in_task_fifo(
     _register_command()
     workspace = snow_config.parent / "ws"
     workspace.mkdir(exist_ok=True)
-    job_add(store, _spec(
-        "delegating",
-        collector={"kind": "exec", "argv": ["/bin/echo", "collector output"], "timeout_s": 20},
-        action={
-            "kind": "delegate",
-            "agent": agent,
-            "cwd": str(workspace),
-            "task_template": "handle {{collector_stdout}}",
-            "title": "job run",
-        },
-    ))
+    job_add(
+        store,
+        _spec(
+            "delegating",
+            collector={"kind": "exec", "argv": _collect("collector output"), "timeout_s": 20},
+            action={
+                "kind": "delegate",
+                "agent": agent,
+                "cwd": str(workspace),
+                "task_template": "handle {{collector_stdout}}",
+                "title": "job run",
+            },
+        ),
+    )
     control = DaemonControl()
     assert control.start()["started"] is True
     try:
@@ -350,16 +364,19 @@ def test_job_delegate_without_daemon_fails_structurally(
     _register_command()
     workspace = snow_config.parent / "ws"
     workspace.mkdir(exist_ok=True)
-    job_add(store, _spec(
-        "delegating",
-        collector={"kind": "exec", "argv": ["/bin/echo", "collector output"], "timeout_s": 20},
-        action={
-            "kind": "delegate",
-            "agent": "codex",
-            "cwd": str(workspace),
-            "task_template": "handle {{collector_stdout}}",
-        },
-    ))
+    job_add(
+        store,
+        _spec(
+            "delegating",
+            collector={"kind": "exec", "argv": _collect("collector output"), "timeout_s": 20},
+            action={
+                "kind": "delegate",
+                "agent": "codex",
+                "cwd": str(workspace),
+                "task_template": "handle {{collector_stdout}}",
+            },
+        ),
+    )
     code = run_cli(["job", "run-now", "delegating", "--json"])
     assert code == 1
     run_row = json.loads(capsys.readouterr().out)["run"]

@@ -10,6 +10,7 @@ from rich.cells import cell_len
 from rich.text import Text
 
 from _agent_tui_harness import FakeTuiSession, make_app, make_entries, wait_until
+from _platform_checks import assert_private
 from snow_agent.core.agent_events import TextDelta, TurnFinished
 from snow_agent.core.agent_session_store import ReplayTurn
 from snow_agent.core.model_messages import NeutralMessage, TextPart, ToolCallPart
@@ -54,7 +55,8 @@ def test_private_shared_assets_repair_and_escape(
     engine = root / "assets" / "mermaid.min.js"
     original = engine.read_bytes()
     assert b"mermaid" in original
-    assert all(item.stat().st_mode & 0o077 == 0 for item in (root, page, engine))
+    for item in (root, page, engine):
+        assert_private(item, 0o700 if item.is_dir() else 0o600)
     before = (page.stat().st_mtime_ns, engine.stat().st_mtime_ns)
     assert preview_uri(bad) == uri
     assert preview_uri(SOURCE) != uri

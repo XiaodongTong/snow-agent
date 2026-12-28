@@ -31,10 +31,7 @@ from test_agent_first_run_e2e import (
     _sse_delta,
 )
 
-pytestmark = [
-    pytest.mark.e2e,
-    pytest.mark.skipif(os.name != "posix", reason="the process harness is POSIX-only"),
-]
+pytestmark = pytest.mark.e2e
 
 PAGE_TOKEN = "the-release-word-is-kestrel-71"
 PAGE_HTML = (
@@ -203,6 +200,7 @@ class SlowFetchEndpoints(LocalEndpoints):
         ]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_agent_run_ctrl_c_ends_a_slow_fetch_at_once(tmp_path: Path) -> None:
     """Ctrl+C while WebFetch waits on a slow page ends the CLI in seconds,
     long before the page would have answered."""
@@ -240,6 +238,7 @@ def test_agent_run_ctrl_c_ends_a_slow_fetch_at_once(tmp_path: Path) -> None:
     assert len(endpoints.chat_requests) == 1  # the cancelled turn made no second request
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_chat_search_picker_masks_keys_and_ctrl_c_backs_out_one_card_at_a_time(
     tmp_path: Path,
 ) -> None:

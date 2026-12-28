@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import sys
 import threading
 import time
 from pathlib import Path
@@ -23,7 +24,14 @@ from snow_agent.core.models import ExecutionRequest
 
 
 def sh(script: str) -> list[str]:
-    return ["/bin/sh", "-c", script]
+    if os.name != "nt":
+        return ["/bin/sh", "-c", script]
+    if script.endswith("& wait"):
+        return [sys.executable, "-c", (
+            "import subprocess, sys; "
+            "subprocess.run([sys.executable, '-c', 'import time; time.sleep(10)'])"
+        )]
+    return [sys.executable, "-c", "import time; time.sleep(5)"]
 
 
 def run(argv: list[str], **kwargs):
@@ -85,7 +93,7 @@ def test_total_timeout_is_unknown_with_timeout_reason() -> None:
     assert result.exit_code is None
     assert result.transport_exit_code is None
     assert result.error["code"] == "timeout"
-    assert result.output_complete is False
+    assert result.output_complete is (os.name == "nt")
 
 
 def test_user_interrupt_is_unknown_with_interrupt_reason() -> None:
@@ -93,7 +101,11 @@ def test_user_interrupt_is_unknown_with_interrupt_reason() -> None:
         # Comfortably above the process spawn chain under load, so the signal
         # lands while the executor is blocked in communicate().
         time.sleep(1.0)
-        os.kill(os.getpid(), signal.SIGINT)
+        if os.name == "nt":
+            import _thread
+            _thread.interrupt_main()
+        else:
+            os.kill(os.getpid(), signal.SIGINT)
 
     killer = threading.Thread(target=send_sigint, daemon=True)
     killer.start()
@@ -103,7 +115,7 @@ def test_user_interrupt_is_unknown_with_interrupt_reason() -> None:
     assert (result.status, result.execution) == ("unknown", "unknown")
     assert result.exit_code is None
     assert result.error["code"] == "interrupted"
-    assert result.output_complete is False
+    assert result.output_complete is (os.name == "nt")
 
 
 def test_timed_out_execution_is_never_replayed(tmp_path: Path) -> None:
@@ -111,7 +123,11 @@ def test_timed_out_execution_is_never_replayed(tmp_path: Path) -> None:
     script = (
         f"printf 'run\\n' >> {counter}; sleep 5"
     )
-    result = run(sh(script), timeout=1.0)
+    argv = sh(script) if os.name != "nt" else [
+        sys.executable, "-c", "import pathlib, sys, time; "
+        "pathlib.Path(sys.argv[1]).open('a').write('run\\n'); time.sleep(5)", str(counter)
+    ]
+    result = run(argv, timeout=1.0)
     assert result.status == "unknown"
     # The target ran exactly once; the executor never replays a request whose
     # outcome is unconfirmed.

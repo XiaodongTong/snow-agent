@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 
+from _platform_checks import assert_private
 from _web_harness import LocalWeb
 from snow_agent.cli import app as cli_app
 from snow_agent.cli.app import run_cli
@@ -240,7 +241,7 @@ def test_search_add_stores_the_key_and_names_the_only_provider_default(
     }
     assert "api_key: " + SEARCH_KEY.strip() in stored(snow_config)  # trimmed, inline
     assert "default_provider: tavily" in stored(snow_config)
-    assert (snow_config / "search.yaml").stat().st_mode & 0o777 == 0o600
+    assert_private((snow_config / "search.yaml"), 0o600)
 
     # The key reached the file and nothing else.
     _code, out, err = cli(capsys, "agent", "search", "list")

@@ -8,6 +8,7 @@ import secrets
 import subprocess
 import time
 
+from . import platform_proc as pp
 from .errors import SnowError
 
 _DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smh]?)\s*$", re.IGNORECASE)
@@ -131,7 +132,7 @@ def _ps_lstart(pid: int, env: dict[str, str] | None) -> str | None:
         proc = subprocess.run(
             ["ps", "-o", "lstart=", "-p", str(pid)],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=10,
             env=env,
         )
@@ -150,6 +151,8 @@ def process_start_time(pid: int) -> str | None:
     so the returned text - and everything persisted from it - stays stable
     no matter which locale the caller runs under.
     """
+    if pp.WINDOWS:
+        return pp.windows_start_time(pid)
     return _ps_lstart(pid, {**os.environ, **_PS_STABLE_ENV})
 
 
@@ -167,6 +170,8 @@ def process_alive(pid: int | None, started_at: str | None = None) -> bool:
         return False
     if not started_at:
         return True
+    if pp.WINDOWS:
+        return start == started_at
     recorded = _parse_ps_start_time(started_at)
     current = _parse_ps_start_time(start)
     if recorded is not None and current is not None:
@@ -181,6 +186,8 @@ def process_alive(pid: int | None, started_at: str | None = None) -> bool:
 
 def group_alive(pgid: int) -> bool:
     """Whether any process still exists in a process group."""
+    if pp.WINDOWS:
+        return process_alive(pgid)
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:

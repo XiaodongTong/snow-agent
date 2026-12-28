@@ -10,7 +10,24 @@ snow-agent 在本机执行一次性与可复用命令；跨设备协同走局域
 - **帮助**：任何层级 `--help`，如 `snow-agent host pair --help`；加 `--json` 输出机器可读的能力对象（`snow-agent host pair --help --json`）。帮助离线可用。
 - **结构化结果**：子命令支持 `--json`（放在子命令路径后），stdout 输出恰好一个 JSON 对象，成功为 `{"schema_version":1,"ok":true,...}`，失败为 `{"schema_version":1,"ok":false,"error":{"code","message","next_steps"}}`。
 - **退出码**：确认的业务退出码原样保留；Snow 自身失败为 1；超时或中断等结果不确定为 2。
-- **配置**：正式安装默认存储在 `~/.snow-agent/`，从源码仓库直接运行（开发态）默认存储在 `~/.snow-agent-dev/`（目录 0700、文件 0600），均可用环境变量 `SNOW_AGENT_CONFIG_DIR` 覆盖。
+- **配置**：正式安装默认存储在 `~/.snow-agent/`，从源码仓库直接运行（开发态）默认存储在 `~/.snow-agent-dev/`（POSIX 目录 0700、文件 0600，Windows 沿用用户目录 ACL），均可用环境变量 `SNOW_AGENT_CONFIG_DIR` 覆盖。
+
+### Windows
+
+在 Windows 10 1903+ 或 Windows 11 上使用 Windows Terminal 和 PowerShell。也可以使用提供 ConPTY 和 VT 的终端。旧控制台若不能启用 VT，交互入口返回 `terminal_unsupported`。非交互命令可从其他壳层启动。配置默认位于 `$HOME\.snow-agent`，开发态位于 `$HOME\.snow-agent-dev`。自定义配置目录应只允许当前用户访问。
+
+```powershell
+py -m pip install snow-agent
+snow doctor --only env --json
+snow agent chat
+snow exec -- python -c "print(123)"
+```
+
+聊天、`agent run`、Goal 验收命令与子 Agent 的 `Bash` 工具优先使用 `pwsh`，缺失时使用 `powershell.exe`。命令采用 PowerShell 语法，例如 `Get-ChildItem -Force` 和 `Get-Content -LiteralPath '.\说明.txt' -Encoding UTF8`。工具不加载个人配置，按 UTF-8 读写管道。工作区隔离和 coding 委派需要 Git for Windows。第三方 Agent 的安装、登录和系统依赖按各产品要求配置，可用 `snow doctor --only adapters --json` 检查。
+
+本地会话与 Steer 使用私有文件记录回环端点，包含鉴权令牌，不能分享或上传。跨设备调用单独通过 `daemon start --port` 监听，在防火墙中仅对受信任的局域网放行该端口。停止 Daemon 用 `snow daemon stop`，已执行的 Worker 可以继续完成任务。
+
+pip 安装若因正在使用的 `snow.exe` 出现 WinError 5 或 32，关闭相关进程后在同一环境运行 `python -m snow_agent upgrade` 或 `python -m pip install --upgrade snow-agent`。ZIP 安装应将完整的新版本解压到新目录并切换 PATH。
 
 ## 更新安装
 
@@ -122,7 +139,7 @@ snow-agent delegate targets  # 列出当前设备可用的委派目标
 | `opencode` | 已安装、已存储登录凭据 | 无凭据会静默落到匿名免费模型，故探测明确拦截；启动显式传 `--auto` 自动批准 ask（与人用全权限一致，不依赖配置白名单）；模型由登录凭据自动选择。2.x 起 CLI 命令都经 OpenCode 的后台 service 执行，冷启动时首个命令可能阻塞约两分钟，探测与目录查询会等待 service 就绪而不误报不可用 |
 | `claude-code` | 已安装、`claude auth status` 已登录 | 鉴权复用本机 `claude` 配置的登录态；以显式 `--permission-mode bypassPermissions` 全放行执行 |
 | `antigravity` | 已安装、`agy` 有可用凭据 | 以 `--dangerously-skip-permissions` 全放行执行。1.5.3 之前的版本会把文件写到工作目录之外，探测只展示版本号，是否使用旧版本由使用者判断 |
-| `zcode` | ZCode Desktop 内置 CLI、`node` 运行时、桌面账号凭据及已连接的 Coding Plan；使用任务独立配置的最小 ping 通过 | 执行端使用桌面选择、任务配置或显式指定的模型。可用 `--model` 和 `--reasoning` 覆盖单个任务。需要完整 macOS Desktop 安装；非标准 CLI 位置用 `SNOW_ZCODE_CJS_PATH` 指定，但须保留对应 Desktop 资源目录。ping 消耗一次最小模型调用 |
+| `zcode` | ZCode Desktop 内置 CLI、`node` 运行时、桌面账号凭据及已连接的 Coding Plan；使用任务独立配置的最小 ping 通过 | 执行端使用桌面选择、任务配置或显式指定的模型。可用 `--model` 和 `--reasoning` 覆盖单个任务。需要完整 Desktop 安装，Windows 会查找用户及系统的 ZCode 安装目录；非标准 CLI 位置用 `SNOW_ZCODE_CJS_PATH` 指定，但须保留对应 Desktop 资源目录。ping 消耗一次最小模型调用 |
 | `cursor` / `grok` / `grok-build` | Grok Build 与日期版 Cursor Agent CLI 任一。使用 `grok login`、`XAI_API_KEY`、旧版 `CURSOR_API_KEY`，或 CLI 自身报告的 API key 用法。 | 优先 `SNOW_GROK_AGENT_PATH`、`SNOW_CURSOR_AGENT_PATH`，否则按 `grok`、`cursor-agent`、`agent` 查找。版本横幅可读时按横幅区分两个版本，横幅无法识别时沿用文件名或覆盖变量所指的版本；只有 PATH 上的 `agent` 必须给出可识别的指纹。两个版本均以 `--print --trust --workspace <项目>` 自动信任委派工作区。Grok Build 可将该目录记为受信任，后续交互会话也会沿用。工具执行使用 `--force`，Grok Build 另传 `--always-approve`。 |
 
 ZCode 使用实时 Start Plan 余额接口判断免费模型，不用 `coding-plan-cache.json` 决定可用性，也不按固定夜间时段推断。授权模型只来自有效套餐的 `model:` capabilities，并按生效目录做大小写无关归一；目录里有而余额没授予的 ID 不会进入实时列表，显示名只用于呈现。余额记录里的 `remaining_units` 若明确为 0，则该授予当前不可用，并可用 `expires_at` 表示刷新时点。ZCode 优先使用当前账号和套餐下仍可用的桌面模型及思考档位。没有匹配项时，先取 Start Plan 实时可用的第一项，再取已连接的个人或团队 Coding Plan 目录第一项。两种套餐都不可用时返回可恢复的 `agent_account_unavailable`。账号不可读时目录状态为未知，不把候选模型当成已确认默认。`delegate targets` 的 ping 详情与 `task show` 标出套餐（`plan=`）、源供应商、模型、思考强度及 Start Plan 状态。`delegate models --agent zcode`（含 `--json`）复用同一只读查询，按 Start Plan 与 Coding Plan 分组；`known_models` 是目录候选而不是当前权益，文本里标为 candidates。生效目录位于 `~/.zcode/v2/runtime/provider/<platform>/<Desktop 版本>/endpoint-<origin 哈希>/zcode-builtin.json`，缺失、损坏或 revision 不高于安装包时回退安装包并标注 `effective` / `bundled` / `override`。`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 显式覆盖优先。查询不启动会话、不扣配额、不写任务配置。思考强度在选中桌面模型时沿用该选择，否则缺省 `high`。任务准备解析出的目录会原样交给原生进程；显式 `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`、生效目录和安装包回退三者仍按原规则决定来源。指定型号时，优先用实际授予该型号的 Start Plan，否则使用已连接的 Coding Plan。目录尚未收录的新 ID 可直接交给已连接的 Coding Plan，由服务端判定。已知型号在当前套餐不可用时返回 `model_unavailable`。单个候选的套餐、模型和思考强度在后续轮次保持一致。缺失登录或 `doctor` 无法运行时给出具体诊断。
@@ -364,7 +381,7 @@ snow-agent task report TASK_ID --stage committed --evidence-file FILE
 
 `commit_message` 为非空文本，最大 64 KiB。CLI 校验工作区与已接收的实现一致后直接提交并记录哈希。无变更任务仍需说明结果，不创建空提交。相同报告重复调用返回同一回执；已接收轮次不接受不同内容。
 
-Worker 会自动选择上报地址。任务目录中的 `task.sock` 完整路径达到 104 字节时，Worker 在 `/tmp/snow-agent-<有效 UID>/` 下使用短地址。方案、证据和任务库仍在原配置目录。新旧 `task report` 都可以使用 Worker 传入的地址，无需手工拼接。旧 Worker 无法在超长路径上启动监听，需升级执行端并重启 daemon，失败的任务用 `snow-agent task resume TASK_ID` 恢复。
+Worker 会自动选择上报地址。Windows 在任务目录写入 `task.sock` 端点文件。POSIX 上任务目录中的 `task.sock` 完整路径达到 104 字节时，Worker 在 `/tmp/snow-agent-<有效 UID>/` 下使用短地址。方案、证据和任务库仍在原配置目录。新旧 `task report` 都可以使用 Worker 传入的地址，无需手工拼接。旧 Worker 无法在超长路径上启动监听，需升级执行端并重启 daemon，失败的任务用 `snow-agent task resume TASK_ID` 恢复。
 
 实现阶段的方案审视、自测和 harness 要求仍由英文阶段提示词给出。Agent 可运行 `snow-agent task report --help` 查看字段；帮助离线可用。实现前对照当前代码审视方案，保持目标和验收标准，不修改原方案，不自行运行 `git commit`。
 
@@ -425,7 +442,7 @@ snow-agent daemon stop                # 停止调度与监听；运行中的任�
 | `resume_not_ready` | 核实未通过（如 Agent 进程仍存活、`worktree_not_clean` 的工作区仍脏，或基线被后续任务移离） | 按 error 详情处理后再 resume；工作区变干净时 daemon 也会自动继续未取消的 `worktree_not_clean` 任务 |
 | `worktree_not_clean` | preflight 发现受管仓库（含未被忽略的嵌套仓库）有未提交变更且 Agent 在多轮预提交后仍未提交干净 | 自行 commit 或 stash。Snow 不 reset/clean/stash。重试按有限预算收敛，预算耗尽进入 `failed` 后不自动重启；清理后 `task resume` 续接 |
 | `ipc_socket_path_too_long` | Worker 选出的上报路径仍超限，直接失败且不消耗重试预算 | 查看 `task show TASK_ID --json` 的 `error.details.config_dir`。用指向同一配置目录的更短绝对路径设置 `SNOW_AGENT_CONFIG_DIR`，重启 daemon 后执行 `task resume TASK_ID` |
-| `ipc_socket_dir_unsafe` | 短地址所在目录不符合安全要求，任务直接失败 | 核实该目录归当前用户所有、权限为 0700 且不是符号链接，修复后执行 `task resume TASK_ID` |
+| `ipc_socket_dir_unsafe` | 短地址所在目录不符合安全要求，任务直接失败 | 核实目录归当前用户所有，POSIX 权限为 0700，Windows 上避开符号链接和目录联接点，修复后执行 `task resume TASK_ID` |
 | `task_ipc_unreachable` | 证据文件上报时指定的端点已失效或无法访问 | 用 `task show TASK_ID` 核对当前轮次，在该轮的环境中重新上报，并确保与 Worker 共享同一 `/tmp` |
 | `pending_commit_mismatch` | preflight 预提交轮次中 Agent 改动了既有变更内容、分支或非祖先历史 | 检查仓库历史与工作区；Snow 不 reset 或改写历史，恢复预期状态后 `task resume`（直接 `failed`，不消耗重试预算） |
 | `credential_expired` | ZCode 凭据刷新后仍连续快速以网关凭据过期终止，自动恢复收敛停止 | 检查 ZCode Desktop 登录态、Coding Plan 权益与本机时钟（可结合 `credential_recovery` / `error.details.credential_expires_at` 定位），处理后 `task resume`（直接 `failed`，不消耗重试预算） |
@@ -527,7 +544,7 @@ printf '%s\n' "$VLLM_KEY" | snow-agent agent setup --provider my-vllm --protocol
    自定义模型的档位未知或同名记录存在冲突时，`reasoning_options` 保存 `type: manual_effort`。向导和 `/model` 会提示手动档位未经验证，`agent models --json` 对这些模型返回 `reasoning_unverified: true`。保留 `Use endpoint settings` 时由端点决定，确认端点支持后可选 `low`、`medium`、`high`、`xhigh` 或 `max`。端点拒绝所选强度时，用 `/model` 重新选择 `Use endpoint settings`。端点明确声明不支持思考时直接保存模型。
 
    已匹配供应商的端点无清单路由或不可达时回退目录列表并应用同样的收敛，鉴权/限流错误就地报错。清单在保存时固定，重新执行 `agent setup`（或 `/connect` 选同一供应商 id）刷新。后续步骤可用 Esc 逐步返回并保留表单草稿。
-4. 在模型列表中按 Enter 或点击目标模型：有思考选项时进入「Thinking intensity」。已知档位优先选中 `medium`，没有 `medium` 时选中第一档，手动档位默认选中 `Use endpoint settings`，`enter` 确认保存、`esc` 返回模型列表；无思考档位的模型直接保存。随后立即作为默认模型将供应商段原子写入 models.yaml（0600、flock 串行、写前校验、保留已有内容；已有 `default_model` 优先，若其引用的条目在本次合并中消失则改用本次所选或移除），首跑向导同时把所选模型与思考档位写入 `default_model` 与 `default_thinking`，保存后直接进入会话，无需额外保存按钮。聊天中的 `/connect` 在 LLM 选项卡复用此流程：保存即合并进该会话加载的 models.yaml、刷新模型列表并把会话切换到所选模型与思考强度。
+4. 在模型列表中按 Enter 或点击目标模型：有思考选项时进入「Thinking intensity」。已知档位优先选中 `medium`，没有 `medium` 时选中第一档，手动档位默认选中 `Use endpoint settings`，`enter` 确认保存、`esc` 返回模型列表；无思考档位的模型直接保存。随后立即作为默认模型将供应商段原子写入 models.yaml（0600、跨进程文件锁 串行、写前校验、保留已有内容；已有 `default_model` 优先，若其引用的条目在本次合并中消失则改用本次所选或移除），首跑向导同时把所选模型与思考档位写入 `default_model` 与 `default_thinking`，保存后直接进入会话，无需额外保存按钮。聊天中的 `/connect` 在 LLM 选项卡复用此流程：保存即合并进该会话加载的 models.yaml、刷新模型列表并把会话切换到所选模型与思考强度。
 
 ### agent models：离线查看模型目录
 
@@ -655,7 +672,7 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 
 - 有后台 Bash 命令运行时显示命令编号、摘要、已耗时和运行中的总数，预览最多包含两条命令，其余数量汇总。可用 `/bg` 查看和管理。待发预览以 `queued`、`steering...：` 或 Goal 的 `steering [i]` 区分状态，普通待发项按 Steer 优先显示。最多预览三条，其余数量汇总。打开斜杠补全后，可随选项移动浏览候选。
 - 普通轮次和 Goal 执行阶段默认显示 `running…`。收到非空白的思考内容或推理摘要后显示 `thinking…`，收到思考结束信号、正文或工具调用时恢复 `running…`。等待首个响应片段、执行工具和重试请求时显示 `running…`。Goal 检查与评审单独显示进度。没有运行活动、待发事项或待处理结果时不显示活动提示。普通轮次从开始处理消息时计时，排队时间不计入，中途纠偏不重置计时。每轮完成、失败或取消时，聊天记录显示本轮总耗时（`Total time`），不足一秒记为 `<1s`。Goal 的每轮耗时包含检查和评审，整个目标的累计活跃时长在暂停期间停止计时。运行中仍可停止或暂停，有待发消息时可用 `enter` 纠偏，暂停后有恢复入口。停止提示 `stopped` 随草稿改动清除。工作区路径用 `~` 缩写家目录，有命名分支时显示当前分支，路径缩略时保留末尾目录以帮助辨认。界面报告模型、思考档位、模式、启用的视图、上下文占用百分比和累计 token。占用达到 80% 和 95% 时分别提示警告和危急状态，估算占比带 `~`，用 `/usage` 可查看明细。
-- 在聊天输入框按 `ctrl+v` 从运行 Snow 的设备读取剪贴板图片。macOS 终端支持转发 `⌘V` 或粘贴临时图片路径时也可用 `⌘V`。终端单独粘贴系统临时目录中的 `pasted-image-*.png` 路径时，Snow 当场读取图片，发送时无需保留临时文件。其他文件路径和混合文本按原文粘贴。Windows 和 WSL 通过 Windows PowerShell 读取，Linux 桌面使用 Wayland 的 `wl-paste` 或 X11 的 `xclip`。图片按 PNG 处理，每张最多 5 MiB。可连续粘贴多张、穿插文字或只发图片。按 `←` / `→` 整体选中或越过图片，`backspace` / `delete` 整张删除，`ctrl+z` 撤销。手动输入或复制标记文字不会附上图片。
+- 在聊天输入框按 `ctrl+v` 从运行 Snow 的设备读取剪贴板图片。macOS 终端支持转发 `⌘V` 或粘贴临时图片路径时也可用 `⌘V`。终端单独粘贴系统临时目录中的 `pasted-image-*.png` 路径时，Snow 当场读取图片，发送时无需保留临时文件。其他文件路径和混合文本按原文粘贴。Windows 优先通过 Windows PowerShell 读取，缺失时使用 pwsh，WSL 通过 Windows PowerShell 读取，Linux 桌面使用 Wayland 的 `wl-paste` 或 X11 的 `xclip`。图片按 PNG 处理，每张最多 5 MiB。可连续粘贴多张、穿插文字或只发图片。按 `←` / `→` 整体选中或越过图片，`backspace` / `delete` 整张删除，`ctrl+z` 撤销。手动输入或复制标记文字不会附上图片。
 - 请用 `/model` 选择支持图片输入的模型。发送时按草稿顺序把图片作为原生图片内容交给模型，排队、纠偏和草稿召回保留附件。图片数据随已完成轮次写入会话 JSONL，限额暂停期间保存在本机待恢复请求中，恢复会话或切换模型后仍会随上下文发送。转录、历史召回工具和 `agent sessions show --messages` 只提供图片标记或元数据。
 - enter 发送当前草稿：普通轮次运行中或模型请求因限额暂停时先入队；清空草稿后再按 enter，将最新待发消息切换为 Steer（中途纠偏）。Goal 运行期间的输入进入下一轮纠偏（见 `/goal`）。空闲时有草稿则启动下一轮，空草稿则继续被暂停的待发项；ctrl+n（备选别名 ctrl+enter）把草稿加入 Queue 通道（运行中保持 pending，暂停态追加且维持暂停，空闲未暂停立即启动），ctrl+p 把最早一条 queue 提升为 steer 且不改草稿。
 - 按 `shift+enter` 在光标处插入一个换行，草稿不会发送或入队。直接在本机 macOS 自带的“终端”中使用时，若终端只发出普通回车，Snow 会在收到回车时检查 Shift 是否仍按下。通过 SSH、tmux 或 screen 使用时，换行取决于终端能否传递组合键；tmux 需要 `extended-keys` 为 on 才把 Shift+Enter 作为独立按键送达，未开启时它与普通回车相同。`ctrl+j` 在任何终端下都插入换行（该字节经 SSH 与 tmux 不变），也可按终端支持的 `alt+enter`，或在行尾输入 `\` 后按 `enter` 续行（自动去掉该反斜杠）。pageup/pagedown/ctrl+end 只移动草稿光标，滚动缓冲由终端控制。终端输入层同时开启 Kitty flag 1（`CSI >1u`）与 XTerm modifyOtherKeys level 2（`CSI >4;2m`）并处理关联文本及同次读取突发，防止中文输入法选词按 `enter` 误发消息，完成组字后再次按 `enter` 正常发送。空闲且没有弹窗时，界面不向终端写出字节，以保持输入法组词稳定。轮次进行中，对话追加与随后的重绘合并为一次写出，光标在写出前后跟随当前输入焦点。终端应答支持同步输出（DEC mode 2026）时，完整的同步输出序列与重绘在同一次写出内，使组词文本与候选窗持续跟随输入焦点。未应答的终端不接收同步输出序列。除上面的临时图片路径外，bracketed paste 整体按纯文本插入，粘贴内容含中文、`/`、换行或代码不会被执行或拆分，发送前不改写原文。
@@ -698,9 +715,9 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 - `/project` 打开本地 Git 项目选择器。每一项两行：第一行是项目名，当前项标 `✓`；第二行是路径，并在同一行给出分支、未提交文件数（没有则标明工作区干净）以及相对已记录上游的领先和落后提交数。选中项左侧有一条贯穿名称和路径的标记，每一项下面有一条实线分隔。没有上游时不显示领先或落后；读不到状态时只保留分支名；`Standalone workspace` 没有 Git 状态。路径放不下时保留末段，并尽量保留 Git 状态。输入名称或路径过滤，用 `↑/↓` 选择、`enter` 确认，`esc` 或 `ctrl+c` 取消。默认选中当前目录所属的最近仓库。在仓库外启动时，`Standalone workspace` 代表原工作目录，本次聊天中可切回该目录。确认当前项会保留原目录和对话，包括从仓库子目录启动的情况。
   - 没有可用缓存时，Snow 在后台扫描用户主目录并报告加载状态。扫描识别嵌套仓库和独立 worktree，跳过任意层级以点开头的隐藏目录、目录符号链接、无权读取的目录、常见依赖目录及主目录下的 `Library`、`Applications`。结果保存在 Snow 配置目录的 `projects.json`。再次打开时自动过滤缓存中的隐藏路径和失效条目。当前仓库即使位于隐藏目录也会显示为当前项，切走后不再列出。新建或移动仓库后，在选择器里按 `ctrl+r` 重新扫描，期间可继续筛选和选择。
   - 选择其他仓库会在其根目录开启新的 Auto 会话，沿用模型和思考档位，按目标目录加载规则和 Skills。原会话的任务继续执行，已保存对话仍绑定原目录。可在相同目录用 `/resume` 恢复，或用 `snow agent chat --session ID` 直接打开原会话。
-  - 聊天结束的工作区与启动时不同（例如经 `/project` 切换）、该目录仍存在且不位于受管 worktree 内时，退出后 shell 停在最后所在的工作区，无需配置 shell：`snow` 返回前把 `cd <工作区>` 作为按键输入交给终端，shell 在下一条提示符执行。工作区没变、目录已不存在或退出时仍位于受管 worktree 内时，不向终端注入任何 `cd`，退出码原样保留（退出时仍处于受管 worktree 会在转录末尾保留路径、分支与清理命令提示）。终端不允许程序注入输入时（部分 Linux 内核未启用 `TIOCSTI`，或该终端不是本进程的控制终端），改为在退出后打印一行 `To stay in the chat's workspace, run: cd '<工作区>'` 供手动执行。
+  - 聊天结束的工作区与启动时不同（例如经 `/project` 切换）、该目录仍存在且不位于受管 worktree 内时，Windows 上打印可复制的 `Set-Location -LiteralPath '工作区'` 命令，路径中的单引号写为两个单引号。macOS 和 Linux 上，`snow` 返回前把 `cd <工作区>` 作为按键输入交给终端，shell 在下一条提示符执行。工作区没变、目录已不存在或退出时仍位于受管 worktree 内时，不向终端注入任何 `cd`，退出码原样保留（退出时仍处于受管 worktree 会在转录末尾保留路径、分支与清理命令提示）。终端不允许程序注入输入时（部分 Linux 内核未启用 `TIOCSTI`，或该终端不是本进程的控制终端），改为在退出后打印一行 `To stay in the chat's workspace, run: cd '<工作区>'` 供手动执行。
 - 连续拖拽终端窗口时，聊天暂停重绘，仍接收流式回复。尺寸稳定后，应用保留终端历史和已滚入历史的对话，按顺序补上拖拽期间收到的内容。中英文混排的长行在实时区重新折行，放不下的对话按顺序移入滚动缓冲并保留实时区的折行。在 tmux 中，拖拽期间已滚入历史的提问和回复片段不会随重绘重复输出。草稿和弹窗状态保留，光标恢复到输入焦点。
-- 会话历史在内部以协议中立的部件化格式维护：空闲时经 `/model` 切换模型（同协议或跨协议）或调整思考强度均保留当前对话上下文（用户消息、助手回答与工具往来完整保留；thinking/signature 与 `redacted_thinking` 等推理载荷保留在中立历史中，仅向原供应商、端点、请求协议和实际模型回传）。切换成功后保留当前页面并追加切换提示。状态区和仍在当前页面的启动信息同步显示新模型与思考强度。选择未变时不输出提示，切换失败时保留原模型与会话并就地打印错误。切换后立即把新模型与思考强度写入 models.yaml 的 `default_model` 与 `default_thinking`（原子写、flock、写前校验；未知 id 不改文件），下次不带 `--model` 的新会话从这里启动；同时同步进已落盘会话记录，未落盘会话仅更新内存态、待首轮提交时一并写入。`--continue` 与 `--session` 仍使用该会话自己保存的模型与思考档位。
+- 会话历史在内部以协议中立的部件化格式维护：空闲时经 `/model` 切换模型（同协议或跨协议）或调整思考强度均保留当前对话上下文（用户消息、助手回答与工具往来完整保留；thinking/signature 与 `redacted_thinking` 等推理载荷保留在中立历史中，仅向原供应商、端点、请求协议和实际模型回传）。切换成功后保留当前页面并追加切换提示。状态区和仍在当前页面的启动信息同步显示新模型与思考强度。选择未变时不输出提示，切换失败时保留原模型与会话并就地打印错误。切换后立即把新模型与思考强度写入 models.yaml 的 `default_model` 与 `default_thinking`（原子写、跨进程文件锁、写前校验；未知 id 不改文件），下次不带 `--model` 的新会话从这里启动；同时同步进已落盘会话记录，未落盘会话仅更新内存态、待首轮提交时一并写入。`--continue` 与 `--session` 仍使用该会话自己保存的模型与思考档位。
 - 持久化时机：最终回答和本轮消息在同一事务提交，同时清除本轮的待恢复请求。模型限额可先保存待恢复请求，失败或取消不提交轮次。提交失败报 `session_persist_failed`。
 - 空闲时输入 `/connect` 打开「Connect your providers」，默认进入 LLM；`/decision-model` 打开同一向导并直接进入 Decision model。在列表或空筛选框中用 `←/→` 切换 LLM、Web Search 和 Decision model，各自保留步骤、选择和输入。用 `tab` / `shift+tab` 前后移动焦点。编辑表单或已有筛选词时，左右键移动光标。要保留草稿并切页，先将焦点移到选项卡栏，再按左右键。用 `↑/↓` 选择供应商，`enter` 继续，`esc` 或 `ctrl+c` 返回上一步，在供应商列表中则返回聊天。保存当前类型后回到聊天，其他未保存的草稿随之丢弃。轮次运行或停止中时，命令保留草稿并提示先结束当前轮。
   - **LLM** 可筛选目录供应商或选择自定义端点（输入供应商 ID，按 `tab` 聚焦协议选择器，或在 ID 框按 `↑/↓` 切换协议），确认 base URL、录入 API 密钥、拉取模型清单并选择模型。有已知档位或可手动指定强度时，再确认思考选项。保存将供应商合并进本会话实际加载的 `models.yaml`（含 `--config` 指定的文件），保留其他供应商和顶层配置，刷新 `/model` 列表，并在保留对话上下文的情况下切换模型和思考强度。切换成功后将选择写入 `default_model` 和 `default_thinking`。选择未变时提示 `already the current model`，切换失败时保留原模型。加载已保存文件失败时提示重启。
@@ -758,7 +775,7 @@ snow-agent agent run '从 notes/ 生成 summary.md' --goal --check 'test -s summ
 snow-agent agent run '补齐 README 的用法说明' --goal --max-rounds 4 --max-duration 20m
 ```
 
-- 普通任务可传 `--steer-socket PATH` 开放本机 Unix socket（0600），运行结束后清理。每个连接发送一行 `{"type":"steer","text":"补充要求"}`。收到 `{"ok":true}` 代表已进入收件箱。没有活动轮次时返回 `steer_not_running`，空文本返回 `invalid_task_input`。同一系统用户的进程均可连接。该参数不能与 `--goal` 同用。
+- 普通任务可传 `--steer-socket PATH` 开放本机端点，运行结束后清理。POSIX 使用 Unix socket（0600）。Windows 使用私有目录下的端点文件，客户端连接其中的 `127.0.0.1` 和动态端口，先发送一行 `{"auth":"<文件中的 token>"}`。随后每个连接发送一行 `{"type":"steer","text":"补充要求"}`。收到 `{"ok":true}` 代表已进入收件箱。没有活动轮次时返回 `steer_not_running`，空文本返回 `invalid_task_input`。同一系统用户的进程均可连接。该参数不能与 `--goal` 同用。
 - 普通任务和 Goal 共用同一条提示词。优先使用单个位置参数，包含空格时用引号包裹。提示词以 `-` 开头时放在 `--` 后，例如 `snow-agent agent run -- '--help 的作用是什么？'`。省略位置参数时，从管道或重定向文件读取 UTF-8 文本到 EOF，不等待终端键盘输入。
 - 默认执行一次任务。加上 `--goal` 时将提示词作为迭代目标。`--goal` 可放在提示词前后。`--reasoning LEVEL` 指定本次任务或 Goal Worker 的思考档位，随会话持久化，不改写模型配置。
 - 没有提示词时，普通模式可用 `--session ID` 或 `--continue` 续接待恢复的模型请求，其他情况返回 `invalid_arguments`。在 `--goal` 以外使用任何 Goal 专属选项（`--check`、`--no-review`、`--max-rounds`、`--max-stalls`、`--max-duration`、`--check-timeout`、`--reviewer-model`）返回 `invalid_arguments`。
@@ -809,7 +826,7 @@ snow agent sessions stop ID
 
 `agent chat` 与 `agent run` 的完整轮次保存在当前配置目录中。用 `snow config path` 查看实际路径，安装版默认使用 `~/.snow-agent`，源码运行默认使用 `~/.snow-agent-dev`。
 
-- `sessions/<id>.jsonl` 按顺序保存主会话（`s-<16 位 hex>`）和 Buddy 角色（`b-<16 位 hex>`）的原始消息，包括工具调用、结果和图片。每行一条消息，第 1 行对应 `msg_index=0`。目录权限为 0700，文件权限为 0600。原始内容可能含敏感数据。
+- `sessions/<id>.jsonl` 按顺序保存主会话（`s-<16 位 hex>`）和 Buddy 角色（`b-<16 位 hex>`）的原始消息，包括工具调用、结果和图片。每行一条消息，第 1 行对应 `msg_index=0`。POSIX 目录权限为 0700，文件权限为 0600。Windows 使用当前用户的目录权限。原始内容可能含敏感数据。
 - `agent_sessions.sqlite3`（0600，WAL）保存主会话与 Buddy 的消息位置、长度、校验值、轮次预览、摘要、回放转录、限额续接状态、受管 worktree 上下文（`sessions.worktree_json`）和分叉元数据。只有索引已提交的消息参与恢复。备份或迁移时请先关闭会话，将数据库及其 WAL 文件与 `sessions/` 一起复制。
 
 **排查未完成的轮次**
@@ -965,7 +982,7 @@ tag: blue
 | `Read` | `file_path`, `offset?`, `limit?` | 按行读取 UTF-8 文本，或读取本地 PNG 图片（工作区相对或绝对路径，含 `<配置目录>/browser/` 等工作区外路径及符号链接）。文本：`offset` 为 1 起始行号（默认 1），`limit` 为行数（默认与上限 2000）；一页至多 2000 行且页内各行不超过 56 KiB（含行号前缀，按模型所见文本计，页首说明与续读提示行不计入；Glob / Grep / Read / WebFetch 按模型所见文本分页，不受单条工具结果 64 KiB 信封上限约束，整页不会被该上限截断）：页尾之外还有内容时带 `next`（续读的 `offset`）与 `note`，读完整份文件时带 `total_lines`，`offset` 超出文件末尾时为空页并说明文件行数；单次调用读取 8 MiB、单行缓冲 1 MiB（超长行按标记截断），触及上限带 `truncated` 与 `note`。PNG 图片：识别 `.png` 扩展名或 PNG 魔数头（`\x89PNG\r\n\x1a\n`），校验 `IHDR`/非零尺寸/`IEND` 且不超过 5 MiB（失败报 `invalid_image` 或 `image_too_large`）；`offset`/`limit` 不适用（在 `note` 说明）；结果信封仅含 `{path, media_type, width, height, bytes, image}`、不含原始 base64，图片载体经 `ToolResultPart.images` 按协议送达模型（Anthropic `tool_result` 内容块、OpenAI Responses `function_call_output` 内容块、OpenAI Chat Completions 在连续文本 `role: "tool"` 之后附加一条合成 `role: "user"` 消息，仅在请求编码阶段生成、不改写中立历史）；非视觉模型返回 400/413/422 时提示切换支持图片输入的模型；图片随会话 JSONL 持久化，证据投影、历史召回与 `agent sessions show --messages` 只暴露文本元数据与 `[Image #N]` 标记、不泄漏 base64；估算 token 计入上下文预算，本地精简会剥离已被消费的旧截图载荷 |
 | `Write` | `file_path`, `content` | 新建或整体覆盖普通文件（工作区相对或绝对路径），缺失的父目录自动创建（此时结果带 `parent_created: true`）；原子写入并保留权限位；内容上限 256 KiB |
 | `Edit` | `file_path`, `old_string`, `new_string`, `replace_all?` | 精确替换：默认 `old_string` 须在已有 UTF-8 文本文件中恰好出现一次（0 次报 `old_string_not_found`、多次报 `old_string_not_unique`），`replace_all: true` 时替换全部出现并在 `replacements` 给出次数；`old_string` 与 `new_string` 相同报 `no_change`；失败时文件字节级不变（0 次且文件为 CRLF 行尾时错误说明 Read 会隐藏行尾 `\r`）；成功时原子写入并保留权限位；`old_string`/`new_string` 各上限 256 KiB，可编辑文件上限 8 MiB |
-| `Bash` | `command`, `workdir?`, `timeout?`, `background?`, `background_timeout?` | 经 `/bin/bash -c`（无 bash 回退 sh）非交互执行，stdin 关闭、环境变量原样继承（受管 worktree 内另注入 `SNOW_WORKTREE_*` 只读标识），无逐条审批（以当前用户权限执行）；`workdir` 为工作目录（工作区相对或绝对，默认为工作区根），不存在或不是目录时报 `not_found` / `not_a_directory` 且不执行命令；`command` ≤ 8192 字符，`timeout` 为前台等待秒数，取值 1–600（默认 30）。前台等待内结束直接返回 `{exit_code, stdout, stderr, timed_out, truncated, note?}`（无后台记录，`exit_code -N` 表示被信号 N 终止）；`background: true` 不等待 `timeout`，前台最多等待 1 秒以带回立即结束的退出码，否则转后台；超过前台等待仍未结束时命令及其子进程同样转入后台继续运行，调用立即返回 `{backgrounded: true, command_id, pid, status: "running", foreground_wait_seconds, hard_timeout_seconds, stdout, stderr, truncated, note}`（携带截至当时的输出，无最终退出码）。普通 `agent run` 主会话支持 `background_timeout`，后台时限从交接起算，默认 600 秒。其他会话的 Bash 硬上限为自启动起 24 小时（前后台合并计算）。触达时限终止整个进程组（SIGTERM，宽限后 SIGKILL）并置 `timed_out: true`；完成后自动向模型交付包含命令文本、退出码、stdout/stderr、超时与截断标记的自包含结果（运行中在安全步进点注入，空闲时自动开启新轮；与排队用户消息按发生先后依次开新轮；随失败或取消轮回滚的结果不丢失并在后续轮次重新交付）。每流缓冲 256 KiB（头 64 KiB + 尾 192 KiB，中间留标记行），信封序列化预算 60 KiB（按 UTF-8 字节计，中文等非 ASCII 字符原样保留并按自身字节计），裁剪保留头尾；整条输出都落在头缓冲内但超出预算时先对半分成头尾再裁剪，输出的开头与结尾一同保留；后台命令不跨进程存活，恢复会话后模型会被告知此前的未完成后台命令已不存在 |
+| `Bash` | `command`, `workdir?`, `timeout?`, `background?`, `background_timeout?` | Windows 经 PowerShell，macOS 与 Linux 经 `/bin/bash -c`（无 bash 回退 sh）非交互执行，stdin 关闭、环境变量原样继承（受管 worktree 内另注入 `SNOW_WORKTREE_*` 只读标识），无逐条审批（以当前用户权限执行）；`workdir` 为工作目录（工作区相对或绝对，默认为工作区根），不存在或不是目录时报 `not_found` / `not_a_directory` 且不执行命令；`command` ≤ 8192 字符，`timeout` 为前台等待秒数，取值 1–600（默认 30）。前台等待内结束直接返回 `{exit_code, stdout, stderr, timed_out, truncated, note?}`（无后台记录，`exit_code -N` 表示被信号 N 终止）；`background: true` 不等待 `timeout`，前台最多等待 1 秒以带回立即结束的退出码，否则转后台；超过前台等待仍未结束时命令及其子进程同样转入后台继续运行，调用立即返回 `{backgrounded: true, command_id, pid, status: "running", foreground_wait_seconds, hard_timeout_seconds, stdout, stderr, truncated, note}`（携带截至当时的输出，无最终退出码）。普通 `agent run` 主会话支持 `background_timeout`，后台时限从交接起算，默认 600 秒。其他会话的 Bash 硬上限为自启动起 24 小时（前后台合并计算）。触达时限终止整个进程组（POSIX 发送 SIGTERM，宽限后 SIGKILL，Windows 终止 Job Object）并置 `timed_out: true`；完成后自动向模型交付包含命令文本、退出码、stdout/stderr、超时与截断标记的自包含结果（运行中在安全步进点注入，空闲时自动开启新轮；与排队用户消息按发生先后依次开新轮；随失败或取消轮回滚的结果不丢失并在后续轮次重新交付）。每流缓冲 256 KiB（头 64 KiB + 尾 192 KiB，中间留标记行），信封序列化预算 60 KiB（按 UTF-8 字节计，中文等非 ASCII 字符原样保留并按自身字节计），裁剪保留头尾；整条输出都落在头缓冲内但超出预算时先对半分成头尾再裁剪，输出的开头与结尾一同保留；后台命令不跨进程存活，恢复会话后模型会被告知此前的未完成后台命令已不存在 |
 | `TaskStop` | `task_id` | 仅在普通 `agent run` 主会话有后台 Bash 运行时提供，按当前命令 ID 终止该命令的进程组，停止结果通过后台完成通知交付 |
 | `WebFetch` | `url` | 读取一个 http(s) URL，不需要凭据：自动跟随重定向（上限 5 次），HTML 转为带标题的可读文本（保留标题层级、列表、表格与可继续抓取的链接；丢弃脚本、样式与导航/页脚/表单等页面框架，按标签或 ARIA role 识别，优先正文区域），纯文本、JSON、XML 与源码按原样返回，未标明类型的正文按内容嗅探。读取上限 2 MiB、返回文本上限 48 KiB。正文超过 48 KiB 时，已读取的完整文本保存为配置目录 `web-fetch/` 下的新文件，结果只含 48 KiB 内的完整行并带 `truncated`、`saved_path`（该文件的绝对路径）与 `next`（续读的 1 起始行号），模型用 `Read` 的 `file_path` 加 `offset` 从该行接着读；首行自身超限时返回该行开头、`next` 指向其后一行（其后没有内容时省略 `next`）并在 `note` 说明；文件写不出去时只截断并在 `note` 说明。正文触及 2 MiB 读取上限时只读到前一部分，带 `truncated` 与 `note`；连接 10s、单次读取 30s、整次调用 60s。失败均为明确错误、不返回空内容：`http_error`（附 `status_code`）、`invalid_url`（非 http(s) 协议、内嵌凭据、格式错误）、`binary_content`、`too_many_redirects`、`timeout`、`unreachable` |
 | `WebSearch` | `query`, `limit?` | 按关键词联网搜索，`limit` 为 1–10（默认 5）。参数与结果形态与 provider 无关：`{query, provider, results:[{title, url, snippet, published_date?}], fell_back, failed}`，`provider` 注明本次实际提供服务的一家。工具始终存在；没有已配置的 provider 时返回 `web_search_unconfigured` 并附可直接照做的配置指引，不影响本轮其他工具 |
@@ -1061,7 +1078,7 @@ snow-agent doctor --network --timeout 3s
 snow-agent doctor --strict --json
 ```
 
-- 默认按本地配置诊断，原生 Adapter 探测可访问账号服务，覆盖 8 个域：`env`（Python ≥ 3.10、git、/bin/sh、CLI 解析、配置目录权限）、`models`（models.yaml 解析与凭据存在性、目录缓存 TTL）、`search`、`daemon`（进程判活与 tasks.sqlite3 只读核对）、`hosts`（legacy SSH 告警）、`adapters`（六大委派目标探测）、`jobs`、`browser`（`browser.node` 检查系统或托管 Node ≥ 20、`browser.cli` 检查系统或托管 `@playwright/cli`、`browser.chrome` 检查本机 Chrome/Edge、`browser.attach` 在 CLI 已安装时经受 `--timeout` 约束的探测检查实时可附着浏览器；`doctor --only browser` 严格只读，不创建文件或触发下载）。
+- 默认按本地配置诊断，原生 Adapter 探测可访问账号服务，覆盖 8 个域：`env`（Python ≥ 3.10、git、PowerShell 或 /bin/sh、CLI 解析、配置目录权限）、`models`（models.yaml 解析与凭据存在性、目录缓存 TTL）、`search`、`daemon`（进程判活与 tasks.sqlite3 只读核对）、`hosts`（legacy SSH 告警）、`adapters`（六大委派目标探测）、`jobs`、`browser`（`browser.node` 检查系统或托管 Node ≥ 20、`browser.cli` 检查系统或托管 `@playwright/cli`、`browser.chrome` 检查本机 Chrome/Edge、`browser.attach` 在 CLI 已安装时经受 `--timeout` 约束的探测检查实时可附着浏览器；`doctor --only browser` 严格只读，不创建文件或触发下载）。
 - 文本输出包含诊断状态（`PASS`、`WARN`、`FAIL`、`SKIP`）、诊断 ID、摘要、汇总和去重后的 `next:` 步骤；`--json` 输出 `{schema_version, ok, status, mode, duration_ms, summary:{pass,warn,fail,skip}, categories, next_steps}`。
 - 退出码：有 `fail`（或 `--strict` 下有 `warn`）为 1，否则 0。`--only` 逗号分隔域过滤（未知域报 `invalid_option_value`）；`--network` 增加只读探针（已配对 host 的 `targets` RPC 与模型端点 `/models`，各受 `--timeout` 约束）。
 
@@ -1098,7 +1115,7 @@ snow-agent browser clean [--session NAME] [--all] [--json]
 ```
 
 - **托管运行时与配置**：全部托管文件位于激活配置目录下（遵循 `SNOW_AGENT_CONFIG_DIR`），不修改用户的代码仓库或全局 npm。
-  - Node.js：优先使用 PATH 上版本 ≥ 20 的系统 `node`；缺失或低于 20 时，`setup` 或首次 `run`/`connect` 会按需从官方分发站下载对应平台的便携 Node LTS 压缩包（macOS arm64/x64、Linux x64/arm64），对照 `SHASUMS256.txt` 校验 SHA-256 并经路径遍历检查后原子安装到 `<配置目录>/runtime/node/`（`setup --no-install-node` 时改报 `browser_node_required`）。
+  - Node.js：优先使用 PATH 上版本 ≥ 20 的系统 `node`；缺失或低于 20 时，`setup` 或首次 `run`/`connect` 会按需从官方分发站下载对应平台的便携 Node LTS 压缩包（macOS arm64/x64、Linux x64/arm64、Windows x64/arm64 ZIP），对照 `SHASUMS256.txt` 校验 SHA-256 并经路径遍历检查后原子安装到 `<配置目录>/runtime/node/`（`setup --no-install-node` 时改报 `browser_node_required`）。
   - `@playwright/cli`：优先使用系统已安装的 `playwright-cli` 或托管路径 `<配置目录>/tools/playwright-cli/node_modules/.bin/playwright-cli`；缺失时在 `<配置目录>/tools/playwright-cli/` 下本地执行 `npm install --no-audit --no-fund @playwright/cli`。
   - 浏览器选择：生成 `<配置目录>/browser/cli.config.json`，优先使用本机已安装的 Chrome 或 Microsoft Edge（`channel: "chrome"` / `"msedge"`）；仅当显式传入 `--install-browser` 或本机未检测到 Chrome/Edge 时下载 Playwright 随带 Chromium。
 - **状态查询（`browser status`）**：严格只读、零副作用，不创建文件也不触发下载或安装；报告 Node、playwright-cli、系统浏览器、实时可附着目标（CLI 已安装时通过 `playwright-cli list --all` 探测）及 `<配置目录>/browser/sessions/` 下的会话产物目录。

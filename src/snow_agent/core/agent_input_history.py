@@ -23,7 +23,7 @@ def _history_path() -> Path:
 
 
 def _workspace_key(workspace: Path) -> str:
-    return str(Path(workspace).expanduser().resolve())
+    return os.path.normcase(str(Path(workspace).expanduser().resolve()))
 
 
 def load_input_history(workspace: Path) -> list[str]:
@@ -44,7 +44,7 @@ def load_input_history(workspace: Path) -> list[str]:
             record = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(record, dict) or record.get("project") != key:
+        if not isinstance(record, dict) or os.path.normcase(str(record.get("project"))) != key:
             continue
         text = record.get("text")
         if isinstance(text, str) and text.strip() and (not texts or texts[-1] != text):

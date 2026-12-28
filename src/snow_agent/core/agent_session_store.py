@@ -9,11 +9,9 @@ Diagnostic logging carries ids and counts only — never message bodies.
 from __future__ import annotations
 
 import base64
-import fcntl
 import json
 import os
 import sqlite3
-import threading
 from collections.abc import Collection, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -21,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import platform_fs as fs
 from .agent_context import cut_points
 from .agent_evidence import EvidencePolicy
 from .agent_recovery import PendingRequest, decode_pending, encode_pending
@@ -42,6 +41,9 @@ from .agent_session_jsonl import (
     indexed_write,
     read_messages,
 )
+from .agent_session_lock import LOCK_DIRNAME
+from .agent_session_lock import SessionLock as SessionLock
+from .agent_session_lock import is_session_locked as is_session_locked
 from .agent_session_schema import (
     backup_session_db,
     enable_session_wal,
@@ -56,17 +58,14 @@ from .config import resolve_config_dir
 from .errors import SnowError
 from .logutil import log_event
 from .model_messages import NeutralMessage
-from .util import process_start_time
 
 DB_FILENAME = "agent_sessions.sqlite3"
-LOCK_DIRNAME = "session_locks"
 FREQUENT_MODEL_LIMIT = 6
 
 #: Cursor document version for keyset pagination.
 _CURSOR_VERSION = 1
+_CWD_FILTER = "path_key(cwd) = path_key(?)" if os.name == "nt" else "cwd = ?"
 
-_IN_PROCESS_LOCK = threading.Lock()
-_IN_PROCESS_HELD: set[Path] = set()
 
 
 def now_iso() -> str:
@@ -195,173 +194,6 @@ def _corrupt(message: str, session_id: str | None = None) -> SnowError:
     )
 
 
-# ---- exclusive session lock -----------------------------------------------------
-
-
-def _lock_path(base_dir: Path, session_id: str) -> Path:
-    return base_dir / LOCK_DIRNAME / f"{validate_session_id(session_id)}.lock"
-
-
-def _read_holder(path: Path) -> dict[str, Any]:
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError:
-        return {}
-    try:
-        doc = json.loads(raw)
-    except ValueError:
-        return {}
-    return doc if isinstance(doc, dict) else {}
-
-
-def _in_use_error(session_id: str, holder: dict[str, Any]) -> SnowError:
-    pid = holder.get("pid")
-    mode = holder.get("mode")
-    who = f" (pid {pid}, mode {mode})" if pid else ""
-    return SnowError(
-        "session_in_use",
-        f"The built-in agent session {session_id} is held by another"
-        f" running process{who}.",
-        next_steps=(
-            "Close the other agent session before resuming or deleting it, or"
-            " start a new session.",
-            "Run 'snow-agent agent sessions list' to see saved sessions.",
-        ),
-        details={
-            "session_id": session_id,
-            "holder_pid": pid if isinstance(pid, int) else None,
-            "holder_mode": mode if isinstance(mode, str) else None,
-        },
-    )
-
-
-class SessionLock:
-    """A non-blocking exclusive flock over one session's lock file.
-
-    ``acquire`` is deliberately non-blocking: a held session surfaces as
-    ``session_in_use`` immediately with the recorded holder metadata. The
-    inode re-check closes the classic unlink race (a concurrent
-    ``sessions delete`` removing the lock file between ``open`` and
-    ``flock``), and a crashed holder's lock disappears with its process
-    because the kernel closes every descriptor at exit.
-    """
-
-    def __init__(self, session_id: str, *, base_dir: Path | str | None = None) -> None:
-        self.session_id = validate_session_id(session_id)
-        self.base_dir = Path(resolve_config_dir(base_dir))
-        self.path = _lock_path(self.base_dir, self.session_id)
-        self._fd: int | None = None
-
-    @property
-    def held(self) -> bool:
-        return self._fd is not None
-
-    def acquire(self, *, mode: str) -> SessionLock:
-        """Take the exclusive lock or raise ``session_in_use``."""
-        with _IN_PROCESS_LOCK:
-            if self.path in _IN_PROCESS_HELD or self._fd is not None:
-                raise _in_use_error(
-                    self.session_id, {"pid": os.getpid(), "mode": "this process"}
-                )
-            for _attempt in (1, 2):
-                fd = self._try_flock(mode)
-                if fd is not None:
-                    self._fd = fd
-                    _IN_PROCESS_HELD.add(self.path)
-                    return self
-            # Two rounds of open/flock/inode mismatches: someone is racing
-            # deletions on this session; refuse rather than double-lock.
-            raise _in_use_error(self.session_id, {})
-
-    def _try_flock(self, mode: str) -> int | None:
-        """One open -> flock -> inode-check round; ``None`` means retry."""
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                holder = _read_holder(self.path)
-                raise _in_use_error(self.session_id, holder) from None
-            if os.fstat(fd).st_ino != os.stat(self.path).st_ino:
-                # The file we locked was replaced or removed between open and
-                # flock; drop this descriptor and start over on the real file.
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                os.close(fd)
-                return None
-            os.fchmod(fd, 0o600)
-            os.ftruncate(fd, 0)
-            os.lseek(fd, 0, os.SEEK_SET)
-            record = {
-                "pid": os.getpid(),
-                "started_at": process_start_time(os.getpid()),
-                "mode": mode,
-                "acquired_at": now_iso(),
-            }
-            os.write(fd, json.dumps(record).encode("utf-8"))
-            os.fsync(fd)
-            return fd
-        except BaseException:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
-
-    def release(self) -> None:
-        """Idempotent unlock; also forget the in-process registration."""
-        with _IN_PROCESS_LOCK:
-            fd, self._fd = self._fd, None
-            _IN_PROCESS_HELD.discard(self.path)
-        if fd is None:
-            return
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-    def __enter__(self) -> SessionLock:
-        if self._fd is None:
-            raise SnowError(
-                "session_in_use",
-                "The session lock was not acquired; call acquire(mode=...) first.",
-            )
-        return self
-
-    def __exit__(self, *_exc: Any) -> None:
-        self.release()
-
-
-def is_session_locked(session_id: str, *, base_dir: Path | str | None = None) -> bool:
-    """Read-only occupancy probe for listings and the session picker."""
-    path = _lock_path(Path(resolve_config_dir(base_dir)), session_id)
-    if path in _IN_PROCESS_HELD:
-        return True
-    if not path.exists():
-        return False
-    try:
-        fd = os.open(path, os.O_RDWR)
-    except OSError:
-        return False
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
-    else:
-        # Acquired: nobody else holds it. Unlock immediately, touching nothing.
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        return False
-    finally:
-        os.close(fd)
-
-
 # ---- store ------------------------------------------------------------------------
 
 
@@ -410,7 +242,11 @@ def decode_cursor(token: str, cwd: str | None) -> tuple[str, int]:
             "The --cursor token is not a session listing cursor.",
             next_steps=("Rerun 'snow-agent agent sessions list' without --cursor.",),
         )
-    if doc.get("cwd") != cwd:
+    cursor_cwd = doc.get("cwd")
+    if cursor_cwd != cwd and not (
+        os.name == "nt" and isinstance(cursor_cwd, str) and cwd
+        and os.path.normcase(cursor_cwd) == os.path.normcase(cwd)
+    ):
         raise SnowError(
             "invalid_option_value",
             "The --cursor token belongs to a different --cwd filter.",
@@ -445,8 +281,8 @@ class SessionStore:
         self.base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
-            os.chmod(self.base_dir, 0o700)
-            os.chmod(self.lock_dir, 0o700)
+            fs.chmod_private(self.base_dir, 0o700)
+            fs.chmod_private(self.lock_dir, 0o700)
         except OSError:
             pass
 
@@ -456,6 +292,8 @@ class SessionStore:
         fresh = not self.db_path.exists()
         conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        if os.name == "nt":
+            conn.create_function("path_key", 1, os.path.normcase, deterministic=True)
         try:
             enable_session_wal(conn)
         except BaseException:
@@ -466,7 +304,7 @@ class SessionStore:
         conn.execute("PRAGMA synchronous=NORMAL")
         if fresh:
             try:
-                os.chmod(self.db_path, 0o600)
+                fs.chmod_private(self.db_path, 0o600)
             except OSError:
                 pass
         return conn
@@ -929,7 +767,7 @@ class SessionStore:
             failed: tuple[Path, OSError] | None = None
             for path in paths:
                 try:
-                    if path.parent.is_symlink():
+                    if fs.is_symlink_or_junction(path.parent):
                         raise OSError("Unexpected session directory symlink")
                     path.unlink(missing_ok=True)
                 except OSError as err:
@@ -942,12 +780,9 @@ class SessionStore:
                     "The index was deleted but the session JSONL could not be removed.",
                     details={"session_id": session_id, "path": str(path)},
                 ) from err
-            # Still holding the lock: removing the file cannot race a new
-            # acquirer because acquirers re-check the inode after flock.
-            try:
-                lock.path.unlink()
-            except FileNotFoundError:
-                pass
+            if os.name == "nt":
+                lock.release()
+            fs.unlink_lock(lock.path)
         finally:
             lock.release()
         log_event("agent_session_deleted", session_id=session_id)
@@ -1112,7 +947,7 @@ class SessionStore:
             return None
         try:
             row = conn.execute(
-                "SELECT * FROM sessions WHERE cwd = ?"
+                f"SELECT * FROM sessions WHERE {_CWD_FILTER}"
                 " ORDER BY updated_at DESC, seq DESC LIMIT 1",
                 (target,),
             ).fetchone()
@@ -1132,7 +967,7 @@ class SessionStore:
         where = ["1 = 1"]
         params: list[Any] = []
         if target is not None:
-            where.append("cwd = ?")
+            where.append(_CWD_FILTER)
             params.append(target)
         if cursor is not None:
             updated_at, seq = decode_cursor(cursor, target)

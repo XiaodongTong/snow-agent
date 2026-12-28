@@ -8,7 +8,6 @@ serialization itself runs end to end in test_delegation_loop.py.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import subprocess
@@ -18,6 +17,7 @@ import pytest
 
 from snow_agent.cli.app import run_cli
 from snow_agent.core import delegation, services, task_git, task_locks
+from snow_agent.core.platform_locks import lock_fd
 from snow_agent.core.task_store import TaskStore
 from snow_agent.runtime.worker import Worker, _Locks
 
@@ -136,15 +136,17 @@ def test_proj_lock_outside_git_uses_machine_fallback(
     locks_b.release()
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root is not stopped by directory permissions")
 def test_unwritable_git_dir_falls_back_to_machine_lock(
-    tmp_path: Path, machine_locks_dir: Path
+    tmp_path: Path, machine_locks_dir: Path, monkeypatch
 ) -> None:
     """A repository whose git dir cannot be written still gets a shared lock."""
     repo = make_repo(tmp_path / "repo")
     common_dir = repo / ".git"
     original_mode = common_dir.stat().st_mode & 0o777
-    common_dir.chmod(0o500)
+    if os.name == "nt" or os.geteuid() == 0:
+        (common_dir / task_locks.GIT_LOCK_PARENT).write_bytes(b"blocked")
+    else:
+        common_dir.chmod(0o500)
     try:
         locks_a = _Locks(TaskStore(_config_dir(tmp_path, "cfg-a")), "t-1")
         assert locks_a.acquire("repo", str(common_dir))
@@ -158,7 +160,6 @@ def test_unwritable_git_dir_falls_back_to_machine_lock(
         common_dir.chmod(original_mode)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root is not stopped by directory permissions")
 def test_no_usable_workspace_lock_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -171,7 +172,10 @@ def test_no_usable_workspace_lock_fails_closed(
     repo = make_repo(tmp_path / "repo")
     common_dir = repo / ".git"
     original_mode = common_dir.stat().st_mode & 0o777
-    common_dir.chmod(0o500)
+    if os.name == "nt" or os.geteuid() == 0:
+        (common_dir / task_locks.GIT_LOCK_PARENT).write_bytes(b"blocked")
+    else:
+        common_dir.chmod(0o500)
     not_a_directory = tmp_path / "machine-locks-is-a-file"
     not_a_directory.write_text("", encoding="utf-8")
     monkeypatch.setenv("SNOW_AGENT_MACHINE_LOCK_DIR", str(not_a_directory))
@@ -197,7 +201,7 @@ def test_legacy_config_dir_lock_still_excludes_newer_code(tmp_path: Path) -> Non
     # What such a release leaves behind: a held file that names no holder.
     old_fd = os.open(legacy, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(old_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert lock_fd(old_fd, blocking=False)
         locks = _Locks(store, "t-new")
         assert not locks.acquire("proj", key)
         assert locks.contention["path"] == str(legacy)

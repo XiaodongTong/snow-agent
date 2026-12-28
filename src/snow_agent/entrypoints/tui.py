@@ -93,6 +93,9 @@ def launch(
     )
 
     try:
+        if sys.platform == "win32":
+            from .agent_tui.terminal_win import check_terminal
+            check_terminal()
         validate_worktree_options(
             worktree=worktree,
             worktree_base=worktree_base,
@@ -107,10 +110,11 @@ def launch(
     from ..core.agent_models import load_models_config
     from ..core.agent_runtime import RuntimeSpec
     from ..core.chat_connection import ChatConnection
+    from ..core.platform_ipc import endpoint_exists
 
     try:
         config = None
-        if not (session_id and agent_live.endpoint(session_id).is_socket()):
+        if not (session_id and endpoint_exists(agent_live.endpoint(session_id))):
             config = load_models_config(config_path)
     except SnowError as err:
         if err.code in ("model_config_missing", "model_config_empty"):

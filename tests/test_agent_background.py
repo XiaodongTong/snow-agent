@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -26,6 +25,7 @@ from typing import Any
 
 import pytest
 
+from _platform_checks import powershell_child, probe_pid, shell_command
 from snow_agent.core import agent_loop, services
 from snow_agent.core.agent_background import (
     BG_COMPLETED_HEADER_PREFIX,
@@ -145,7 +145,7 @@ def _assert_pid_gone(pid: int, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            os.kill(pid, 0)
+            probe_pid(pid)
         except OSError:
             return
         time.sleep(0.05)
@@ -186,13 +186,24 @@ def test_mid_turn_background_completion_injects_at_safe_boundary_without_interru
     call_bg = AdapterToolCall(
         call_id="c_bg",
         name="Bash",
-        arguments={"command": "echo start; sleep 1.4; echo bg-finished", "timeout": 1},
+        arguments={
+            "command": shell_command(
+                "echo start; sleep 1.4; echo bg-finished",
+                "echo start; Start-Sleep -Milliseconds 1400; echo bg-finished",
+            ),
+            "timeout": 1,
+        },
     )
     # Second command finishes in 1s foreground (while bg-1 completes mid-flight!)
     call_fg = AdapterToolCall(
         call_id="c_fg",
         name="Bash",
-        arguments={"command": "sleep 0.8; echo fg-done", "timeout": 5},
+        arguments={
+            "command": shell_command(
+                "sleep 0.8; echo fg-done", "Start-Sleep -Milliseconds 800; echo fg-done"
+            ),
+            "timeout": 5,
+        },
     )
     session, adapter, tools = _build_session(
         tmp_path,
@@ -228,7 +239,12 @@ def test_mid_turn_background_completion_injects_at_safe_boundary_without_interru
         )
         assert last_req_text.count(f"{BG_COMPLETED_HEADER_PREFIX}bg-1]") == 1
         assert [m.role for m in adapter.requests[-1]] == [
-            "user", "assistant", "tool", "assistant", "tool", "user",
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+            "tool",
+            "user",
         ]
         assert "bg-finished" in last_req_text
         progress = [m.progress for m in session.conversation_history if m.progress]
@@ -347,7 +363,10 @@ def test_cancel_terminates_only_current_turns_background_commands(
         call_id="c_a",
         name="Bash",
         arguments={
-            "command": "echo $$ > a.pid; sleep 2.2; echo a-complete",
+            "command": shell_command(
+                "echo $$ > a.pid; sleep 2.2; echo a-complete",
+                "Set-Content -Encoding ascii a.pid $PID; Start-Sleep -Milliseconds 2200; echo a-complete",
+            ),
             "timeout": 1,
         },
     )
@@ -355,7 +374,10 @@ def test_cancel_terminates_only_current_turns_background_commands(
         call_id="c_b",
         name="Bash",
         arguments={
-            "command": "echo $$ > b.pid; sleep 30 & echo $! > b_child.pid; wait",
+            "command": shell_command(
+                "echo $$ > b.pid; sleep 30 & echo $! > b_child.pid; wait",
+                powershell_child("b_child.pid", "b.pid") + "$p.WaitForExit()",
+            ),
             "timeout": 1,
         },
     )
@@ -463,9 +485,7 @@ def test_resumed_session_informs_model_that_prior_bg_commands_no_longer_exist(
         assert BG_ORPHANED_HEADER_PREFIX in session.history[0].parts[0].text
         assert "bg-1" in session.history[0].parts[0].text
 
-        events = asyncio.run(
-            _collect_turn(session, "what happened to the tests?")
-        )
+        events = asyncio.run(_collect_turn(session, "what happened to the tests?"))
         assert isinstance(events[-1], TurnFinished)
         # The one-time notice was injected into the turn & persisted
         sent_texts = [
@@ -517,7 +537,12 @@ models:
         name="Bash",
         arguments={
             "command": (
-                "echo $$ > run.pid; sleep 1.4; sleep 30 & echo $! > late.txt; echo run-bg-ok"
+                shell_command(
+                    "echo $$ > run.pid; sleep 1.4; sleep 30 & echo $! > late.txt; echo run-bg-ok",
+                    "Set-Content -Encoding ascii run.pid $PID; Start-Sleep -Milliseconds 1400; "
+                    + powershell_child("late.txt")
+                    + "echo run-bg-ok",
+                )
             ),
             "timeout": 1,
         },
@@ -563,24 +588,40 @@ def test_background_exit_does_not_repeat_files_reported_by_an_earlier_turn(
     for i in range(28):
         (ws / f"{i}.md").write_text("before")
     # Keep the command alive until the foreground changes have been reported.
-    command = "while [ ! -f ../release ]; do sleep 0.02; done"
+    command = shell_command(
+        "while [ ! -f ../release ]; do sleep 0.02; done",
+        "while (!(Test-Path ../release)) {Start-Sleep -Milliseconds 20}",
+    )
     if rewrite:
         command += "; printf before > 0.md; printf late > new.md"
-    session, _, tools = _build_session(ws, monkeypatch, [
-        _tool_step(AdapterToolCall("bg", "Bash", {"command": command, "background": True})),
-        _tool_step(AdapterToolCall("fg", "Bash", {
-            "command": 'for file in *.md; do printf after > "$file"; done',
-        })),
-        _tool_step(AdapterToolCall("write", "Write", {"file_path": "new.md", "content": "new"})),
-        _reply_step("edited"),
-        _reply_step("check finished"),
-        _tool_step(AdapterToolCall("check", "Bash", {"command": "ls"})),
-        _reply_step("checked"),
-    ])
+    session, _, tools = _build_session(
+        ws,
+        monkeypatch,
+        [
+            _tool_step(AdapterToolCall("bg", "Bash", {"command": command, "background": True})),
+            _tool_step(
+                AdapterToolCall(
+                    "fg",
+                    "Bash",
+                    {
+                        "command": 'for file in *.md; do printf after > "$file"; done',
+                    },
+                )
+            ),
+            _tool_step(
+                AdapterToolCall("write", "Write", {"file_path": "new.md", "content": "new"})
+            ),
+            _reply_step("edited"),
+            _reply_step("check finished"),
+            _tool_step(AdapterToolCall("check", "Bash", {"command": "ls"})),
+            _reply_step("checked"),
+        ],
+    )
 
     async def run() -> None:
         completed = asyncio.Event()
         loop = asyncio.get_running_loop()
+
         def on_event(kind: str, payload: Any) -> None:
             if kind == "completed":
                 loop.call_soon_threadsafe(completed.set)
@@ -596,15 +637,16 @@ def test_background_exit_does_not_repeat_files_reported_by_an_earlier_turn(
         notification = tools.background.pop_next_delivery()
         assert notification.exit_code == 0
         second = [
-            event async for event in session.run_turn(
-                format_background_notification(notification), "k",
+            event
+            async for event in session.run_turn(
+                format_background_notification(notification),
+                "k",
                 initial_notifications=(notification,),
             )
         ]
         assert isinstance(second[-1], TurnFinished)
         assert set(second[-1].files) == (
-            {FileChange("0.md", "modified"), FileChange("new.md", "modified")}
-            if rewrite else set()
+            {FileChange("0.md", "modified"), FileChange("new.md", "modified")} if rewrite else set()
         )
         assert (await _collect_turn(session, "check again"))[-1].files == ()
 
@@ -626,8 +668,11 @@ def test_backgrounded_command_with_clipped_result_still_reports_late_writes(
         name="Bash",
         arguments={
             "command": (
-                "head -c 70000 /dev/zero | tr '\\0' x; echo $$ > run.pid; "
-                "sleep 1.4; echo ready > late.txt; echo run-bg-ok"
+                shell_command(
+                    "head -c 70000 /dev/zero | tr '\\0' x; echo $$ > run.pid; "
+                    "sleep 1.4; echo ready > late.txt; echo run-bg-ok",
+                    "[Console]::Write('x'*70000); Set-Content -Encoding ascii run.pid $PID; Start-Sleep -Milliseconds 1400; Set-Content -Encoding ascii late.txt ready; echo run-bg-ok",
+                )
             ),
             "background": True,
         },
@@ -650,8 +695,10 @@ def test_backgrounded_command_with_clipped_result_still_reports_late_writes(
         assert await session.background.wait_for_change(timeout=5)
         notification = tools.background.pop_next_delivery()
         second = [
-            ev async for ev in session.run_turn(
-                format_background_notification(notification), "k",
+            ev
+            async for ev in session.run_turn(
+                format_background_notification(notification),
+                "k",
                 initial_notifications=(notification,),
             )
         ]
@@ -662,12 +709,14 @@ def test_backgrounded_command_with_clipped_result_still_reports_late_writes(
         assert isinstance(first[-1], TurnFinished) and isinstance(second[-1], TurnFinished)
         assert notification.exit_code == 0 and "run-bg-ok" in notification.stdout
         # The premise: the loop clipped the oversized result, so ``data`` is text.
-        clipped = json.loads(next(
-            part.content
-            for message in adapter.requests[1]
-            for part in message.parts
-            if isinstance(part, ToolResultPart)
-        ))
+        clipped = json.loads(
+            next(
+                part.content
+                for message in adapter.requests[1]
+                for part in message.parts
+                if isinstance(part, ToolResultPart)
+            )
+        )
         assert clipped["truncated"] is True and isinstance(clipped["data"], str)
         assert first[-1].files == (FileChange("run.pid", "created"),)
         assert second[-1].files == (FileChange("late.txt", "created"),)
@@ -687,7 +736,13 @@ def test_goal_waits_for_worker_background_before_verification_and_keeps_check_ti
     call_bg = AdapterToolCall(
         call_id="c_goal_bg",
         name="Bash",
-        arguments={"command": "sleep 1.4; echo done > artifact.txt", "timeout": 1},
+        arguments={
+            "command": shell_command(
+                "sleep 1.4; echo done > artifact.txt",
+                "Start-Sleep -Milliseconds 1400; Set-Content -Encoding ascii artifact.txt done",
+            ),
+            "timeout": 1,
+        },
     )
     session, _adapter, tools = _build_session(
         tmp_path,
@@ -724,9 +779,7 @@ def test_goal_waits_for_worker_background_before_verification_and_keeps_check_ti
             for idx, ev in enumerate(events)
             if isinstance(ev, GoalWorkerEvent) and isinstance(ev.event, TurnFinished)
         ]
-        check_starts = [
-            idx for idx, ev in enumerate(events) if isinstance(ev, GoalCheckStarted)
-        ]
+        check_starts = [idx for idx, ev in enumerate(events) if isinstance(ev, GoalCheckStarted)]
         assert len(worker_finishes) == 2
         assert len(check_starts) == 1
         assert check_starts[0] > worker_finishes[-1]
@@ -740,13 +793,17 @@ def test_goal_check_still_hard_terminates_on_check_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Goal ``--check`` commands still fail and kill their process group on ``--check-timeout``."""
-    session, _adapter, tools = _build_session(
-        tmp_path, monkeypatch, [_reply_step("round 1 done")]
-    )
+    session, _adapter, tools = _build_session(tmp_path, monkeypatch, [_reply_step("round 1 done")])
     machine = GoalStateMachine(
         objective="verify check timeout",
         criteria=GoalCriteria(
-            checks=("sleep 30 & echo $! > chk.pid; wait",), reviewer=False
+            checks=(
+                shell_command(
+                    "sleep 30 & echo $! > chk.pid; wait",
+                    powershell_child("chk.pid") + "$p.WaitForExit()",
+                ),
+            ),
+            reviewer=False,
         ),
         budget=GoalBudget(max_rounds=1, check_timeout_seconds=1),
     )

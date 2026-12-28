@@ -56,6 +56,9 @@ def locale_ps(tmp_path, monkeypatch):
 
 def test_process_start_time_pins_c_locale(locale_ps) -> None:
     """The caller's locale never leaks into the recorded start time."""
+    if os.name == "nt":
+        assert process_start_time(os.getpid()).startswith("win:")
+        return
     assert process_start_time(os.getpid()) == C_TIME
     # the legacy path still sees the caller's locale, for old-format records
     assert util._native_start_time(os.getpid()) == ZH_TIME
@@ -66,7 +69,10 @@ def test_real_ps_output_is_locale_stable(monkeypatch) -> None:
     monkeypatch.setenv("LC_ALL", "zh_CN.UTF-8")
     start = process_start_time(os.getpid())
     assert start is not None
-    assert util._parse_ps_start_time(start) is not None
+    if os.name == "nt":
+        assert start.startswith("win:") and start[4:].isdigit()
+    else:
+        assert util._parse_ps_start_time(start) is not None
     assert process_alive(os.getpid(), start) is True
 
 
@@ -83,6 +89,7 @@ def test_start_time_parsing_handles_padding() -> None:
 
 def test_identity_matches_across_recorded_locales(monkeypatch) -> None:
     """Records in C, zh or ja format all identify the same running process."""
+    monkeypatch.setattr(util.pp, "WINDOWS", False)
     monkeypatch.setattr(util, "process_start_time", lambda pid: C_TIME)
     monkeypatch.setattr(util, "_native_start_time", lambda pid: ZH_TIME)
     assert process_alive(4242, C_TIME) is True
@@ -95,6 +102,7 @@ def test_identity_detects_exit_and_pid_reuse(monkeypatch) -> None:
     assert process_alive(None, C_TIME) is False
     monkeypatch.setattr(util, "process_start_time", lambda pid: None)
     assert process_alive(4242, C_TIME) is False
+    monkeypatch.setattr(util.pp, "WINDOWS", False)
     monkeypatch.setattr(util, "process_start_time", lambda pid: C_TIME)
     monkeypatch.setattr(util, "_native_start_time", lambda pid: ZH_TIME)
     # same pid, different start second: the pid was recycled
@@ -108,6 +116,7 @@ def test_identity_detects_exit_and_pid_reuse(monkeypatch) -> None:
 
 
 def test_no_recorded_time_still_checks_existence(monkeypatch) -> None:
+    monkeypatch.setattr(util.pp, "WINDOWS", False)
     monkeypatch.setattr(util, "process_start_time", lambda pid: C_TIME)
     assert process_alive(4242) is True
     assert process_alive(4242, None) is True
@@ -124,6 +133,7 @@ def test_daemon_pid_file_with_legacy_zh_time_is_recognized(
         json.dumps({"pid": os.getpid(), "started_at": ZH_TIME}) + "\n",
         encoding="utf-8",
     )
+    monkeypatch.setattr(util.pp, "WINDOWS", False)
     monkeypatch.setattr(util, "process_start_time", lambda pid: C_TIME)
     control = DaemonControl()
     assert control.running_pid() == os.getpid()

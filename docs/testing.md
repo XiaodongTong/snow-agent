@@ -1,5 +1,13 @@
 # 测试分层与交互式链路回归
 
+## Windows 验证
+
+在 GitHub Actions 手动运行 `Windows verification` 可在 `windows-latest` 上分别用 Python 3.10 至 3.13 执行默认套件和隔离安装检查，并用 Python 3.12 构建和冒烟验证独立 ZIP。该工作流只有仓库读取权限，不发布版本。
+
+在 Windows Terminal 下用 PowerShell 7 和 Windows PowerShell 5.1 分别检查首跑、中文组词、换行与发送、Plan 切换、图片粘贴、窗口缩放、断开接入和退出工作区提示。用 `snow daemon start`、`status` 和 `stop` 检查脱离终端的运行状态。跨设备验收需在可信局域网内分别从 Windows 发起和接收配对、委派。
+
+运行 `python script/run_tests.py`。POSIX PTY 用例在 Windows 跳过，`test_agent_tui_terminal_win.py` 在各平台覆盖控制台模式、输入记录、游标、缩放与 EOF。`test_platform_primitives.py` 覆盖跨进程锁、原子发布、进程身份与清理、回环认证。Windows 发布前用 `python -m build`、`python script/check_distribution.py dist/*.whl dist/*.tar.gz` 和 `python script/build_standalone.py --mode onedir --target windows-x86_64` 验证两个入口与资源。
+
 ## 命令入口与按改动选测
 
 从仓库根目录运行 `python script/run_tests.py`。脚本原样转发 pytest 参数，从启动到收集、执行和清理共用 5 分钟预算。到 295 秒仍在运行时，脚本中断 pytest 进程组，最多给 4 秒清理，然后强制停止并返回退出码 `124`。仓库不再配置 GitHub 上的测试工作流。
@@ -8,7 +16,7 @@
 
 开发依赖通过 `python -m pip install -e '.[dev]'` 安装。pytest 通过 `pytest-xdist` 按逻辑 CPU 数分配进程，最多 8 个。可用 `-n 0` 调试单个用例。默认套件覆盖单元测试、组件测试与非委派的进程级回归。`-m e2e` 选择全部真实进程回归，`-m e2e_delegation` 选择真实 daemon/worker 委派矩阵，`-m ""` 清除默认过滤，适合指定委派用例或合并选择不同标记的文件。
 
-按本次 diff 选择对应模块的文件或用例，将所需选择合并到一次调用，避免定向测试与默认套件重复。测试只覆盖 `src/snow_agent` 的核心功能、真实链路与生产代码门禁，不为本仓库开发运维配套（`skills/`、`.agents/skills/`、`script/`、CI 工作流）或门禁脚本自身写测试，也不在产品测试中绑定仓库自身配套文件。只改测试文件时跑该文件自身。只改仓库文档或开发运维 Skill 文本时无需运行测试（改动随包内置 Skill 时跑 `tests/test_agent_skills.py`）。影响面收窄不到具体文件时跑默认套件。分支 push 的 CI 跑默认套件（`s-tag` 推送的 tag 与分支指向同一提交）。下表中的参数均追加到 `python script/run_tests.py` 后。
+按本次 diff 选择对应模块的文件或用例，将所需选择合并到一次调用，避免定向测试与默认套件重复。测试只覆盖 `src/snow_agent` 的核心功能、真实链路与生产代码门禁，不为本仓库开发运维配套（`skills/`、`.agents/skills/`、`script/`、CI 工作流）或门禁脚本自身写测试，也不在产品测试中绑定仓库自身配套文件。只改测试文件时跑该文件自身。只改仓库文档或开发运维 Skill 文本时无需运行测试（改动随包内置 Skill 时跑 `tests/test_agent_skills.py`）。影响面收窄不到具体文件时跑默认套件。下表中的参数均追加到 `python script/run_tests.py` 后。
 
 | 改动范围 | 必跑命令 |
 | --- | --- |

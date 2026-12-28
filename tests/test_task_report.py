@@ -8,8 +8,10 @@ from pathlib import Path
 
 import pytest
 
+from _platform_checks import assert_private
 from snow_agent.cli.app import run_cli
 from snow_agent.core import delegation, task_ipc
+from snow_agent.core.platform_ipc import endpoint_exists
 from snow_agent.core.task_store import TaskStore, sha256_hex
 from test_task_units import git, make_repo
 
@@ -32,8 +34,9 @@ def report_task(tmp_path, monkeypatch):
     store.update_task(task_id, state="running", stage="implement")
     worker._ensure_ipc()
     endpoint = store.socket_path(task_id)
-    assert endpoint.is_socket() and endpoint.stat().st_mode & 0o777 == 0o600
-    assert endpoint.parent.stat().st_mode & 0o777 == 0o700
+    assert endpoint_exists(endpoint)
+    assert_private(endpoint, 0o600)
+    assert_private(endpoint.parent, 0o700)
 
     def round_at(stage):
         prior = store.active_attempt(task_id, store.get_task(task_id)["stage"])

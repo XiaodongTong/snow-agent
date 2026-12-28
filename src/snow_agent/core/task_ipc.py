@@ -18,6 +18,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from . import platform_fs as fs
+from . import platform_ipc as ipc
 from . import task_addenda, task_checkpoint, task_contract, task_git, task_socket
 from .errors import SnowError
 from .task_policy import is_free_workflow
@@ -70,18 +72,15 @@ class TaskIpcServer:
 
     def start(self) -> None:
         task_socket.prepare(self.path, self._config_dir)
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            server.bind(str(self.path))
+            server, self._auth = ipc.listen_sync(self.path)
         except OSError as err:
-            server.close()
             if err.errno == errno.ENAMETOOLONG or "AF_UNIX path too long" in str(err):
                 raise task_socket.path_error(self.path, self._config_dir) from err
             raise
         self._server = server
         try:
-            os.chmod(self.path, 0o600)
-            server.listen(4)
+            fs.chmod_private(self.path, 0o600)
             server.settimeout(0.5)
             self._thread = threading.Thread(target=self._serve, daemon=True)
             self._thread.start()
@@ -101,6 +100,8 @@ class TaskIpcServer:
                 break
             try:
                 try:
+                    if not ipc.authenticate_sync(conn, self._auth):
+                        continue
                     request = _recv_json_line(conn, _MAX_REQUEST_BYTES)
                     response = self._handler(request)
                 except SnowError as err:
@@ -275,7 +276,7 @@ def _commit_report(store: TaskStore, task_id: str, attempt_id: str, message: str
     message_path = store.evidence_dir(task_id) / f"{attempt_id}-commit-message.txt"
     message_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     message_path.write_text(message, encoding="utf-8")
-    os.chmod(message_path, 0o600)
+    fs.chmod_private(message_path, 0o600)
     done = {
         step["detail"]["repo"] for step in store.steps_for(task_id, kind="commit_done")
     }
@@ -390,7 +391,7 @@ def handle_report(
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(tmp, persisted)
-    os.chmod(persisted, 0o600)
+    fs.chmod_private(persisted, 0o600)
     if stage == "implemented":
         return _record_implementation(
             store, task_id, attempt_id, digest, str(persisted), snapshots, require_active=True,
@@ -455,10 +456,9 @@ def _request(payload: dict[str, Any], *, timeout_s: float) -> dict[str, Any]:
             " (SNOW_TASK_SOCKET is not set).",
             next_steps=("It is invoked by the agent using the prompt Snow injects.",),
         )
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    client.settimeout(timeout_s)
+    client = None
     try:
-        client.connect(sock_path)
+        client = ipc.connect_local_sync(Path(sock_path), timeout=timeout_s)
         client.sendall(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
         chunks: list[bytes] = []
         while True:
@@ -478,7 +478,8 @@ def _request(payload: dict[str, Any], *, timeout_s: float) -> dict[str, Any]:
             ),
         ) from err
     finally:
-        client.close()
+        if client is not None:
+            client.close()
     try:
         response = json.loads(b"".join(chunks).decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as err:
@@ -793,7 +794,7 @@ def _write_evidence(
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(tmp, persisted)
-    os.chmod(persisted, 0o600)
+    fs.chmod_private(persisted, 0o600)
     return digest, str(persisted)
 
 

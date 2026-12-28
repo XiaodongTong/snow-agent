@@ -10,6 +10,7 @@ from dataclasses import replace
 import pytest
 
 from _agent_tui_harness import make_app, make_entries, wait_until
+from _platform_checks import assert_private
 from snow_agent.cli.app import run_cli
 from snow_agent.core import agent_loop
 from snow_agent.core.agent_capability_tools import AgentTools
@@ -428,7 +429,7 @@ def test_migration_checkpoint_restart_atomicity_corruption_and_delete(tmp_path):
             assert db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() == (
                 "2",
             )
-            assert backup.stat().st_mode & 0o777 == 0o600
+            assert_private(backup, 0o600)
         assert statuses(manual(s, c)) == ["started", "completed"]
         after = SessionStore(store.base_dir).load_session(SID, include_turns=True)
         assert after == replace(before, checkpoint=s.checkpoint)

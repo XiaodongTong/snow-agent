@@ -10,13 +10,14 @@ from *now*, so a sleeping machine triggers each due job once, not N times.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import uuid
 from datetime import datetime
 from datetime import timezone as dt_timezone
 from typing import Any
 
+from . import platform_fs as fs
+from . import platform_proc as pp
 from .errors import SnowError
 from .job_schedule import compute_next_run
 from .job_store import JobStore
@@ -107,14 +108,13 @@ def _spawn_runner(job_name: str, run_id: str) -> int:
     log_path = logs_dir / f"job-{run_id}.log"
     log = open(log_path, "ab", buffering=0)  # noqa: SIM115 - closed below
     try:
-        os.chmod(log_path, 0o600)
-        proc = subprocess.Popen(
+        fs.chmod_private(log_path, 0o600)
+        proc = pp.spawn_detached(
             module_command("snow_agent.runtime.job_runner", run_id),
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
-            cwd="/",
+            cwd=str(base_dir) if pp.WINDOWS else "/",
         )
     finally:
         log.close()

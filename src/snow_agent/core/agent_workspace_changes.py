@@ -17,6 +17,7 @@ from .agent_ignore import IgnoreRules
 from .agent_shell_readonly import is_readonly_shell
 from .agent_tools import FileChange
 from .agent_workspace_git import GitWorktree
+from .platform_fs import is_symlink_or_junction, open_regular
 
 MAX_ENTRIES = 20_000
 MAX_DIRECTORIES = 1_024
@@ -79,7 +80,7 @@ class _HashBudget:
         if size <= min(self.remaining, MAX_FILE_BYTES):
             self.remaining -= size
             try:
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                fd = open_regular(path, os.O_RDONLY)
                 with os.fdopen(fd, "rb") as handle:
                     if stat.S_ISREG(os.fstat(fd).st_mode):
                         digest = hashlib.sha256(handle.read(size)).digest()
@@ -103,7 +104,7 @@ def _capture(root: Path, previous: Snapshot | None, exclude: str | None = None) 
         directory, parts, rules = queue.popleft()
         try:
             if directory != root:
-                if directory.is_symlink():
+                if is_symlink_or_junction(directory):
                     continue
                 rules = rules.enter(directory, root)
             with os.scandir(directory) as entries:
@@ -111,7 +112,7 @@ def _capture(root: Path, previous: Snapshot | None, exclude: str | None = None) 
                     if not entries_left:
                         return result
                     entries_left -= 1
-                    if entry.name == ".git" or entry.path == exclude:
+                    if os.path.normcase(entry.name) == ".git" or entry.path == exclude:
                         continue
                     child = (*parts, entry.name)
                     name = "/".join(child)
@@ -119,7 +120,9 @@ def _capture(root: Path, previous: Snapshot | None, exclude: str | None = None) 
                     try:
                         # Session output and storage require UTF-8 paths.
                         entry.name.encode("utf-8")
-                        if entry.is_symlink():
+                        if entry.is_symlink() or (
+                            os.name == "nt" and is_symlink_or_junction(Path(entry.path))
+                        ):
                             continue
                         is_dir = entry.is_dir(follow_symlinks=False)
                         if rules.ignored(child, is_dir):
@@ -143,7 +146,7 @@ def _capture(root: Path, previous: Snapshot | None, exclude: str | None = None) 
 def _visible(root: Path, name: str) -> bool:
     """Check a direct write beyond the scan budget without walking its siblings."""
     path = Path(name)
-    if path.is_absolute() or ".." in path.parts or ".git" in (root / path).parts:
+    if path.anchor or ".." in path.parts or ".git" in map(os.path.normcase, (root / path).parts):
         return False
     rules = IgnoreRules.for_directory(root, root)
     current = root
@@ -151,7 +154,7 @@ def _visible(root: Path, name: str) -> bool:
         for depth, part in enumerate(path.parts, 1):
             current /= part
             is_dir = depth < len(path.parts)
-            if current.is_symlink() or rules.ignored(path.parts[:depth], is_dir):
+            if is_symlink_or_junction(current) or rules.ignored(path.parts[:depth], is_dir):
                 return False
             if is_dir:
                 rules = rules.enter(current, root)

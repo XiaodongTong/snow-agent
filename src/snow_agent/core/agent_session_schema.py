@@ -17,6 +17,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import platform_fs as fs
 from .agent_session_jsonl import indexed_write, migrate_buddy_messages, migrate_messages
 from .errors import SnowError
 
@@ -171,7 +172,7 @@ def backup_session_db(db_path: Path, version: int, timestamp: str, connect) -> P
             source.backup(target)
         finally:
             target.close()
-    os.chmod(backup_path, 0o600)
+    fs.chmod_private(backup_path, 0o600)
     return backup_path
 
 

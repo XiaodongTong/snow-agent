@@ -24,6 +24,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from _platform_checks import powershell_child, probe_pid
+from _platform_checks import shell_command as _command
 from snow_agent.core import agent_shell
 from snow_agent.core.agent_shell import (
     _BUDGET_MARK,
@@ -50,6 +52,10 @@ from snow_agent.core.agent_tools import WorkspaceTools
 LOOP_TOOL_RESULT_LIMIT = 64 * 1024
 
 
+WINDOWS = os.name == "nt"
+_PS_CHILD = powershell_child("child.pid", "self.pid")
+
+
 def make_tools(root: Path) -> WorkspaceTools:
     """Tools bound to the resolved workspace root (tmp paths are /private/...)."""
     return WorkspaceTools(root.resolve())
@@ -73,7 +79,7 @@ def _assert_pid_gone(pid: int, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            os.kill(pid, 0)
+            probe_pid(pid)
         except OSError:
             return
         time.sleep(0.05)
@@ -92,7 +98,17 @@ def workspace(tmp_path: Path) -> Path:
 
 def test_bash_exit_codes_and_streams(workspace: Path) -> None:
     tools = make_tools(workspace)
-    data = ok(tools.execute("Bash", {"command": "echo out; echo err 1>&2; exit 3"}))
+    data = ok(
+        tools.execute(
+            "Bash",
+            {
+                "command": _command(
+                    "echo out; echo err 1>&2; exit 3",
+                    "echo out; [Console]::Error.WriteLine('err'); exit 3",
+                )
+            },
+        )
+    )
     assert data == {
         "exit_code": 3,
         "stdout": "out\n",
@@ -101,45 +117,80 @@ def test_bash_exit_codes_and_streams(workspace: Path) -> None:
         "truncated": False,
     }
     assert "note" not in data
-    assert ok(tools.execute("Bash", {"command": "true"}))["exit_code"] == 0
+    assert ok(tools.execute("Bash", {"command": _command("true", "exit 0")}))["exit_code"] == 0
 
 
 def test_bash_cwd_is_workspace_root(workspace: Path) -> None:
     tools = make_tools(workspace)
-    data = ok(tools.execute("Bash", {"command": "pwd -P"}))
+    data = ok(tools.execute("Bash", {"command": _command("pwd -P", "(Get-Location).Path")}))
     assert data["stdout"].strip() == str(tools.root)
 
 
 def test_bash_stdin_is_closed(workspace: Path) -> None:
     tools = make_tools(workspace)
     # cat would block until the timeout if stdin were not DEVNULL
-    data = ok(tools.execute("Bash", {"command": "cat", "timeout": 5}))
+    data = ok(
+        tools.execute(
+            "Bash",
+            {
+                "command": _command("cat", "[Console]::Write([Console]::In.ReadToEnd())"),
+                "timeout": 5,
+            },
+        )
+    )
     assert data["exit_code"] == 0 and data["stdout"] == ""
 
 
-def test_bash_environment_inherited(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_bash_environment_inherited(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SNOW_AGENT_TOOL_TEST_VAR", "inherited-value")
     tools = make_tools(workspace)
-    data = ok(tools.execute("Bash", {"command": 'printf "%s" "$SNOW_AGENT_TOOL_TEST_VAR"'}))
+    data = ok(
+        tools.execute(
+            "Bash",
+            {
+                "command": _command(
+                    'printf "%s" "$SNOW_AGENT_TOOL_TEST_VAR"',
+                    "[Console]::Write($env:SNOW_AGENT_TOOL_TEST_VAR)",
+                )
+            },
+        )
+    )
     assert data["stdout"] == "inherited-value"
 
 
 def test_bash_runs_under_bash(workspace: Path) -> None:
     tools = make_tools(workspace)
-    data = ok(tools.execute("Bash", {"command": 'printf "%s" "$BASH_VERSION"'}))
+    data = ok(
+        tools.execute(
+            "Bash",
+            {
+                "command": _command(
+                    'printf "%s" "$BASH_VERSION"', "$PSVersionTable.PSVersion.ToString()"
+                )
+            },
+        )
+    )
     assert data["stdout"] != ""  # empty would mean the sh fallback
 
 
 def test_bash_timeout_boundary_values(workspace: Path) -> None:
     tools = make_tools(workspace)
-    assert ok(
-        tools.execute("Bash", {"command": "true", "timeout": MAX_BASH_TIMEOUT_SECONDS})
-    )["exit_code"] == 0
-    assert ok(
-        tools.execute("Bash", {"command": "true", "timeout": MIN_BASH_TIMEOUT_SECONDS})
-    )["exit_code"] == 0
+    assert (
+        ok(
+            tools.execute(
+                "Bash", {"command": _command("true", "exit 0"), "timeout": MAX_BASH_TIMEOUT_SECONDS}
+            )
+        )["exit_code"]
+        == 0
+    )
+    assert (
+        ok(
+            tools.execute(
+                "Bash", {"command": _command("true", "exit 0"), "timeout": MIN_BASH_TIMEOUT_SECONDS}
+            )
+        )["exit_code"]
+        == 0
+    )
 
 
 # ---- timeout, background handoff and signals -------------------------------------------
@@ -155,6 +206,9 @@ def test_bash_defaults_and_schema_teach_background_handoff() -> None:
     assert "24-hour" in desc or "24 hour" in desc
     for schema in (BASH_SCHEMA, RunBashLimits.from_env().schema()):
         help_text = schema["description"]
+        if WINDOWS:
+            assert "PowerShell" in help_text and "entire process tree" in help_text
+            continue
         assert "process group" in help_text and "terminated" in help_text
         assert "nohup" in help_text and "setsid" in help_text
         assert "background: true" in help_text and "no trailing &" in help_text
@@ -168,7 +222,10 @@ def test_bash_exceeding_foreground_wait_hands_off_to_background(workspace: Path)
         result = tools.execute(
             "Bash",
             {
-                "command": "echo before-handoff; sleep 1.6; echo after-handoff",
+                "command": _command(
+                    "echo before-handoff; sleep 1.6; echo after-handoff",
+                    "echo before-handoff; Start-Sleep -Milliseconds 1600; echo after-handoff",
+                ),
                 "timeout": 1,
             },
         )
@@ -204,13 +261,23 @@ def test_bash_workdir_sets_the_working_directory(workspace: Path) -> None:
     tools = make_tools(workspace)
     sub = str((workspace / "sub").resolve())
     # workspace-relative and absolute alike; the default stays the workspace
-    data = ok(tools.execute("Bash", {"command": "pwd -P", "workdir": "sub"}))
+    data = ok(
+        tools.execute(
+            "Bash", {"command": _command("pwd -P", "(Get-Location).Path"), "workdir": "sub"}
+        )
+    )
     assert data["stdout"].strip() == sub
     assert (
-        ok(tools.execute("Bash", {"command": "pwd -P", "workdir": sub}))["stdout"].strip()
+        ok(
+            tools.execute(
+                "Bash", {"command": _command("pwd -P", "(Get-Location).Path"), "workdir": sub}
+            )
+        )["stdout"].strip()
         == sub
     )
-    assert ok(tools.execute("Bash", {"command": "pwd -P"}))["stdout"].strip() == str(tools.root)
+    assert ok(tools.execute("Bash", {"command": _command("pwd -P", "(Get-Location).Path")}))[
+        "stdout"
+    ].strip() == str(tools.root)
     # a working directory that is missing or not a directory fails before anything runs
     result = tools.execute("Bash", {"command": "pwd > ran.txt", "workdir": "missing"})
     assert result["error"]["code"] == "not_found"
@@ -259,7 +326,7 @@ def test_bash_timeout_given_in_milliseconds(workspace: Path) -> None:
         assert time.monotonic() - started < 3
         assert ok(result)["backgrounded"] is True
         assert result["note"] == (
-            'Parameter \'timeout\' was sent as {"timeout_ms": 1000} and applied as 1.'
+            "Parameter 'timeout' was sent as {\"timeout_ms\": 1000} and applied as 1."
         )
     finally:
         tools.close()
@@ -271,12 +338,15 @@ def test_bash_timeout_given_in_milliseconds(workspace: Path) -> None:
     )
 
 
-@pytest.mark.parametrize("default,maximum,expected", [
-    ("0", "invalid", (600, 7200)),
-    ("650000", "3000000", (650, 7200)),
-    ("9000000", "7200000", (9000, 9000)),
-    ("invalid", "14400000", (600, 14400)),
-])
+@pytest.mark.parametrize(
+    "default,maximum,expected",
+    [
+        ("0", "invalid", (600, 7200)),
+        ("650000", "3000000", (650, 7200)),
+        ("9000000", "7200000", (9000, 9000)),
+        ("invalid", "14400000", (600, 14400)),
+    ],
+)
 def test_run_background_limits_match_schema_and_validation(
     workspace, monkeypatch, default, maximum, expected
 ):
@@ -290,7 +360,9 @@ def test_run_background_limits_match_schema_and_validation(
     assert schema["parameters"]["properties"]["background_timeout"]["maximum"] == expected[1]
     assert "24-hour" not in str(schema)
     for invalid in (0, True, expected[1] + 1):
-        result = tools.execute("Bash", {"command": "true", "background_timeout": invalid})
+        result = tools.execute(
+            "Bash", {"command": _command("true", "exit 0"), "background_timeout": invalid}
+        )
         assert result["error"]["code"] == "invalid_params"
     tools.set_run_limits(None)
     assert next(s for s in tools.schemas() if s["name"] == "Bash") == BASH_SCHEMA
@@ -306,9 +378,16 @@ def test_run_automatic_handoff_gets_full_background_budget(workspace, monkeypatc
         assert started["hard_timeout_seconds"] == 600
         tools.background.stop_for_model(started["command_id"])
         tools.background.pop_next_delivery()
-        second = ok(tools.execute("Bash", {
-            "command": "sleep 30", "background": True, "background_timeout": 1,
-        }))
+        second = ok(
+            tools.execute(
+                "Bash",
+                {
+                    "command": "sleep 30",
+                    "background": True,
+                    "background_timeout": 1,
+                },
+            )
+        )
         assert second["foreground_wait_seconds"] == second["hard_timeout_seconds"] == 1
         deadline = time.monotonic() + 5
         while not tools.background.has_pending_deliveries and time.monotonic() < deadline:
@@ -332,7 +411,12 @@ def test_bash_hard_timeout_kills_process_group_and_notifies(
         data = ok(
             tools.execute(
                 "Bash",
-                {"command": "sleep 30 & echo $! > child.pid; wait", "timeout": 1},
+                {
+                    "command": _command(
+                        "sleep 30 & echo $! > child.pid; wait", _PS_CHILD + "$p.WaitForExit()"
+                    ),
+                    "timeout": 1,
+                },
             )
         )
         assert data["backgrounded"] is True
@@ -345,7 +429,9 @@ def test_bash_hard_timeout_kills_process_group_and_notifies(
         notif = tools.background.pop_next_delivery()
         assert notif is not None
         assert notif.timed_out is True
-        assert isinstance(notif.exit_code, int) and notif.exit_code < 0
+        assert isinstance(notif.exit_code, int) and (
+            notif.exit_code == 1 if WINDOWS else notif.exit_code < 0
+        )
         assert notif.note and "hard runtime limit" in notif.note
         assert "remaining child processes" not in notif.note
         _assert_pid_gone(child_pid)
@@ -357,19 +443,33 @@ def test_bash_standalone_hard_timeout_kills_process_group(workspace: Path) -> No
     """Standalone BashTool (used by Goal deterministic checks) keeps strict
     hard-timeout termination at ``timeout``."""
     bash = BashTool(workspace.resolve())
-    result = bash.execute({"command": "sleep 30 & echo $! > child.pid; wait", "timeout": 1})
+    result = bash.execute(
+        {
+            "command": _command(
+                "sleep 30 & echo $! > child.pid; wait", _PS_CHILD + "$p.WaitForExit()"
+            ),
+            "timeout": 1,
+        }
+    )
     assert result["ok"] is True
     data = result["data"]
     assert data["timed_out"] is True
-    assert data["exit_code"] < 0
+    assert data["exit_code"] == 1 if WINDOWS else data["exit_code"] < 0
     assert "timeout" in data["note"]
     _assert_pid_gone(int((workspace / "child.pid").read_text()))
 
 
 def test_bash_signal_exit_explained_in_note(workspace: Path) -> None:
     tools = make_tools(workspace)
-    data = ok(tools.execute("Bash", {"command": "kill -TERM $$", "timeout": 10}))
+    data = ok(
+        tools.execute(
+            "Bash", {"command": _command("kill -TERM $$", "cmd.exe /d /c exit 15"), "timeout": 10}
+        )
+    )
     assert data["timed_out"] is False
+    if WINDOWS:
+        assert data["exit_code"] == 15 and "signal" not in data.get("note", "")
+        return
     assert data["exit_code"] == -15
     assert "signal" in data["note"]
 
@@ -379,7 +479,10 @@ def test_bash_signal_exit_explained_in_note(workspace: Path) -> None:
 
 def test_bash_large_ascii_output_keeps_head_and_tail(workspace: Path) -> None:
     tools = make_tools(workspace)
-    command = "yes 'x-line' | head -c 300000; printf 'THE-END'"
+    command = _command(
+        "yes 'x-line' | head -c 300000; printf 'THE-END'",
+        "[Console]::Write(('x-line' * 50000) + 'THE-END')",
+    )
     result = tools.execute("Bash", {"command": command, "timeout": 30})
     data = ok(result)
     assert data["truncated"] is True
@@ -398,7 +501,13 @@ def test_bash_large_cjk_output_stays_within_loop_budget(workspace: Path) -> None
     # 30000 CJK chars: 90 KB raw fits the stream buffer; the envelope budget
     # (60 KiB, measured as the loop serializes the result with CJK kept
     # unescaped) is what clips it.
-    result = tools.execute("Bash", {"command": 'printf "雪%.0s" {1..30000}', "timeout": 30})
+    result = tools.execute(
+        "Bash",
+        {
+            "command": _command('printf "雪%.0s" {1..30000}', "[Console]::Write('雪' * 30000)"),
+            "timeout": 30,
+        },
+    )
     data = ok(result)
     assert data["truncated"] is True
     assert _BUDGET_MARK in data["stdout"]
@@ -414,7 +523,10 @@ def test_bash_output_between_budget_and_head_cap_keeps_both_ends(workspace: Path
     first, so the END of the output survives together with its start - not
     only the head's start."""
     tools = make_tools(workspace)
-    command = "yes 'x-line' | head -c 63000; printf 'BUDGET-MARKER-END'"
+    command = _command(
+        "yes 'x-line' | head -c 63000; printf 'BUDGET-MARKER-END'",
+        "[Console]::Write(('x-line' * 10500) + 'BUDGET-MARKER-END')",
+    )
     result = tools.execute("Bash", {"command": command, "timeout": 30})
     data = ok(result)
     assert data["truncated"] is True
@@ -428,7 +540,13 @@ def test_bash_cjk_output_under_budget_returned_whole(workspace: Path) -> None:
     """CJK output measured as UTF-8 text fits the envelope budget: 17066
     characters are 51 KB raw, so nothing is clipped."""
     tools = make_tools(workspace)
-    result = tools.execute("Bash", {"command": 'printf "雪%.0s" {1..17066}', "timeout": 30})
+    result = tools.execute(
+        "Bash",
+        {
+            "command": _command('printf "雪%.0s" {1..17066}', "[Console]::Write('雪' * 17066)"),
+            "timeout": 30,
+        },
+    )
     data = ok(result)
     assert data["truncated"] is False
     assert _BUDGET_MARK not in data["stdout"]
@@ -476,7 +594,10 @@ def test_fit_envelope_shrinks_to_budget_and_keeps_both_ends() -> None:
 
 def test_bash_both_streams_flood_without_deadlock(workspace: Path) -> None:
     tools = make_tools(workspace)
-    command = "yes 'out-line' | head -c 300000 & yes 'err-line' | head -c 300000 >&2; wait"
+    command = _command(
+        "yes 'out-line' | head -c 300000 & yes 'err-line' | head -c 300000 >&2; wait",
+        "1..100 | ForEach-Object { [Console]::Write('out-line' * 375); [Console]::Error.Write('err-line' * 375) }",
+    )
     result = tools.execute("Bash", {"command": command, "timeout": 20})
     data = ok(result)
     assert data["exit_code"] == 0
@@ -520,7 +641,10 @@ def test_bash_stream_junction_multibyte_output_not_truncated(
     """
     monkeypatch.setattr(agent_shell, "MAX_BASH_ENVELOPE_BYTES", 16 * 1024 * 1024)
     tools = make_tools(workspace)
-    command = "python3 -c \"import sys; sys.stdout.write('x' * 65535 + '雪' + 'y' * 40)\""
+    command = _command(
+        "python3 -c \"import sys; sys.stdout.write('x' * 65535 + '雪' + 'y' * 40)\"",
+        "[Console]::Write(('x' * 65535) + '雪' + ('y' * 40))",
+    )
     data = ok(tools.execute("Bash", {"command": command, "timeout": 30}))
     assert data["truncated"] is False
     assert data["timed_out"] is False
@@ -550,7 +674,13 @@ def test_bash_reader_fds_are_dup_copies_and_wrappers_close_once(
     data = ok(
         tools.execute(
             "Bash",
-            {"command": "echo through-dup; echo err 1>&2", "timeout": 10},
+            {
+                "command": _command(
+                    "echo through-dup; echo err 1>&2",
+                    "echo through-dup; [Console]::Error.WriteLine('err')",
+                ),
+                "timeout": 10,
+            },
         )
     )
     assert data["stdout"] == "through-dup\n"  # both drains saw EOF via their copies
@@ -601,12 +731,18 @@ def test_bash_background_child_does_not_outlive_call(workspace: Path) -> None:
     tools = make_tools(workspace)
     started = time.monotonic()
     result = tools.execute(
-        "Bash", {"command": "sleep 30 & echo $! > child.pid; echo started", "timeout": 10}
+        "Bash",
+        {
+            "command": _command(
+                "sleep 30 & echo $! > child.pid; echo started", _PS_CHILD + "echo started"
+            ),
+            "timeout": 10,
+        },
     )
     elapsed = time.monotonic() - started
     data = ok(result)
     assert "terminated remaining child processes" in data["note"]
-    assert "SIGTERM" in data["note"]
+    assert _command("SIGTERM", "TerminateJobObject") in data["note"]
     assert data["note"].rstrip(".") in tool_result_text("Bash", result_json(result))
     assert {key: value for key, value in data.items() if key != "note"} == {
         "exit_code": 0,
@@ -626,6 +762,11 @@ def test_nohup_cleanup_reaches_model_with_clipped_output_and_nonzero_exit(worksp
         "nohup sleep 30 > child.log 2>&1 & echo $! > child.pid; "
         f"printf '%{MAX_BASH_ENVELOPE_BYTES - 160}s' x; echo started; exit 1"
     )
+    if WINDOWS:
+        command = (
+            _PS_CHILD
+            + f"[Console]::Write('x' * {MAX_BASH_ENVELOPE_BYTES - 160}); echo started; exit 1"
+        )
     result = tools.execute("Bash", {"command": command, "background": True})
     data = ok(result)
     assert data["exit_code"] == 1 and data["truncated"]
@@ -637,7 +778,15 @@ def test_nohup_cleanup_reaches_model_with_clipped_output_and_nonzero_exit(worksp
 
 
 def test_waited_child_needs_no_cleanup_note(workspace: Path) -> None:
-    result = make_tools(workspace).execute("Bash", {"command": "echo hi & wait"})
+    result = make_tools(workspace).execute(
+        "Bash",
+        {
+            "command": _command(
+                "echo hi & wait",
+                "Start-Process cmd.exe -ArgumentList '/d /c echo hi' -NoNewWindow -Wait",
+            )
+        },
+    )
     assert ok(result)["stdout"] == "hi\n"
     assert "note" not in ok(result)
 
@@ -647,8 +796,9 @@ def test_cleanup_reports_escalation_for_child_ignoring_sigterm(workspace: Path) 
         "(trap '' TERM; touch ready; exec sleep 30) & echo $! > child.pid; "
         "while [ ! -f ready ]; do sleep 0.02; done"
     )
+    command = _command(command, _PS_CHILD)
     data = ok(make_tools(workspace).execute("Bash", {"command": command}))
-    assert "SIGTERM, then SIGKILL" in data["note"]
+    assert _command("SIGTERM, then SIGKILL", "TerminateJobObject") in data["note"]
     _assert_pid_gone(int((workspace / "child.pid").read_text()))
 
 
@@ -656,9 +806,9 @@ def test_cleanup_rechecks_transient_permission_error_after_signal(workspace, mon
     bash = BashTool(workspace)
     proc = Mock(pid=123)
     killpg = Mock(side_effect=[None, None, PermissionError(), ProcessLookupError()])
-    monkeypatch.setattr(agent_shell.os, "killpg", killpg)
+    monkeypatch.setattr(agent_shell.pp, "signal_group", killpg)
     note = bash._terminate_survivors(proc)
-    assert note and "terminated" in note and "SIGTERM" in note
+    assert note and "terminated" in note and _command("SIGTERM", "TerminateJobObject") in note
     assert [call.args[1] for call in killpg.call_args_list] == [0, signal.SIGTERM, 0, 0]
 
     # The child exited by itself between the initial probe and SIGTERM.
@@ -667,21 +817,39 @@ def test_cleanup_rechecks_transient_permission_error_after_signal(workspace, mon
 
     killpg.side_effect = [None, None, OSError()]
     note = bash._terminate_survivors(proc)
-    assert note and "could not confirm" in note and "SIGTERM" in note
+    assert (
+        note and "could not confirm" in note and _command("SIGTERM", "TerminateJobObject") in note
+    )
 
 
 def test_bash_setsid_escapee_holding_pipe_returns_bounded(workspace: Path) -> None:
     """A setsid-escaped process holding the pipe cannot be killed, but the
     call still returns bounded instead of blocking on its pipes."""
     tools = make_tools(workspace)
+    if WINDOWS:
+        # Simulate an external process holding a duplicate write handle open.
+        reader, writer = os.pipe()
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=agent_shell._drain, args=(reader, _StreamBuffer(16, 16), stop)
+        )
+        try:
+            thread.start()
+            time.sleep(0.1)
+            assert thread.is_alive()
+            stop.set()
+            thread.join(timeout=1)
+            assert not thread.is_alive()
+        finally:
+            os.close(writer)
+        return
     escapee = (
         'python3 -c "import os, signal, time;'
         " signal.signal(signal.SIGTERM, signal.SIG_IGN); os.setsid();"
         " open('ready', 'w').close(); time.sleep(20)\""
     )
     command = (
-        f"{escapee} & echo $! > child.pid; "
-        "while [ ! -f ready ]; do sleep 0.02; done; echo started"
+        f"{escapee} & echo $! > child.pid; while [ ! -f ready ]; do sleep 0.02; done; echo started"
     )
     started = time.monotonic()
     result = tools.execute("Bash", {"command": command, "timeout": 10})
@@ -700,7 +868,17 @@ def test_bash_setsid_escapee_holding_pipe_returns_bounded(workspace: Path) -> No
 
 def test_bash_non_utf8_output_is_replaced_not_fatal(workspace: Path) -> None:
     tools = make_tools(workspace)
-    data = ok(tools.execute("Bash", {"command": "printf '\\xff\\xfe'; exit 1"}))
+    data = ok(
+        tools.execute(
+            "Bash",
+            {
+                "command": _command(
+                    "printf '\\xff\\xfe'; exit 1",
+                    "[Console]::OpenStandardOutput().Write([byte[]](255,254),0,2); exit 1",
+                )
+            },
+        )
+    )
     assert data["exit_code"] == 1
     assert data["stdout"] == "\ufffd\ufffd"
     assert data["truncated"] is False
@@ -711,7 +889,9 @@ def test_bash_non_utf8_output_is_replaced_not_fatal(workspace: Path) -> None:
 
 def test_bash_interrupt_stops_command_and_children(workspace: Path) -> None:
     tools = make_tools(workspace)
-    command = "echo $$ > self.pid; sleep 30 & echo $! > child.pid; wait"
+    command = _command(
+        "echo $$ > self.pid; sleep 30 & echo $! > child.pid; wait", _PS_CHILD + "$p.WaitForExit()"
+    )
     outcome: dict[str, Any] = {}
 
     def run() -> None:
@@ -725,7 +905,7 @@ def test_bash_interrupt_stops_command_and_children(workspace: Path) -> None:
     assert not worker.is_alive()
     data = ok(outcome["result"])
     assert data["timed_out"] is False
-    assert data["exit_code"] < 0
+    assert data["exit_code"] == 1 if WINDOWS else data["exit_code"] < 0
     assert "remaining child processes" not in data["note"]
     _assert_pid_gone(int((workspace / "self.pid").read_text()))
     _assert_pid_gone(int((workspace / "child.pid").read_text()))
@@ -748,7 +928,7 @@ def test_bash_interrupt_during_startup_still_kills(workspace: Path) -> None:
     assert not worker.is_alive()
     data = ok(outcome["result"])
     assert data["timed_out"] is False
-    assert data["exit_code"] < 0
+    assert data["exit_code"] == 1 if WINDOWS else data["exit_code"] < 0
 
 
 def test_bash_interrupt_idle_is_harmless(workspace: Path) -> None:

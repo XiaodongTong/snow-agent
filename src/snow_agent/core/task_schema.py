@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import os
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 
+from . import platform_fs as fs
 from .errors import SnowError
 
 SCHEMA_VERSION = 6
@@ -305,7 +305,7 @@ def backup_before_migration(db_path: Path, version: int, timestamp: str, connect
             source.backup(target)
         finally:
             target.close()
-    os.chmod(backup_path, 0o600)
+    fs.chmod_private(backup_path, 0o600)
 
 
 def read_schema_version(conn: sqlite3.Connection) -> int:

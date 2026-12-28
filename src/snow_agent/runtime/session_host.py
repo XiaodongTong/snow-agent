@@ -14,6 +14,8 @@ from typing import Any
 
 from ..core import agent_events as events
 from ..core import agent_live as live
+from ..core import platform_ipc as ipc
+from ..core import platform_proc as pp
 from ..core.agent_models import read_api_key
 from ..core.agent_runtime import (
     INTERACTIVE_CAPABILITIES,
@@ -244,72 +246,80 @@ class SessionHost:
     async def run(self, prompt: str) -> None:
         path = live.directory(create=True) / self.runtime.session_id
         loop = asyncio.get_running_loop()
-        loop.add_signal_handler(signal.SIGTERM, self.terminate)
-        with socket.socket(socket.AF_UNIX) as sock:
-            # A crashed owner may have left a socket. The runtime already
-            # holds the saved session lock when reopening a persisted ID.
-            if path.is_socket() and live.status(self.runtime.session_id) is None:
-                path.unlink(missing_ok=True)
-            sock.bind(str(path))
-            try:
-                os.chmod(path, 0o600)
-                server = await asyncio.start_unix_server(
-                    self.handle, sock=sock, limit=live.MAX_COMMAND
+        if ipc.endpoint_exists(path) and live.status(self.runtime.session_id) is None:
+            ipc.cleanup(path)
+        server = await ipc.start_local_async_server(path, self.handle, limit=live.MAX_COMMAND)
+        restore = pp.install_async_interrupt(loop, self.terminate, signal.SIGTERM)
+        try:
+            async with server:
+                if prompt:
+                    self.runtime.submit(prompt)
+                else:
+                    # Keep an empty host alive until the creator attaches or dies.
+                    startup = os.dup(0)
+                _respond(
+                    {
+                        "session_id": self.runtime.session_id,
+                        "cwd": str(self.runtime.cwd),
+                        "model_id": self.runtime.entry.id,
+                    }
                 )
-                async with server:
-                    if prompt:
-                        self.runtime.submit(prompt)
-                    else:
-                        # Keep an empty host alive until the creator attaches or dies.
-                        startup = socket.socket(fileno=os.dup(0))
-                        startup.setblocking(False)
-                    _respond(
-                        {
-                            "session_id": self.runtime.session_id,
-                            "cwd": str(self.runtime.cwd),
-                            "model_id": self.runtime.entry.id,
-                        }
-                    )
-                    if not prompt:
-                        with startup:
-                            try:
-                                await asyncio.wait_for(loop.sock_recv(startup, 1), 15)
-                            except (OSError, asyncio.TimeoutError):
-                                pass
-                    while not self.stopping:
-                        self.changed.clear()
-                        snap = self.runtime.snapshot()
-                        if not (
-                            self.clients
-                            or self.chat.writers
-                            or self.chat.tasks
-                            or snap.goal_running
-                            or snap.interaction
-                            or snap.turn_running
-                            or snap.background_running_count
-                            or snap.has_running_subagents
-                            or (
-                                snap.pending_items
-                                and not snap.inbox_paused
-                                and not snap.request_paused
-                            )
-                            or (
-                                self.runtime.has_background_work
-                                and not snap.notifications_paused
-                                and not snap.request_paused
-                            )
-                        ):
-                            break
-                        await self.changed.wait()
-                    self.stopping = True
-            finally:
-                path.unlink(missing_ok=True)
-                for writer in self.clients | self.chat.writers.keys():
-                    writer.close()
+                if not prompt:
+                    await _wait_creator(startup)
+                while not self.stopping:
+                    self.changed.clear()
+                    snap = self.runtime.snapshot()
+                    if not (
+                        self.clients
+                        or self.chat.writers
+                        or self.chat.tasks
+                        or snap.goal_running
+                        or snap.interaction
+                        or snap.turn_running
+                        or snap.background_running_count
+                        or snap.has_running_subagents
+                        or (
+                            snap.pending_items
+                            and not snap.inbox_paused
+                            and not snap.request_paused
+                        )
+                        or (
+                            self.runtime.has_background_work
+                            and not snap.notifications_paused
+                            and not snap.request_paused
+                        )
+                    ):
+                        break
+                    await self.changed.wait()
+                self.stopping = True
+        finally:
+            restore()
+            ipc.cleanup(path)
+            for writer in self.clients | self.chat.writers.keys():
+                writer.close()
 
     def terminate(self) -> None:
         self.stopping = True
         self.changed.set()
+
+
+async def _wait_creator(fd: int) -> None:
+    try:
+        if pp.WINDOWS:
+            # EOF on a closed pipe surfaces as ERROR_BROKEN_PIPE. Polling keeps
+            # shutdown bounded even if the client never closes its end.
+            with os.fdopen(fd, "rb") as stream:
+                for _ in range(300):
+                    if pp.pipe_available(stream.fileno()):
+                        break
+                    await asyncio.sleep(0.05)
+        else:
+            with socket.socket(fileno=fd) as startup:
+                startup.setblocking(False)
+                loop = asyncio.get_running_loop()
+                await asyncio.wait_for(loop.sock_recv(startup, 1), 15)
+    except (OSError, asyncio.TimeoutError):
+        pass
 
 
 def _respond(data: dict) -> None:

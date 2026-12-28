@@ -32,9 +32,9 @@ from __future__ import annotations
 
 import json
 import re
-import signal
 from typing import Any
 
+from ..core import platform_proc as pp
 from ..core.agent_adapters import (
     AgentStartSpec,
     ProbeResult,
@@ -54,7 +54,7 @@ from ..core.model_selection import ModelSelection
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "opencode"
-STOP_SEQUENCE = ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0))
+STOP_SEQUENCE = ((pp.STOP_TERM, 10.0), (pp.STOP_KILL, 5.0))
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 # A cold background service takes minutes to answer its first clients (about
 # two minutes from spawn to warm on 2.5.1).

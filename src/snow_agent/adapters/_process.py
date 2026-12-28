@@ -17,6 +17,7 @@ import time
 from threading import Thread
 from typing import Any
 
+from ..core import platform_proc as pp
 from ..core.agent_adapters import AgentProcess, AgentStartSpec
 from ..core.errors import SnowError
 
@@ -107,7 +108,7 @@ class JsonlProcess(AgentProcess):
         if pgid is None:
             return False
         try:
-            os.killpg(pgid, 0)
+            pp.signal_group(self._proc, 0)
         except ProcessLookupError:
             return False
         except PermissionError:
@@ -121,7 +122,7 @@ class JsonlProcess(AgentProcess):
             return
         for sig, wait_s in self._stop_sequence:
             try:
-                os.killpg(pgid, sig)
+                pp.signal_group(self._proc, sig)
             except (ProcessLookupError, PermissionError):
                 break
             deadline = time.monotonic() + wait_s
@@ -158,13 +159,12 @@ def spawn_jsonl_agent(
     env = {**os.environ, **spec.env}
     stdin_target = subprocess.PIPE if prompt_stdin else subprocess.DEVNULL
     try:
-        proc = subprocess.Popen(
+        proc = pp.spawn_managed(
             argv,
             cwd=str(spec.cwd),
             stdin=stdin_target,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            start_new_session=True,
             env=env,
         )
     except OSError as err:

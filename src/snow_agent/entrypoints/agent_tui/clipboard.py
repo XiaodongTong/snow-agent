@@ -13,6 +13,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from ...core import platform_fs as fs
 from ...core.agent_images import MAX_IMAGE_BYTES, ImagePart
 
 # AppKit also handles screenshots offered only as TIFF. Write binary data
@@ -52,7 +53,7 @@ class ClipboardError(Exception):
 
 def terminal_image_path(text: str) -> Path | None:
     """Recognize the single temporary PNG that terminals paste on Cmd+V."""
-    if len(text) > 4096 or text.count("pasted-image-") != 1:
+    if len(text) > 4096 or text.casefold().count("pasted-image-") != 1:
         return None
     value = text.strip()
     if any(c in value for c in "\r\n\0"):
@@ -64,6 +65,8 @@ def terminal_image_path(text: str) -> Path | None:
         if uri.query or uri.fragment:
             return None
         value = unquote(uri.path)
+        if sys.platform == "win32" and re.match(r"^/[A-Za-z]:/", value):
+            value = value[1:]
     elif os.name == "posix":
         value = value.replace(r"\ ", " ")
     path = Path(value)
@@ -82,13 +85,11 @@ def terminal_image_path(text: str) -> Path | None:
 def read_terminal_image(number: int, path: Path) -> ImagePart:
     """Snapshot the bytes now. The terminal can remove its file at any time."""
     try:
-        if path.is_symlink() or not path.resolve(strict=True).is_relative_to(
+        if fs.is_symlink_or_junction(path) or not path.resolve(strict=True).is_relative_to(
             Path(tempfile.gettempdir()).resolve()
         ):
             raise ClipboardError("Cannot attach this temporary image. Try ctrl+v.")
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        flags |= getattr(os, "O_BINARY", 0)
-        with os.fdopen(os.open(path, flags), "rb") as stream:
+        with os.fdopen(fs.open_regular(path, os.O_RDONLY), "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ClipboardError("Expected a regular PNG file. Try ctrl+v.")
             data = stream.read(MAX_IMAGE_BYTES + 1)
@@ -101,7 +102,8 @@ def _command() -> list[str]:
     if sys.platform == "darwin":
         return ["/usr/bin/osascript", "-l", "JavaScript", "-e", _MAC]
     if sys.platform == "win32" or os.environ.get("WSL_DISTRO_NAME"):
-        return ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", _WINDOWS]
+        shell = shutil.which("powershell.exe") or shutil.which("pwsh") or "powershell.exe"
+        return [shell, "-NoProfile", "-NonInteractive", "-STA", "-Command", _WINDOWS]
     if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
         return ["wl-paste", "--no-newline", "--type", "image/png"]
     if shutil.which("xclip"):
@@ -118,6 +120,7 @@ def read_image(number: int) -> ImagePart | None:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             timeout=4,
             check=False,
         )

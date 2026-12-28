@@ -9,6 +9,8 @@ instead of probing anything.
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -64,20 +66,20 @@ def _write_legacy_command(store: ConfigStore, host: str) -> None:
 
 
 def test_command_check_resolves_absolute_bin(snow_config: Path) -> None:
-    store = register_command(snow_config, bin_path="/bin/sh")
+    store = register_command(snow_config, bin_path=sys.executable)
     report = probes.check_command("probe", store=store)
     assert report["result"] == "pass"
     assert report["ok"] is True
-    assert report["resolved_path"] == "/bin/sh"
+    assert Path(report["resolved_path"]) == Path(sys.executable)
     assert report["error"] is None
 
 
 def test_command_check_resolves_name_via_path(snow_config: Path) -> None:
-    store = register_command(snow_config, bin_path="printf")
+    store = register_command(snow_config, bin_path="where" if os.name == "nt" else "printf")
     report = probes.check_command("probe", store=store)
     assert report["result"] == "pass"
     assert report["resolved_path"] is not None
-    assert report["resolved_path"].endswith("printf")
+    assert report["resolved_path"].lower().endswith("where.exe" if os.name == "nt" else "printf")
 
 
 def test_command_check_bin_not_resolvable(snow_config: Path) -> None:
@@ -89,7 +91,7 @@ def test_command_check_bin_not_resolvable(snow_config: Path) -> None:
 
 
 def test_command_check_cwd_unavailable(snow_config: Path) -> None:
-    store = register_command(snow_config, cwd="/definitely/not/on/target")
+    store = register_command(snow_config, cwd=str(snow_config / "does-not-exist"))
     report = probes.check_command("probe", store=store)
     assert report["result"] == "fail"
     assert report["error"]["code"] == "cwd_not_found"
@@ -100,6 +102,13 @@ def test_command_check_resolved_path_is_validated(
     snow_config: Path, monkeypatch
 ) -> None:
     """A polluted first stdout line is not claimed as the resolved path."""
+
+    if os.name == "nt":
+        path = snow_config / "with space.cmd"
+        path.write_text("@exit /b 1")
+        store = register_command(snow_config, bin_path=str(path.with_suffix("")))
+        assert Path(probes.check_command("probe", store=store)["resolved_path"]) == path
+        return
 
     def _finished(stdout: str) -> ExecutionResult:
         return ExecutionResult(

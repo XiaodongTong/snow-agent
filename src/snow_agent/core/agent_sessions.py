@@ -20,6 +20,7 @@ from typing import Any
 import yaml
 
 from . import agent_live
+from . import platform_fs as fs
 from .agent_background import find_orphaned_background_commands, format_orphaned_background_notice
 from .agent_buddy_context import BuddyTurn
 from .agent_buddy_store import append_buddy_turn
@@ -375,8 +376,8 @@ def _restore_worktree_context(meta: SessionRecord, workspace: Path) -> WorktreeC
             details={"session_id": meta.session_id},
         ) from err
     if (
-        ctx.worktree_path.is_symlink()
-        or workspace.is_symlink()
+        fs.is_symlink_or_junction(ctx.worktree_path)
+        or fs.is_symlink_or_junction(workspace)
         or not workspace.is_dir()
         or not ctx.worktree_path.is_dir()
     ):
@@ -455,7 +456,7 @@ def open_or_resume_session(
             raise _not_found(session_id)
         if cwd is not None:
             requested = str(Path(cwd).resolve())
-            if requested != str(Path(meta.cwd).resolve()):
+            if not fs.same_path(requested, meta.cwd):
                 raise _cwd_mismatch(session_id, meta.cwd, requested)
             workspace = Path(requested)
         else:

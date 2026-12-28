@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+from _platform_checks import assert_private
 from snow_agent.core import agent_loop
 from snow_agent.core.model_adapter import AssistantDone, StreamDone
 from snow_agent.core.model_adapter import TextDelta as AdapterTextDelta
@@ -541,10 +542,11 @@ def test_in_use_session_refuses_a_second_process(
     sid = payload["session_id"]
     holder = textwrap.dedent(
         f"""
-        import fcntl, os, sys, time
+        import os, sys, time
+        from snow_agent.core.platform_locks import lock_fd
         fd = os.open({str(tmp_path / 'config' / 'session_locks' / (sid + '.lock'))!r},
                      os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert lock_fd(fd, blocking=False)
         os.ftruncate(fd, 0)
         os.write(fd, ('{{"pid": %d, "mode": "chat"}}' % os.getpid()).encode())
         sys.stderr.write("held\\n"); sys.stderr.flush()
@@ -602,9 +604,9 @@ def test_store_files_and_locks_have_private_permissions(
     config_dir = Path(os.environ["SNOW_AGENT_CONFIG_DIR"])
     db = config_dir / "agent_sessions.sqlite3"
     locks = config_dir / "session_locks"
-    assert (db.stat().st_mode & 0o777) == 0o600
-    assert (locks.stat().st_mode & 0o777) == 0o700
-    assert ((locks / f"{sid}.lock").stat().st_mode & 0o777) == 0o600
+    assert_private(db, 0o600)
+    assert_private(locks, 0o700)
+    assert_private((locks / f"{sid}.lock"), 0o600)
 
 
 def test_listing_an_empty_config_dir_is_offline_and_creates_nothing(

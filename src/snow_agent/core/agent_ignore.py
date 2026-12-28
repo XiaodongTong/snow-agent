@@ -308,7 +308,7 @@ def iter_files(
     inside one, and, unless ``hidden`` is set, neither is any other entry
     whose name starts with a dot. Unreadable directories are skipped silently.
     """
-    if ".git" in base.parts:
+    if ".git" in map(os.path.normcase, base.parts):
         return
     stack: list[tuple[Path, IgnoreRules, tuple[str, ...]]] = [
         (base, IgnoreRules.for_directory(workspace, base), _relative(workspace, base))
@@ -331,7 +331,7 @@ def iter_files(
             if tool_cancelled():
                 return
             name = entry.name
-            if name == ".git" or (not hidden and name.startswith(".")):
+            if os.path.normcase(name) == ".git" or (not hidden and name.startswith(".")):
                 continue
             try:
                 is_dir = entry.is_dir(follow_symlinks=True)

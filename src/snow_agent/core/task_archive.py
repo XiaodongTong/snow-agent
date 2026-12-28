@@ -12,7 +12,6 @@ least one complete copy readable.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import secrets
@@ -20,7 +19,13 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from . import platform_fs as fs
 from .errors import SnowError
+from .platform_locks import (
+    lock_fd,
+    open_lock,
+    unlock_fd,
+)
 from .task_store import TaskStore, now_iso
 
 ARCHIVE_SCHEMA_VERSION = 1
@@ -68,14 +73,6 @@ def _copy_file_protected(src: Path, dst: Path) -> None:
     _write_protected(dst, src.read_bytes())
 
 
-def _fsync_dir(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 class _MaintenanceLock:
     """Cross-process lock so only one maintenance pass archives at a time."""
 
@@ -85,14 +82,14 @@ class _MaintenanceLock:
 
     def __enter__(self) -> _MaintenanceLock:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self._fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(self._fd, fcntl.LOCK_EX)
+        self._fd = open_lock(self.path)
+        lock_fd(self._fd)
         return self
 
     def __exit__(self, *exc: object) -> None:
         if self._fd is not None:
             try:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
+                unlock_fd(self._fd)
             finally:
                 os.close(self._fd)
 
@@ -159,14 +156,14 @@ def _index_entry_from_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
 def _rewrite_index(store: TaskStore, entries: list[dict[str, Any]]) -> None:
     root = archive_root(store)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(root, 0o700)
+    fs.chmod_private(root, 0o700)
     payload = "".join(
         json.dumps(entry, ensure_ascii=False) + "\n" for entry in entries
     )
     staging = root / f".index-{os.getpid()}-{secrets.token_hex(4)}"
     _write_protected(staging, payload.encode("utf-8"))
     os.replace(staging, index_path(store))
-    _fsync_dir(root)
+    fs.sync_directory(root)
 
 
 def _append_index(store: TaskStore, entry: dict[str, Any]) -> None:
@@ -226,7 +223,7 @@ def archive_task(store: TaskStore, task: dict[str, Any]) -> Path:
     task_id = task["task_id"]
     root = archive_root(store)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(root, 0o700)
+    fs.chmod_private(root, 0o700)
     final_dir = task_archive_dir(store, task_id)
     manifest_path = final_dir / MANIFEST_NAME
     if not manifest_path.is_file():
@@ -284,9 +281,9 @@ def archive_task(store: TaskStore, task: dict[str, Any]) -> Path:
                 staging / MANIFEST_NAME,
                 json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
             )
-            _fsync_dir(staging)
+            fs.sync_directory(staging)
             os.rename(staging, final_dir)
-            _fsync_dir(root)
+            fs.sync_directory(root)
         finally:
             shutil.rmtree(
                 root / staging.name, ignore_errors=True

@@ -22,6 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import platform_fs as fs
+from . import platform_proc as pp
 from .browser_runtime import (
     NodeInfo,
     PlaywrightCliInfo,
@@ -190,7 +192,7 @@ def _sync_session_config(sdir: Path, config_path: Path) -> None:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(raw)
                 handle.flush()
-            os.chmod(tmp_path, 0o600)
+            fs.chmod_private(tmp_path, 0o600)
             os.replace(tmp_path, dest)
         except Exception:
             tmp_path.unlink(missing_ok=True)
@@ -435,7 +437,7 @@ def probe_attachable_browsers(
             cwd=cwd,
             env=env,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired:
@@ -574,12 +576,11 @@ def _open_debug_settings(probe: dict[str, Any]) -> None:
     for browser in detect_system_browsers():
         if browser.channel == channel:
             try:
-                subprocess.Popen(
+                pp.spawn_detached(
                     [browser.path, _DEBUG_PAGES[channel]],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    start_new_session=True,
                 )
             except OSError:
                 pass  # The instructions include the manual address as a fallback.
@@ -611,7 +612,7 @@ def _attempt_attach(
             cwd=str(sdir),
             env=env,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired:
@@ -943,7 +944,7 @@ def run_browser_command(
             cwd=str(sdir),
             env=env,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired as err:

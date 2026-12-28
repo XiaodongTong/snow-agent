@@ -6,11 +6,11 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..core import platform_proc as pp
 from ..core.agent_adapters import (
     AgentStartSpec,
     ProbeResult,
@@ -25,7 +25,7 @@ from ..core.model_selection import ModelSelection
 from ..core.runtime_exec import module_command
 from ._process import JsonlProcess, spawn_jsonl_agent
 
-STOP_SEQUENCE = ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0))
+STOP_SEQUENCE = ((pp.STOP_TERM, 10.0), (pp.STOP_KILL, 5.0))
 BINARY_OVERRIDES = ("SNOW_GROK_AGENT_PATH", "SNOW_CURSOR_AGENT_PATH")
 BINARY_CANDIDATES = ("grok", "cursor-agent", "agent")
 # Which edition a file name or override variable announces (True = Grok Build).

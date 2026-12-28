@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 from pathlib import Path
 
 import pytest
 
+from _platform_checks import assert_private
 from snow_agent.core.config import SCHEMA_VERSION, ConfigStore
 from snow_agent.core.errors import SnowError
 
@@ -33,8 +33,8 @@ def test_atomic_write_and_read_roundtrip(store: ConfigStore) -> None:
     expected = {"config.json", "config.lock"}
     leftovers = [p for p in store.base_dir.iterdir() if p.name not in expected]
     assert leftovers == []
-    assert oct(os.stat(store.config_path).st_mode & 0o777) == "0o600"
-    assert oct(os.stat(store.base_dir).st_mode & 0o777) == "0o700"
+    assert_private(store.config_path, 0o600)
+    assert_private(store.base_dir, 0o700)
 
 
 def test_init_creates_once_and_never_overwrites(store: ConfigStore) -> None:

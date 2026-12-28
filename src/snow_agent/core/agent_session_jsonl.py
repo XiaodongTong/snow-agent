@@ -17,6 +17,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import BinaryIO
 
+from . import platform_fs as fs
 from .agent_session_codec import (
     PAYLOAD_VERSION,
     deserialize_message,
@@ -42,14 +43,6 @@ def _corrupt(sid: str) -> SnowError:
         details={key: sid},
         next_steps=("Restore the session file and database from a matching backup.",),
     )
-
-
-def _sync_directory(directory: Path) -> None:
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 @contextmanager
@@ -150,7 +143,7 @@ class HistoryWriter:
             file.flush()
             os.fsync(file.fileno())
         if not start:
-            _sync_directory(path.parent)
+            fs.sync_directory(path.parent)
         return written
 
 
@@ -161,12 +154,12 @@ def _open_append(
     """Verify the last committed record before discarding any unindexed tail."""
     if last is None and not path.parent.exists():
         path.parent.mkdir(mode=0o700)
-        _sync_directory(path.parent.parent)
-    if path.parent.is_symlink():
+        fs.sync_directory(path.parent.parent)
+    if fs.is_symlink_or_junction(path.parent):
         raise _corrupt(sid)
-    flags = os.O_RDWR | os.O_NOFOLLOW
+    flags = os.O_RDWR
     try:
-        fd = os.open(path, flags if last else flags | os.O_CREAT, 0o600)
+        fd = fs.open_regular(path, flags if last else flags | os.O_CREAT)
     except FileNotFoundError as err:
         raise _corrupt(sid) from err
     with os.fdopen(fd, "r+b") as file:
@@ -174,7 +167,7 @@ def _open_append(
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise _corrupt(sid)
         if stat.S_IMODE(info.st_mode) != 0o600:
-            os.fchmod(fd, 0o600)
+            fs.chmod_private(fd, 0o600)
         offset = 0
         if last:
             position, length = last["byte_offset"], last["byte_length"]
@@ -191,7 +184,7 @@ def _open_append(
 
 
 def _open_existing(path: str, flags: int) -> int:
-    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    return fs.open_regular(path, flags)
 
 
 def read_messages(
@@ -238,7 +231,7 @@ def _indexed_lines_at(
         return
     seen = 0
     try:
-        if path.parent.is_symlink():
+        if fs.is_symlink_or_junction(path.parent):
             raise _corrupt(owner_id)
         with open(path, "rb", opener=_open_existing) as file:
             info = os.fstat(file.fileno())

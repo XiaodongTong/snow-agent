@@ -118,10 +118,13 @@ def test_instruction_files_reject_links_and_undecodable_bytes(tmp_path: Path) ->
     problem = book.chain_for(root / "a.txt", {}).problem
     assert problem is not None and "UTF-8" in problem.reason
     link.unlink()
-    os.mkfifo(link)
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(link)
+    else:
+        link.mkdir()
     problem = book.chain_for(root / "a.txt", {}).problem
     assert problem is not None and "regular" in problem.reason
-    link.unlink()
+    link.rmdir() if link.is_dir() else link.unlink()
     link.write_bytes(b"\xef\xbb\xbfBOM-RULE")
     assert book.chain_for(root / "a.txt", {}).sources[0].text == "BOM-RULE"
     link.write_bytes(b"x" * (MAX_FILE_BYTES + 1))
@@ -129,11 +132,21 @@ def test_instruction_files_reject_links_and_undecodable_bytes(tmp_path: Path) ->
     assert problem is not None and "larger than" in problem.reason
 
 
-def test_unreadable_parent_does_not_guess_a_higher_root(tmp_path: Path) -> None:
+def test_unreadable_parent_does_not_guess_a_higher_root(tmp_path: Path, monkeypatch) -> None:
     blocked = tmp_path / "blocked"
     child = blocked / "child"
     child.mkdir(parents=True)
-    blocked.chmod(0)
+    if os.name == "nt" or os.geteuid() == 0:
+        original = os.lstat
+
+        def denied(path, *args, **kwargs):
+            if Path(path) == child / ".git":
+                raise PermissionError(path)
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", denied)
+    else:
+        blocked.chmod(0)
     try:
         found = find_root(child)
     finally:

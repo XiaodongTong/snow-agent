@@ -13,11 +13,17 @@ from threading import Event
 
 from .config import resolve_config_dir
 from .config_yaml import atomic_write_yaml
+from .platform_fs import is_symlink_or_junction
 
 
 def _skip_directory(name: str, *, top_level: bool) -> bool:
     return (
         name.startswith(".")
+        or (top_level and os.name == "nt" and name.casefold() in {
+            "appdata", "application data", "local settings", "cookies", "recent",
+            "sendto", "start menu", "templates", "nethood", "printhood", "my documents",
+            "onedrive",
+        })
         or name in {"node_modules", "__pycache__"}
         or (top_level and name in {"Library", "Applications"})
     )
@@ -103,8 +109,7 @@ def read_repo_status(root: Path) -> RepoStatus | None:
                 "status", "--porcelain=v2", "--branch",
             ],
             capture_output=True,
-            text=True,
-            errors="replace",
+            text=True, encoding="utf-8", errors="replace",
             stdin=subprocess.DEVNULL,
             env=env,
             timeout=5,
@@ -162,7 +167,9 @@ def scan_projects(root: Path, cancelled: Event) -> set[Path]:
                             found.add(path)
                     elif not _skip_directory(entry.name, top_level=directory == start):
                         try:
-                            if entry.is_dir(follow_symlinks=False):
+                            if entry.is_dir(follow_symlinks=False) and not (
+                                os.name == "nt" and is_symlink_or_junction(Path(entry.path))
+                            ):
                                 pending.append(entry.path)
                         except OSError:
                             continue

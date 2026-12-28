@@ -26,10 +26,12 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from . import platform_proc as pp
 from .agent_adapters import adapter_registry, probe_target
 from .config import ConfigStore, is_dev_runtime, resolve_config_dir
 from .delegation_targets import GROK_BUILD_LABEL, GROK_BUILD_NAMES
 from .errors import SnowError
+from .platform_fs import is_symlink_or_junction
 from .util import parse_duration, process_alive
 
 _CATEGORIES = ("env", "models", "search", "daemon", "hosts", "adapters", "jobs", "browser")
@@ -211,13 +213,36 @@ def _check_env() -> list[dict[str, Any]]:
     else:
         try:
             result = subprocess.run(
-                [git, "--version"], capture_output=True, text=True, timeout=10
+                [git, "--version"], capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=10
             )
             summary = (result.stdout or "").strip() or f"git at {git}"
         except (OSError, subprocess.TimeoutExpired):
             summary = f"git at {git} (version check failed)"
         checks.append(_check("env.git", "git", "pass", summary, details={"path": git}))
-    if os.access("/bin/sh", os.X_OK):
+    if pp.WINDOWS:
+        shell = pp.powershell()
+        if shell:
+            version = ""
+            try:
+                version = subprocess.run(
+                    [shell, "-NoProfile", "-NonInteractive", "-Command",
+                     "$PSVersionTable.PSVersion.ToString()"],
+                    capture_output=True, encoding="utf-8", errors="replace", timeout=10,
+                ).stdout.strip()
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            checks.append(_check("env.shell", "PowerShell", "pass",
+                                 f"PowerShell {version} at {shell}", details={"path": shell}))
+        else:
+            checks.append(_check(
+                "env.shell", "PowerShell", "fail", "PowerShell not found.",
+                next_steps=("Install PowerShell 7 or enable Windows PowerShell.",),
+            ))
+        wt = bool(os.environ.get("WT_SESSION"))
+        terminal = "Windows Terminal" if wt else "VT console required for chat"
+        checks.append(_check("env.terminal", "Terminal", "pass" if wt else "skip", terminal))
+    elif os.access("/bin/sh", os.X_OK):
         checks.append(_check("env.shell", "POSIX shell", "pass", "/bin/sh is executable."))
     else:
         checks.append(
@@ -269,6 +294,11 @@ def _check_config_dir() -> dict[str, Any]:
             details={"path": str(root)},
             next_steps=("Run 'snow-agent init' to create the configuration directory.",),
         )
+    if pp.WINDOWS and is_symlink_or_junction(root):
+        return _check(
+            "env.config_dir", "Config directory", "fail", "Unexpected reparse point.",
+            next_steps=("Use a private directory without symlinks or junctions.",),
+        )
     if not os.access(root, os.W_OK):
         return _check(
             "env.config_dir",
@@ -282,7 +312,7 @@ def _check_config_dir() -> dict[str, Any]:
         mode = f"{stat.S_IMODE(root.stat().st_mode):04o}"
     except OSError:
         mode = None
-    if mode is not None and mode != "0700":
+    if not pp.WINDOWS and mode is not None and mode != "0700":
         return _check(
             "env.config_dir",
             "Config directory",
@@ -295,7 +325,7 @@ def _check_config_dir() -> dict[str, Any]:
         "env.config_dir",
         "Config directory",
         "pass",
-        f"{root} exists, is writable and owner-only.",
+        f"{root} is writable." if pp.WINDOWS else f"{root} exists, is writable and owner-only.",
         details={"path": str(root), "mode": mode or ""},
     )
 
@@ -366,7 +396,11 @@ def _check_models(network: bool, config_path: str | None, timeout_s: float) -> l
         mode = None
     summary = f"{len(config.entries)} model(s) configured"
     steps: tuple[str, ...] = ()
-    if mode is not None and mode != "0600":
+    if pp.WINDOWS and is_symlink_or_junction(models_path):
+        status = "fail"
+        summary += " (unexpected reparse point)"
+        steps = ("Use a regular models.yaml file.",)
+    elif not pp.WINDOWS and mode is not None and mode != "0600":
         status = "warn"
         steps = (f"chmod 600 {models_path}",)
         summary += f"; mode {mode} is wider than the recommended 0600"

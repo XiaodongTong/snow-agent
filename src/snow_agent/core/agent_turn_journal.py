@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from . import platform_fs as fs
 from .agent_evidence import EvidencePolicy
 from .agent_session_codec import message_to_public_dict, validate_session_id
 from .agent_tool_results import result_json
@@ -42,9 +43,10 @@ class TurnJournal:
         self._created = False
         try:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if self.path.parent.is_symlink():
+            if fs.is_symlink_or_junction(self.path.parent):
                 raise OSError("Unexpected session directory symlink")
-            self._fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND
+            self._fd = os.open(self.path, fs.open_binary_flags(flags), 0o600)
             self._created = True
         except OSError:
             log_event("agent_journal_unavailable", session_id=sid)
@@ -89,8 +91,9 @@ class TurnJournal:
         self._policy = EvidencePolicy()
 
     def committed(self) -> None:
+        self.close()
         try:
-            if self._created and not self.path.parent.is_symlink():
+            if self._created and not fs.is_symlink_or_junction(self.path.parent):
                 self.path.unlink(missing_ok=True)
         except OSError:
             log_event("agent_journal_cleanup_failed", session_id=self._sid)

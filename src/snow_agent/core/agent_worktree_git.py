@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import SnowError
+from .platform_fs import path_key
 
 _REPO_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -37,6 +38,8 @@ def git(
             ["git", "-C", str(cwd), *args],
             capture_output=True,
             text=text,
+            encoding="utf-8" if text else None,
+            errors="replace" if text else None,
             timeout=GIT_TIMEOUT_S,
         )
     except FileNotFoundError as err:
@@ -85,7 +88,7 @@ def validate_branch_name(repo_root: Path, branch: str) -> str:
 
 def compute_repo_key(common_dir: Path) -> str:
     """Compute ``<repo-basename>-<sha256(real_common_dir)[:12]>``."""
-    real_common = common_dir.resolve()
+    real_common = Path(path_key(common_dir))
     raw = (
         real_common.parent.name
         if real_common.name == ".git"

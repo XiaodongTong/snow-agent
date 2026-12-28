@@ -455,3 +455,23 @@ def test_doctor_cli_json_contract(
         "summary", "categories", "next_steps",
     }
     assert payload["status"] in ("pass", "warn", "fail")
+
+
+def test_windows_doctor_checks_shell_terminal_and_private_directory(snow_config, monkeypatch):
+    import subprocess
+
+    snow_config.mkdir(exist_ok=True)
+    monkeypatch.setattr(doctor.pp, "WINDOWS", True)
+    monkeypatch.setenv("WT_SESSION", "example")
+    monkeypatch.setattr(doctor.pp, "powershell", lambda: "pwsh.exe")
+    monkeypatch.setattr(
+        doctor.subprocess, "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a, 0, stdout="7.5.0\n"),
+    )
+    checks = {item["id"]: item for item in doctor._check_env()}
+    assert checks["env.terminal"]["status"] == checks["env.shell"]["status"] == "pass"
+    assert checks["env.shell"]["details"]["path"] == "pwsh.exe"
+    assert checks["env.config_dir"]["status"] == "pass"
+    monkeypatch.setattr(doctor.pp, "powershell", lambda: None)
+    checks = {item["id"]: item for item in doctor._check_env()}
+    assert checks["env.shell"]["status"] == "fail"

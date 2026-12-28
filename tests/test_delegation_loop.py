@@ -21,6 +21,7 @@ import pytest
 
 from snow_agent.cli.app import run_cli
 from snow_agent.core import services, task_locks
+from snow_agent.core.platform_ipc import endpoint_exists
 from snow_agent.core.task_store import TaskStore
 
 pytestmark = [pytest.mark.e2e, pytest.mark.e2e_delegation]
@@ -384,7 +385,7 @@ def test_cancel_running_rolls_back_task_changes(
     # the implementation wrote the feature file into the worktree
     assert (repo / "src" / "feature.py").exists()
     endpoint = harness.store().socket_path(task_id)
-    assert endpoint.is_socket()
+    assert endpoint_exists(endpoint)
     services.cancel_delegation(task_id)
     final = harness.wait_for(task_id, "cancelled")
     assert not endpoint.exists()

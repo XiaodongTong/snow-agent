@@ -1,4 +1,4 @@
-"""Local, per-session endpoints. No registry process or credentials on disk."""
+"""Local, per-session endpoints. Private startup and attachment channels."""
 
 from __future__ import annotations
 
@@ -15,6 +15,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from . import platform_fs as fs
+from . import platform_ipc as ipc
+from . import platform_proc as pp
 from .agent_session_codec import validate_session_id
 from .config import resolve_config_dir
 from .errors import SnowError
@@ -27,7 +30,14 @@ MAX_COMMAND = 64 * 1024 * 1024
 
 def directory(*, create: bool = False) -> Path:
     # Keep sun_path short even with a long config directory on macOS.
-    key = hashlib.sha256(os.fsencode(Path(resolve_config_dir()).resolve())).hexdigest()[:24]
+    key = hashlib.sha256(os.fsencode(fs.path_key(resolve_config_dir()))).hexdigest()[:24]
+    if ipc.WINDOWS:
+        root = ipc.run_root() / key
+        if create:
+            root.mkdir(parents=True, exist_ok=True)
+        if fs.is_symlink_or_junction(root) or (root.exists() and not root.is_dir()):
+            raise SnowError("ipc_socket_dir_unsafe", "Unsafe local chat directory.")
+        return root
     root = Path(f"/tmp/snow-chat-{os.geteuid()}-{key}")
     if create:
         root.mkdir(mode=0o700, exist_ok=True)
@@ -67,7 +77,7 @@ def decode(data: bytes) -> dict:
 def create(
     prompt: str, *, cwd: str | None = None, model: str | None = None, config: str | None = None
 ) -> dict:
-    """Wait only for startup. Prompt and readiness travel over a private socketpair."""
+    """Wait only for startup. Use private pipes on Windows or a socketpair on POSIX."""
     if not isinstance(prompt, str) or not prompt.strip():
         raise SnowError("invalid_task_input", "Provide a non-empty prompt.")
     with start_host(prompt=prompt, cwd=cwd, model=model, config=config) as result:
@@ -76,11 +86,15 @@ def create(
 
 @contextmanager
 def start_host(**spec: Any) -> Iterator[dict]:
-    """Keep the creator socket open until the first terminal has subscribed."""
+    """Keep the startup channel open until the first terminal has subscribed."""
     data = encode(spec)
     if len(data) >= MAX_LINE:
         raise SnowError("invalid_task_input", "Prompt exceeds the local message limit.")
     try:
+        if ipc.WINDOWS:
+            with _startup_pipes(data) as result:
+                yield result
+            return
         with _startup_channel() as channel:
             channel.settimeout(15)
             channel.sendall(data)
@@ -90,16 +104,35 @@ def start_host(**spec: Any) -> Iterator[dict]:
         raise SnowError("session_start_failed", "Could not start the session host.") from exc
 
 
+@contextmanager
+def _startup_pipes(data: bytes):
+    process = pp.spawn_detached(
+        module_command("snow_agent.runtime.session_host"),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    threading.Thread(target=process.wait, daemon=True).start()
+    with process.stdin as writer, process.stdout as reader:
+        # Large prompts can fill the pipe before the host starts reading.
+        timer = threading.Timer(15, process.kill)
+        timer.start()
+        try:
+            writer.write(data)
+            writer.flush()
+            result = decode(reader.readline(MAX_LINE))
+        finally:
+            timer.cancel()
+        yield result
+
+
 def _startup_channel() -> socket.socket:
     parent, child = socket.socketpair()
     try:
         with child:
-            process = subprocess.Popen(
+            process = pp.spawn_detached(
                 module_command("snow_agent.runtime.session_host"),
                 stdin=child,
                 stdout=child,
                 stderr=subprocess.DEVNULL,
-                start_new_session=True,
             )
     except BaseException:
         parent.close()
@@ -117,9 +150,7 @@ def request(sid: str, op: str, **fields: Any) -> dict:
     if len(line) >= limit:
         raise SnowError("invalid_task_input", "Message exceeds the local message limit.")
     try:
-        with socket.socket(socket.AF_UNIX) as sock:
-            sock.settimeout(15 if op == "command" else 2)
-            sock.connect(str(path))
+        with ipc.connect_local_sync(path, timeout=15 if op == "command" else 2) as sock:
             sock.sendall(line)
             with sock.makefile("rb") as stream:
                 return decode(stream.readline(limit))
@@ -134,7 +165,7 @@ def request(sid: str, op: str, **fields: Any) -> dict:
 
 
 def status(sid: str, *, preview: bool = False) -> dict | None:
-    if not endpoint(sid).is_socket():
+    if not ipc.endpoint_exists(endpoint(sid)):
         return None
     try:
         return request(sid, "show" if preview else "status")
@@ -150,7 +181,7 @@ def discover(cwd: str | None = None) -> dict[str, dict]:
     for path in directory().glob("s-*"):
         try:
             item = status(path.name)
-            if item and (target is None or item["cwd"] == target):
+            if item and (target is None or fs.same_path(item["cwd"], target)):
                 sessions[path.name] = item
         except SnowError:
             continue
@@ -163,17 +194,16 @@ class Attachment:
     def __init__(self, sid: str):
         self.sid = sid
         self.writer: asyncio.StreamWriter | None = None
-        self.sock = socket.socket(socket.AF_UNIX)
         try:
-            self.sock.settimeout(3)
-            self.sock.connect(str(endpoint(sid)))
+            self.sock = ipc.connect_local_sync(endpoint(sid), timeout=3)
             self.sock.sendall(encode({"op": "attach"}))
             # Leave every byte after the greeting for the asyncio reader.
             with self.sock.makefile("rb", buffering=0) as stream:
                 self.snapshot = decode(stream.readline(65536))
             self.sock.setblocking(False)
         except BaseException as exc:
-            self.close()
+            if hasattr(self, "sock"):
+                self.close()
             if isinstance(exc, (OSError, ValueError)):
                 raise SnowError("session_not_live", f"Cannot attach to {sid}.") from exc
             raise
@@ -197,7 +227,7 @@ class Attachment:
 
 
 def attach(sid: str) -> Attachment | None:
-    if not endpoint(sid).is_socket():
+    if not ipc.endpoint_exists(endpoint(sid)):
         return None
     try:
         return Attachment(sid)

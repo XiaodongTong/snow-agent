@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,6 +32,7 @@ from _agent_tui_harness import (
     type_text,
     wait_until,
 )
+from _platform_checks import probe_pid, shell_command
 from snow_agent.core.agent_goal import GoalBudget, GoalCriteria, GoalSnapshot
 from snow_agent.core.agent_loop import TurnCancelled, TurnFinished
 from snow_agent.core.agent_tools import FileChange
@@ -90,7 +90,7 @@ def _wait_pid_gone(pid: int, *, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            os.kill(pid, 0)
+            probe_pid(pid)
         except OSError:
             return
         time.sleep(0.05)
@@ -250,7 +250,10 @@ def test_goal_ctrl_c_during_check_pauses_and_resume_reruns_verification(
         worker = FakeTuiSession(first, [[TurnFinished(reply="did work", files=())]])
         app = make_app(tmp_path, {"gpt-6-luna": worker}, first, second)
         async with app.run_test() as pilot:
-            check = "if [ -f pass ]; then exit 0; else echo $$ > check.pid; sleep 20; fi"
+            check = shell_command(
+                "if [ -f pass ]; then exit 0; else echo $$ > check.pid; sleep 20; fi",
+                "if (Test-Path pass) {exit 0}; Set-Content -Encoding ascii check.pid $PID; sleep 20",
+            )
             await start_goal(
                 app, pilot, f'/goal --check "{check}" --no-review wait for the pass file'
             )
@@ -296,10 +299,11 @@ def test_goal_status_after_resume_drops_stale_stop_reason(
         worker = FakeTuiSession(first, [[TurnFinished(reply="did work", files=())]])
         app = make_app(tmp_path, {"gpt-6-luna": worker}, first, second)
         async with app.run_test() as pilot:
-            check = (
+            check = shell_command(
                 "if [ -f pass ]; then echo $$ > resume.pid;"
                 " while [ ! -f done ]; do sleep 0.05; done; exit 0;"
-                " else echo $$ > check.pid; sleep 20; fi"
+                " else echo $$ > check.pid; sleep 20; fi",
+                "if (Test-Path pass) {Set-Content -Encoding ascii resume.pid $PID; while (!(Test-Path done)) { Start-Sleep -Milliseconds 50 }; exit 0}; Set-Content -Encoding ascii check.pid $PID; sleep 20",
             )
             await start_goal(
                 app, pilot, f'/goal --check "{check}" --no-review wait for the pass file'

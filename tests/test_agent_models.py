@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 import yaml
 
+from _platform_checks import assert_private
 from snow_agent.core.agent_models import (
     ModelEntry,
     ModelsConfig,
@@ -570,7 +571,7 @@ def test_save_provider_creates_document(tmp_path: Path) -> None:
     ]
     assert config.default_id == "deepseek/deepseek-chat"
     assert read_api_key(config.entries[0]) == "sk-deep-1"
-    assert (path.stat().st_mode & 0o777) == 0o600
+    assert_private(path, 0o600)
 
 
 def test_save_provider_merges_and_replaces(tmp_path: Path) -> None:

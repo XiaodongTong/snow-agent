@@ -214,6 +214,7 @@ def test_search_add_requires_a_key_and_can_be_cancelled(tmp_path: Path) -> None:
             await pilot.pause()
             await open_search(app, pilot, "enter")
             await wait_until(lambda: bool(screen_query(app, "#search-key-input")), pilot)
+            await wait_until(lambda: key_input(app).has_focus, pilot)
             await pilot.press("enter")  # empty key: stays on the modal and says why
             await pilot.pause()
             assert len(app.screen_stack) == 2

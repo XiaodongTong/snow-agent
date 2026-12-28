@@ -75,7 +75,13 @@ def install_executable(directory: Path, name: str, text: str) -> Path:
     """Write an executable script into ``directory`` (created on demand)."""
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / name
-    path.write_text(text)
+    if os.name == "nt":
+        from _platform_checks import windows_launcher
+
+        path = path.with_suffix(".exe")
+        path.write_bytes(windows_launcher(text))
+        return path
+    path.write_text(text, encoding="utf-8")
     path.chmod(
         stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH
     )

@@ -9,14 +9,16 @@ the store- and core-level rules they rely on.
 from __future__ import annotations
 
 import json
-import socket
+import os
 import sqlite3
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from _platform_checks import assert_private
 from snow_agent.core import delegation, task_archive, task_git, task_ipc, task_socket
+from snow_agent.core import platform_ipc as ipc
 from snow_agent.core.errors import SnowError
 from snow_agent.core.task_store import SCHEMA_VERSION, TaskStore, sha256_hex
 
@@ -114,6 +116,11 @@ def test_impossible_socket_path_fails_before_retry_or_launch(tmp_path, monkeypat
     store = TaskStore(tmp_path / ("config-" * 12))
     task_id = submit(store, make_repo(tmp_path / "repo"), "too-long")["task_id"]
     monkeypatch.setattr(task_socket, "PATH_LIMIT", 32)
+    if os.name == "nt":
+        path = store.socket_path(task_id)
+        task_socket.prepare(path, store.base_dir)
+        assert path.parent == store.task_dir(task_id)
+        return
     assert Worker(store, task_id).run() == 0
     view = delegation.show_task(task_id, store=store)
     assert view["state"] == "failed"
@@ -148,10 +155,10 @@ def test_dead_worker_socket_reclaimed_before_requeue(tmp_path) -> None:
     store.update_task(task_id, state="running", stage="implement", worker_pid=None)
     path = store.socket_path(task_id)
     task_socket.prepare(path, store.base_dir)
-    with socket.socket(socket.AF_UNIX) as dead:
-        dead.bind(str(path))
+    dead, _ = ipc.listen_sync(path)
+    dead.close()
     try:
-        assert path.is_socket()
+        assert ipc.endpoint_exists(path)
         _recover_dead_workers(store)
         assert store.get_task(task_id)["state"] == "queued"
         assert not path.exists()
@@ -720,8 +727,7 @@ def test_archive_excludes_sockets_and_rebuilds_index(snow_config: Path, tmp_path
     assert not worker_log.exists()
     for name in ("task", "attempts", "reports", "repos", "steps", "request"):
         assert (archive_dir / f"{name}.json").is_file()
-    mode = (archive_dir / "input.md").stat().st_mode & 0o777
-    assert mode == 0o600
+    assert_private(archive_dir / "input.md", 0o600)
 
     # the index is rebuildable from the manifests alone
     (store.logs_dir / "tasks" / "index.jsonl").unlink()

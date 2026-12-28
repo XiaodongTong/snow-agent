@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from _platform_checks import assert_private
 from snow_agent.core import agent_live as live
 from snow_agent.core.agent_session_store import SessionStore
 from test_agent_first_run_e2e import LocalEndpoints, PtyCli, _chat_env, _press, _sse_delta
@@ -69,9 +71,10 @@ def until(predicate):
     raise AssertionError("Timed out waiting for session state")
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_first_turn_background_exit_reconnect_and_reap(tmp_path, provider):
     sid = command(tmp_path, "create", stdin="hold one")["session_id"]
-    assert live.endpoint(sid).stat().st_mode & 0o777 == 0o600
+    assert_private(live.endpoint(sid), 0o600)
     assert not SessionStore().get_session_meta(sid)
     row = command(tmp_path, "list", "--cwd", str(tmp_path))["sessions"][0]
     assert row["live"] == "running" and row["session_id"] == sid
@@ -108,20 +111,19 @@ def test_first_turn_background_exit_reconnect_and_reap(tmp_path, provider):
     assert not (tmp_path / "config" / "tasks.sqlite3").exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_background_exit_modal_ctrl_c_stops_and_exits(tmp_path, provider):
     sid = command(tmp_path, "create", stdin="hold cancel")["session_id"]
     until(lambda: "started hold cancel" in live.request(sid, "show")["preview"])
     cli = PtyCli(["agent", "chat", "--session", sid], env={}, cwd=tmp_path)
     try:
         cli.wait_for("started hold cancel", timeout=10)
-        _press(cli, "\x04", gap=0.15)
-        cli.wait_for("Task still running", timeout=10)
+        cli.send_and_wait("\x04", "Task still running")
         # Esc cancels the dialog and keeps running.
-        _press(cli, "\x1b", gap=0.15)
+        cli.send_and_wait("\x1b", "Message Snow")
         assert live.status(sid)["live"] == "running"
         # Opening again and pressing Ctrl+C stops the task and exits.
-        _press(cli, "\x04", gap=0.15)
-        cli.wait_for("Task still running", timeout=10)
+        cli.send_and_wait("\x04", "Task still running")
         _press(cli, "\x03", gap=0.15)
         assert cli.wait_exit() == 0
     finally:
@@ -129,6 +131,7 @@ def test_background_exit_modal_ctrl_c_stops_and_exits(tmp_path, provider):
     until(lambda: not live.endpoint(sid).exists())
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_switch_during_local_turn_via_resume_and_follow_up(tmp_path, provider):
     sid = command(tmp_path, "create", stdin="hold remote")["session_id"]
     until(lambda: "started hold remote" in live.request(sid, "show")["preview"])
@@ -161,6 +164,7 @@ def test_switch_during_local_turn_via_resume_and_follow_up(tmp_path, provider):
 def test_multiple_clients_stop_and_paging(tmp_path, provider):
     first = live.create("hold first", cwd=str(tmp_path))["session_id"]
     second = live.create("hold second", cwd=str(tmp_path))["session_id"]
+    assert_private(live.endpoint(first), 0o600)
     page = command(tmp_path, "list", "--limit", "1")
     after = page["pagination"]["next_cursor"]
     rest = command(tmp_path, "list", "--limit", "1", "--cursor", after)
@@ -199,6 +203,7 @@ def test_watch_replays_answer_then_returns_without_stopping_owner(tmp_path, prov
     assert len(provider.chat_requests) == 1
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_waiting_for_quota_shows_retry_and_stop_releases_host(tmp_path, provider):
     provider.chat_error = lambda: (
         429,
@@ -223,6 +228,7 @@ def test_waiting_for_quota_shows_retry_and_stop_releases_host(tmp_path, provider
     until(lambda: not live.endpoint(sid).exists())
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_switch_between_two_hosts_via_resume_from_another_directory(tmp_path, provider):
     sid = command(tmp_path, "create", "--config", "config/models.yaml", "hold A")["session_id"]
     other = command(tmp_path, "create", "hold B")["session_id"]
@@ -248,6 +254,7 @@ def test_switch_between_two_hosts_via_resume_from_another_directory(tmp_path, pr
 
 
 @pytest.mark.parametrize("exit_by", ["eof", "ctrl_d"])
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_plain_chat_survives_terminal_and_can_be_attached_before_commit(
     tmp_path, provider, exit_by,
 ):
@@ -281,6 +288,7 @@ def test_plain_chat_survives_terminal_and_can_be_attached_before_commit(
     assert len(provider.chat_requests) == 1
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_created_session_full_chat_and_plan_card_reattach(tmp_path, provider):
     from test_agent_chat_inline_e2e import PlanQuestionEndpoints
 
@@ -327,6 +335,7 @@ def test_created_session_full_chat_and_plan_card_reattach(tmp_path, provider):
     assert SessionStore().load_session(sid).turn_count == 2
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_new_and_resume_both_keep_original_hosts_and_queues(tmp_path, provider):
     cli = PtyCli(["agent", "chat"], env={}, cwd=tmp_path)
     try:

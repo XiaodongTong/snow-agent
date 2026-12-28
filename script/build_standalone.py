@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+EXE = "snow.exe" if os.name == "nt" else "snow"
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -27,7 +28,7 @@ def package_version() -> str:
 
 def platform_tag() -> str:
     system = platform.system().lower()
-    os_name = {"darwin": "macos", "linux": "linux"}.get(system, system)
+    os_name = {"darwin": "macos", "linux": "linux", "windows": "windows"}.get(system, system)
     machine = platform.machine().lower()
     arch = {
         "x86_64": "x86_64",
@@ -107,8 +108,8 @@ def build_bundle(
     ]
     subprocess.run(cmd, cwd=ROOT, check=True)
     if mode == "onefile":
-        return dist_dir / "snow"
-    return dist_dir / "snow" / "snow"
+        return dist_dir / EXE
+    return dist_dir / "snow" / EXE
 
 
 def smoke_test(binary: Path, expected_version: str) -> None:
@@ -129,7 +130,7 @@ def smoke_test(binary: Path, expected_version: str) -> None:
                 cwd=tmp_path,
                 env=env,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 check=True,
                 timeout=30,
             )
@@ -139,6 +140,7 @@ def smoke_test(binary: Path, expected_version: str) -> None:
             raise SystemExit(f"Expected version {expected_version!r} in {ver!r}")
 
         for cmd in (
+            ("--help", "--json"),
             ("agent", "chat", "--help", "--json"),
             ("doctor", "--json"),
             ("delegate", "targets", "--json"),
@@ -159,7 +161,9 @@ def smoke_test(binary: Path, expected_version: str) -> None:
             if not status.get("running"):
                 raise SystemExit(f"daemon status not running: {status}")
         finally:
-            run_snow("daemon", "stop", "--json")
+            stopped = json.loads(run_snow("daemon", "stop", "--json").stdout)
+            if not stopped.get("stopped"):
+                raise SystemExit(f"daemon did not stop: {stopped}")
 
     print(f"Standalone smoke test passed for {binary} (v{expected_version}).")
 
@@ -174,21 +178,26 @@ def package_archive(
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = f"snow-agent-v{version}-{target_tag}"
-    archive_path = output_dir / f"{stem}.tar.gz"
+    ext = "zip" if os.name == "nt" else "tar.gz"
+    archive_path = output_dir / f"{stem}.{ext}"
     with tempfile.TemporaryDirectory(prefix="snow-stage-") as stage:
         stage_root = Path(stage) / stem
         stage_root.mkdir(parents=True)
         if mode == "onefile":
-            shutil.copy2(dist_dir / "snow", stage_root / "snow")
+            shutil.copy2(dist_dir / EXE, stage_root / EXE)
         else:
             shutil.copytree(dist_dir / "snow", stage_root, dirs_exist_ok=True, symlinks=True)
-        (stage_root / "snow").chmod(0o755)
-        alias = stage_root / "snow-agent"
-        if alias.exists() or alias.is_symlink():
-            alias.unlink()
-        alias.symlink_to("snow")
-        with tarfile.open(archive_path, "w:gz") as tar:
-            tar.add(stage_root, arcname=stem)
+        if os.name == "nt":
+            shutil.copy2(stage_root / EXE, stage_root / "snow-agent.exe")
+            shutil.make_archive(str(output_dir / stem), "zip", stage, stem)
+        else:
+            (stage_root / "snow").chmod(0o755)
+            alias = stage_root / "snow-agent"
+            if alias.exists() or alias.is_symlink():
+                alias.unlink()
+            alias.symlink_to("snow")
+            with tarfile.open(archive_path, "w:gz") as tar:
+                tar.add(stage_root, arcname=stem)
 
     digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
     checksum_path = output_dir / f"{archive_path.name}.sha256"

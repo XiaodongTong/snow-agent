@@ -50,8 +50,28 @@ def _run_internal_module(module: str, args: list[str]) -> int:
     return 2
 
 
+def _configure_windows_stdio() -> None:
+    if sys.platform != "win32":
+        return
+    import atexit
+    import ctypes
+
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+    kernel = ctypes.windll.kernel32
+    for get, set_cp in ((kernel.GetConsoleCP, kernel.SetConsoleCP),
+                        (kernel.GetConsoleOutputCP, kernel.SetConsoleOutputCP)):
+        original = get()
+        if original and original != 65001 and set_cp(65001):
+            atexit.register(set_cp, original)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Console entry point. Returns the process exit code."""
+    _configure_windows_stdio()
     args = list(sys.argv[1:]) if argv is None else list(argv)
     if len(args) >= 2 and args[0] == INTERNAL_MODULE_FLAG:
         return _run_internal_module(args[1], args[2:])

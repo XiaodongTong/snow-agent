@@ -14,6 +14,7 @@ from rich.text import Text
 from textual.widgets import Input, Static
 
 from _agent_tui_harness import last_screen, make_entries, transcript, wait_until
+from _platform_checks import assert_private
 from snow_agent.core import agent_projects
 from snow_agent.core.agent_projects import (
     RepoStatus,
@@ -74,7 +75,7 @@ def test_discovery_and_cache(home, monkeypatch):
         return load_projects(root, refresh=refresh, cancelled=Event())[0]
 
     assert load() == [worktree, child, root]
-    assert cache.stat().st_mode & 0o777 == 0o600
+    assert_private(cache, 0o600)
     another = _repo(home / "another")
     child.rename(root / "renamed")
     with monkeypatch.context() as patch:

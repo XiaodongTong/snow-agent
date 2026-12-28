@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 
+from _platform_checks import assert_private, probe_pid, shell_command
 from snow_agent.cli.app import run_cli
 from snow_agent.core import agent_loop
 from snow_agent.core.agent_loop import TurnCancelled, TurnFailed, TurnFinished
@@ -391,13 +392,24 @@ def test_run_timeout_reports_wait_then_delivers_result_to_model(
 
     from test_agent_runtime import _reply, _ScriptedAdapter, _tool_call, _user_texts
 
-    adapter = _ScriptedAdapter([
-        _tool_call("slow", "Bash", {
-            "command": "echo $$ > slow.pid; sleep 30", "timeout": 1, "background_timeout": 6,
-        }),
-        _reply("first reply"),
-        _reply("timed out; no retry needed"),
-    ])
+    adapter = _ScriptedAdapter(
+        [
+            _tool_call(
+                "slow",
+                "Bash",
+                {
+                    "command": shell_command(
+                        "echo $$ > slow.pid; sleep 30",
+                        "Set-Content -Encoding ascii slow.pid $PID; sleep 30",
+                    ),
+                    "timeout": 1,
+                    "background_timeout": 6,
+                },
+            ),
+            _reply("first reply"),
+            _reply("timed out; no retry needed"),
+        ]
+    )
     monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: adapter)
     monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
@@ -414,7 +426,7 @@ def test_run_timeout_reports_wait_then_delivers_result_to_model(
     assert "timed_out=true" in notice
     assert "Background time limit of 6s reached" in notice and "background_timeout" in notice
     with pytest.raises(ProcessLookupError):
-        os.kill(int((workspace / "slow.pid").read_text()), 0)
+        probe_pid(int((workspace / "slow.pid").read_text()))
 
 
 @pytest.mark.parametrize("stderr_tty,stdout_tty,expected", [
@@ -1826,7 +1838,7 @@ def test_steer_socket_rejects_before_main_turn():
 
     async def check(path):
         async with agent_steer.listen(Idle(), str(path)):
-            assert path.stat().st_mode & 0o777 == 0o600
+            assert_private(path, 0o600)
             for message, code in [("early", "steer_not_running"), ("  ", "invalid_task_input")]:
                 reader, writer = await asyncio.open_unix_connection(path)
                 writer.write(json.dumps({"type": "steer", "text": message}).encode() + b"\n")

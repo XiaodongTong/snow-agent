@@ -24,17 +24,14 @@ not stop a running turn, and Ctrl+C stops / double Ctrl+C exits.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
-import pty
 import re
 import select
 import signal
 import struct
 import subprocess
 import sys
-import termios
 import threading
 import time
 from collections.abc import Callable
@@ -43,9 +40,13 @@ from pathlib import Path
 
 import pytest
 
+if os.name == "posix":
+    import fcntl
+    import pty
+    import termios
+
 pytestmark = [
     pytest.mark.e2e,
-    pytest.mark.skipif(os.name != "posix", reason="the PTY harness is POSIX-only"),
 ]
 
 #: Strips cursor/mode escape sequences so screen assertions see plain text.
@@ -482,6 +483,7 @@ def _key_caret(cell: str, *, prefix: str = "") -> re.Pattern[bytes]:
     )
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
     endpoints = LocalEndpoints()
     config_dir = tmp_path / "config"
@@ -566,6 +568,7 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
     assert (config_dir / "provider-catalog.json").is_file()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_first_run_wizard_prefills_bundled_openai_endpoint(tmp_path: Path) -> None:
     """Stop before the API key: the bundled URL is a real endpoint the local server cannot see."""
     endpoints = LocalEndpoints()
@@ -580,9 +583,10 @@ def test_first_run_wizard_prefills_bundled_openai_endpoint(tmp_path: Path) -> No
     try:
         # The curated OpenAI row renders before models.dev answers.
         cli.wait_for("Select a model provider")
-        cli.wait_for("OpenAI")
         time.sleep(0.4)
-        _press(cli, "openai", _ENTER)
+        _press(cli, "openai")
+        cli.wait_for("OpenAI")
+        _press(cli, _ENTER)
         cli.wait_for("OpenAI · openai")
         cli.wait_for("Step 1/2")
         cli.wait_for("https://api.openai.com/v1")
@@ -595,6 +599,7 @@ def test_first_run_wizard_prefills_bundled_openai_endpoint(tmp_path: Path) -> No
     assert endpoints.models_requests == 0
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_first_run_catalog_failure_keeps_curated_wizard_usable(tmp_path: Path) -> None:
     """models.dev returning 503 never blocks the wizard: the curated page
     renders immediately, shows no error and no Retry, and stays interactive."""
@@ -647,6 +652,7 @@ def test_agent_chat_without_tty_prints_structured_error(tmp_path: Path) -> None:
     assert "agent_chat_not_interactive" in result.stderr
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_pty_master_close_exits_wizard_process(tmp_path: Path) -> None:
     """Closing the PTY master must end the wizard process by itself.
 
@@ -738,6 +744,7 @@ def _last_user_content(endpoints: LocalEndpoints) -> str:
     raise AssertionError(f"no user message in the request: {body}")
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path) -> None:
     """Real terminal bytes: CR send, every newline key, IME, paste."""
     endpoints = LocalEndpoints()
@@ -821,6 +828,7 @@ def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path)
         endpoints.stop()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_chat_pty_ctrl_c_stops_esc_does_not_and_double_ctrl_c_exits(tmp_path: Path) -> None:
     """Esc does not stop a running turn; 1st Ctrl+C stops + prompts; 2nd Ctrl+C exits."""
     endpoints = LocalEndpoints()
@@ -869,6 +877,7 @@ def test_chat_pty_ctrl_c_stops_esc_does_not_and_double_ctrl_c_exits(tmp_path: Pa
         endpoints.stop()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_bare_launch_in_git_subdir_and_explicit_cwd_display_actual_workspace(
     tmp_path: Path,
 ) -> None:

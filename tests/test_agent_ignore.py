@@ -128,12 +128,22 @@ def test_symlinked_directories_are_walked_and_loops_terminate(tmp_path: Path) ->
 def test_unreadable_directories_and_oversized_ignore_files_are_skipped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if os.geteuid() == 0:  # pragma: no cover - root reads anything
-        pytest.skip("permissions are not enforced for root")
     _tree(tmp_path, "a.txt", "locked/b.txt")
-    (tmp_path / "locked").chmod(0o000)
-    assert _names(tmp_path) == {"a.txt"}
-    (tmp_path / "locked").chmod(0o755)
+    if os.name == "nt" or os.geteuid() == 0:
+        scan = os.scandir
+
+        def guarded_scan(path):
+            if Path(path).name == "locked":
+                raise PermissionError
+            return scan(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "scandir", guarded_scan)
+            assert _names(tmp_path) == {"a.txt"}
+    else:
+        (tmp_path / "locked").chmod(0o000)
+        assert _names(tmp_path) == {"a.txt"}
+        (tmp_path / "locked").chmod(0o755)
     (tmp_path / ".gitignore").write_text("*.txt\n", encoding="utf-8")
     assert _names(tmp_path) == set()
     # an ignore file above the size limit is skipped like an unreadable one

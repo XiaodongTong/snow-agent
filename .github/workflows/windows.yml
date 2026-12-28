@@ -1,0 +1,36 @@
+name: Windows verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install development dependencies
+        run: python -m pip install -e ".[dev]" build
+      - name: Run default tests
+        run: python script/run_tests.py
+      - name: Build and check distributions
+        if: ${{ !cancelled() }}
+        run: |
+          python -m build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python script/check_distribution.py dist/*.whl dist/*.tar.gz
+      - name: Build and smoke-test standalone ZIP
+        if: ${{ !cancelled() && matrix.python == '3.12' }}
+        run: |
+          python -m pip install pyinstaller
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python script/build_standalone.py --mode onedir --target windows-x86_64 --output-dir dist-standalone

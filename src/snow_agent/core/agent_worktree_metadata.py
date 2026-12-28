@@ -12,6 +12,7 @@ from .agent_worktree_git import RepoIdentity, compute_repo_key
 from .config import resolve_config_dir
 from .config_yaml import atomic_write_yaml
 from .errors import SnowError
+from .platform_fs import is_symlink_or_junction
 
 WORKTREES_DIRNAME = "worktrees"
 META_DIRNAME = ".meta"
@@ -184,7 +185,7 @@ def worktrees_root_dir(config_dir: Path | str | None = None) -> Path:
 
 
 def _assert_no_symlink(path: Path, label: str) -> None:
-    if path.is_symlink():
+    if is_symlink_or_junction(path):
         raise SnowError(
             "worktree_invalid_path",
             f"Refusing to use symbolic link for worktree {label}: {path}.",
@@ -230,7 +231,7 @@ def find_worktree_by_path(
 ) -> WorktreeMeta | None:
     """Return the :class:`WorktreeMeta` owning ``path`` if it is inside a managed worktree."""
     wt_root = worktrees_root_dir(config_dir)
-    if wt_root.is_symlink() or not wt_root.is_dir():
+    if is_symlink_or_junction(wt_root) or not wt_root.is_dir():
         return None
     try:
         rel = Path(path).resolve().relative_to(wt_root.resolve())
@@ -243,7 +244,7 @@ def find_worktree_by_path(
 
 
 def read_meta(meta_file: Path) -> WorktreeMeta | None:
-    if meta_file.is_symlink() or not meta_file.is_file():
+    if is_symlink_or_junction(meta_file) or not meta_file.is_file():
         return None
     try:
         return WorktreeMeta.from_dict(json.loads(meta_file.read_text(encoding="utf-8")))
@@ -276,7 +277,7 @@ def metadata_entries(
     if not directory.is_dir():
         return
     for path in sorted(directory.iterdir()):
-        if path.name.startswith(".") or path.suffix != ".json" or path.is_symlink():
+        if path.name.startswith(".") or path.suffix != ".json" or is_symlink_or_junction(path):
             continue
         meta = read_meta(path)
         if meta is None or meta.common_dir.resolve() == repo.common_dir:

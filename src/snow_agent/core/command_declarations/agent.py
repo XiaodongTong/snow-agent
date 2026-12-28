@@ -539,7 +539,7 @@ AGENT_RUN = _leaf(
         ),
     ),
     options=(
-        _value("--steer-socket", "PATH", "Local Unix socket for live instructions (0600)."),
+        _value("--steer-socket", "PATH", "Private local endpoint for live instructions."),
         _value(
             "--reasoning", "LEVEL",
             "Thinking level for this task or goal worker, from agent models reasoning_levels."

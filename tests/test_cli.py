@@ -253,8 +253,13 @@ def test_version_is_declared_in_root_capability_and_help() -> None:
 # ---- exit code semantics ----------------------------------------------------
 
 
+def _echo_argv(*args):
+    script = r"import sys; sys.stdout.buffer.write(('\n'.join(sys.argv[1:])+'\n').encode())"
+    return [sys.executable, "-c", script, *args]
+
+
 def test_local_exec_json_contract(capsys, config: Path) -> None:
-    code, payload = json_out(capsys, "exec", "--json", "--", "echo", "hi")
+    code, payload = json_out(capsys, "exec", "--json", "--", *_echo_argv("hi"))
     assert code == 0
     assert payload["schema_version"] == 1
     assert payload["host"] == "local"
@@ -270,7 +275,7 @@ def test_local_exec_json_contract(capsys, config: Path) -> None:
 
 
 def test_business_exit_code_is_preserved(capsys, config: Path) -> None:
-    code, payload = json_out(capsys, "exec", "--json", "--", "/bin/sh", "-c", "exit 5")
+    code, payload = json_out(capsys, "exec", "--json", "--", sys.executable, "-c", "raise SystemExit(5)")
     assert code == 5
     assert (payload["status"], payload["execution"], payload["exit_code"]) == (
         "failed",
@@ -287,7 +292,7 @@ def test_snow_failure_exits_one(capsys, config: Path) -> None:
 
 def test_timeout_exits_two(capsys, config: Path) -> None:
     code, payload = json_out(
-        capsys, "exec", "--json", "--timeout", "0.4", "--", "/bin/sh", "-c", "sleep 5"
+        capsys, "exec", "--json", "--timeout", "0.4", "--", sys.executable, "-c", "import time; time.sleep(5)"
     )
     assert code == 2
     assert payload["error"]["code"] == "timeout"
@@ -303,25 +308,19 @@ def test_missing_target_argv_is_usage_error(capsys, config: Path) -> None:
 
 
 def test_arguments_after_separator_pass_verbatim(capsys, config: Path) -> None:
-    # printf reprints every argument. /bin/echo -e is a GNU flag, so it cannot
-    # witness that "-e" survived the '--' boundary on Linux.
     code, payload = json_out(
         capsys,
         "exec",
         "--json",
         "--",
-        "/usr/bin/printf",
-        "%s\n",
-        "-n",
-        "-e",
-        "a;b",
+        *_echo_argv("-n", "-e", "a;b"),
     )
     assert code == 0
     assert payload["stdout"] == "-n\n-e\na;b\n"
 
 
 def test_text_mode_passes_target_output_through(capsys, config: Path) -> None:
-    code, out, err = cli(capsys, "exec", "--", "echo", "hello")
+    code, out, err = cli(capsys, "exec", "--", *_echo_argv("hello"))
     assert code == 0
     assert out == "hello\n"
     assert err == ""
@@ -444,10 +443,10 @@ def test_legacy_ssh_records_guide_repair_instead_of_crashing(
 
 
 def test_command_run_uses_registered_host(capsys, config: Path) -> None:
-    cli(capsys, "command", "add", "sh", "--host", "local", "--bin", "/bin/sh", "--json")
+    cli(capsys, "command", "add", "sh", "--host", "local", "--bin", sys.executable, "--json")
     # Arguments after '--' go to the registered bin, including option-like ones.
     code, payload = json_out(
-        capsys, "command", "run", "sh", "--json", "--", "-c", "printf from-run"
+        capsys, "command", "run", "sh", "--json", "--", "-c", "print('from-run', end='')"
     )
     assert code == 0
     assert payload["stdout"] == "from-run"

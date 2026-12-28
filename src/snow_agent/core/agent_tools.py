@@ -59,6 +59,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple
 
+from . import platform_fs as fs
 from .agent_background import BackgroundCommandManager
 from .agent_edit import apply_edit, build_diff_display
 from .agent_ignore import glob_regex, iter_files
@@ -729,6 +730,8 @@ class WorkspaceTools:
         """
         if "\x00" in pattern:
             raise ToolFailure("invalid_params", "pattern must not contain null bytes.")
+        if os.name == "nt":
+            pattern = pattern.replace("\\", "/")
         segments = pattern.split("/")
         wildcard_index = next(
             (
@@ -740,7 +743,9 @@ class WorkspaceTools:
         )
         prefix = segments[:wildcard_index]
         tail = "/".join(segments[wildcard_index:])
-        if posixpath.isabs(pattern):
+        if os.name == "nt" and Path(pattern).is_absolute():
+            base = Path("/".join(prefix) + "/").resolve()
+        elif posixpath.isabs(pattern):
             base = Path("/", *prefix).resolve()
         else:
             base = (self._root if directory is None else directory).joinpath(*prefix).resolve()
@@ -1207,7 +1212,7 @@ class WorkspaceTools:
                 handle.flush()
                 os.fsync(handle.fileno())
                 if mode is not None:
-                    os.fchmod(handle.fileno(), mode)
+                    fs.chmod_private(handle.fileno(), mode)
             os.replace(tmp_path, target)
         except OSError as err:
             with contextlib.suppress(OSError):

@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 
+from .platform_proc import WINDOWS
+
 MAX_COMMAND_CHARS = 20_000
 
 _OPERATORS = (
@@ -321,6 +323,15 @@ def _check_words(words: list[str]) -> None:
         program = program.rsplit("/", 1)[-1]
     if _GLOB.search(program):
         raise _Opaque
+    if WINDOWS:
+        program = program.casefold().removesuffix(".exe")
+        if program in {"get-content", "get-childitem", "select-string", "get-location",
+                       "test-path", "where-object"}:
+            return
+        if program == "python" and args in (["--version"], ["-V"]):
+            return
+        if program == "fd":
+            return _refusing("-x", "-X", "--exec", "--exec-batch")(args)
     check = _PROGRAMS.get(program)
     if check is None:
         raise _Opaque
@@ -365,10 +376,12 @@ def _check_command(tokens: list[tuple[str, str]], index: int) -> int:
 
 
 def is_readonly_shell(command: object) -> bool:
-    """Whether ``command`` is a Bash command line that cannot write anything."""
+    """Whether a shell command is known to leave workspace files unchanged."""
     if not isinstance(command, str) or len(command) > MAX_COMMAND_CHARS:
         return False
     if "$" in command or "`" in command or "\x00" in command:
+        return False
+    if WINDOWS and any(ch in command for ch in ">{}"):
         return False
     tokens = _lex(command)
     if tokens is None:

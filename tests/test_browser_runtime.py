@@ -18,6 +18,12 @@ from snow_agent.core.errors import SnowError
 
 def _write_exec(path: Path, body: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        from _platform_checks import windows_launcher
+
+        path = path.with_suffix(".exe")
+        path.write_bytes(windows_launcher(body))
+        return path
     path.write_text(body, encoding="utf-8")
     path.chmod(stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP)
     return path
@@ -42,6 +48,18 @@ def _make_fake_node(bin_dir: Path, version: str = "v22.14.0") -> Path:
         "'#!/bin/sh\\nif [ \"$1\" = \"--version\" ]; then echo 0.1.9; exit 0; fi\\nexit 0\\n')\n"
         "bin_path.chmod(0o755)\n",
     )
+    if sys.platform == "win32":
+        script = bin_dir / "npm.py"
+        script.write_text(
+            "import json, os, pathlib, sys\n"
+            "if log := os.environ.get('SNOW_TEST_NPM_LOG'):\n"
+            "    with open(log, 'a', encoding='utf-8') as f:\n"
+            "        print(json.dumps(dict(cwd=os.getcwd(), argv=sys.argv[1:])), file=f)\n"
+            "dest = pathlib.Path('node_modules/.bin/playwright-cli.cmd')\n"
+            "dest.parent.mkdir(parents=True, exist_ok=True)\n"
+            "dest.write_text('@echo 0.1.9')\n", encoding="utf-8",
+        )
+        (bin_dir / "npm.cmd").write_text(f'@"{sys.executable}" "{script}" %*')
     return node
 
 
@@ -53,6 +71,17 @@ def _build_node_tarball(
     traversal: bool = False,
 ) -> str:
     archive.parent.mkdir(parents=True, exist_ok=True)
+    if archive.suffix == ".zip":
+        from zipfile import ZipFile
+
+        from _platform_checks import windows_launcher
+
+        with ZipFile(archive, "w") as package:
+            if traversal:
+                package.writestr("../escape.txt", b"bad")
+            package.writestr(f"{folder_name}/node.exe", windows_launcher(f"print({version!r})"))
+            package.writestr(f"{folder_name}/npm.cmd", b"@echo 10.9.0")
+        return hashlib.sha256(archive.read_bytes()).hexdigest()
     with tarfile.open(archive, "w:gz") as tar:
         if traversal:
             info = tarfile.TarInfo(name="../escape.txt")
@@ -90,8 +119,10 @@ def test_node_platform_arch_mapping() -> None:
     assert rt._node_platform_arch("darwin", "x86_64") == ("darwin", "x64", "tar.gz")
     assert rt._node_platform_arch("linux", "x86_64") == ("linux", "x64", "tar.xz")
     assert rt._node_platform_arch("linux", "aarch64") == ("linux", "arm64", "tar.xz")
+    assert rt._node_platform_arch("win32", "AMD64") == ("win", "x64", "zip")
+    assert rt._node_platform_arch("win32", "aarch64") == ("win", "arm64", "zip")
     with pytest.raises(SnowError) as err:
-        rt._node_platform_arch("win32", "AMD64")
+        rt._node_platform_arch("win32", "i386")
     assert err.value.code == "browser_unsupported_platform"
 
 
@@ -117,7 +148,7 @@ def test_detect_node_system_and_managed_fallback(
     assert old_info.meets_requirement is False
 
     # Adding a managed Node >= 20 takes over.
-    _make_fake_node(rt.runtime_node_dir() / "bin", "v22.14.0")
+    _make_fake_node(rt.managed_node_bin().parent, "v22.14.0")
     managed = rt.detect_node()
     assert managed.source == "managed"
     assert managed.major == 22
@@ -262,3 +293,16 @@ def test_setup_installs_bundled_browser_when_no_system_chrome_or_flag_passed(
     assert len(calls) == 1
     cfg = json.loads(rt.managed_cli_config_path().read_text(encoding="utf-8"))
     assert cfg == {"browser": {"browserName": "chromium"}}
+
+
+@pytest.mark.parametrize("name", ["../escape", "/absolute", r"..\escape", "C:/drive", "file:ads"])
+def test_windows_node_zip_rejects_unsafe_paths(tmp_path, name):
+    import zipfile
+
+    path = tmp_path / "node.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("node/node.exe", b"ok")
+        archive.writestr(name, b"bad")
+    with pytest.raises(SnowError, match="Unsafe Node archive"):
+        rt._safe_extract_zip(path, tmp_path / "out")
+    assert not (tmp_path / "out/node/node.exe").exists()

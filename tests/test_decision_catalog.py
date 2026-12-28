@@ -10,6 +10,7 @@ from typing import Any
 import httpx2
 import pytest
 
+from _platform_checks import assert_private
 from snow_agent.core import decision_catalog as directory
 from snow_agent.core.errors import SnowError
 from snow_agent.core.provider_catalog import CATALOG_TTL_SECONDS, CatalogDownload
@@ -184,7 +185,7 @@ def test_directory_cache_fetches_once_then_serves_offline(snow_config: Path) -> 
     # A 200 stores the document and its etag, readable by the owner only.
     outcomes[:] = [CatalogDownload(_document(), '"v1"')]
     assert directory.load_decision_catalog(fetch=fetch).provider("typesafe")
-    assert path.stat().st_mode & 0o777 == 0o600
+    assert_private(path, 0o600)
     assert _payload()["etag"] == '"v1"'
     assert directory.read_cached_decision_catalog().provider("vercel")
     assert directory.load_decision_catalog(fetch=no_network).provider("vercel")

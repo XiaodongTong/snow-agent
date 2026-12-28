@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from _platform_checks import assert_private
 from snow_agent.core.model_catalog import parse_zcode_catalog
 
 HELPER = Path(__file__).resolve().parents[1] / "src/snow_agent/adapters/zcode_runtime.mjs"
@@ -374,7 +375,7 @@ def test_available_start_plan_precedes_coding_plan(account_runtime):
     assert data["selection"]["start_status"] == "available"
     assert data["app_version"] == "3.18.2"
     private = Path(data["personal"])
-    assert private.stat().st_mode & 0o777 == 0o600
+    assert_private(private, 0o600)
     config = json.loads(private.read_text())["config"]
     assert len(config["providerConfigRules"]["providerRules"]) == 1
     provider = config["providerConfigRules"]["providerRules"][0]

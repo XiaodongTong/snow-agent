@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from . import agent_adapters, task_archive, task_checkpoint, task_delivery, task_git, task_locks
+from . import platform_proc as pp
 from .errors import SnowError
 from .task_policy import is_free_workflow
 from .task_store import FAILURE_STATES, TERMINAL_STATES, TaskStore
@@ -46,6 +47,12 @@ def stop_task_agents(
         pgid = attempt.get("agent_pid") if attempt else None
         if not pgid:
             continue
+        if pp.WINDOWS:
+            started_at = attempt.get("agent_started_at")
+            if started_at and process_alive(pgid, started_at):
+                pp.stop_verified_tree(pgid, started_at)
+                stopped = True
+            continue
         if not (process_alive(pgid, attempt.get("agent_started_at")) or group_alive(int(pgid))):
             continue
         stopped = True
@@ -72,7 +79,8 @@ def agent_groups_stopped(
     for stage in ("preflight", "implement", "commit"):
         attempt = store.active_attempt(task["task_id"], stage)
         pgid = attempt.get("agent_pid") if attempt else None
-        if pgid and group_alive(int(pgid)):
+        if pgid and (process_alive(pgid, attempt.get("agent_started_at"))
+                     if pp.WINDOWS else group_alive(int(pgid))):
             return False
     blocked_pgid = _blocked_pgid(task)
     if blocked_pgid is not None and group_alive(blocked_pgid):

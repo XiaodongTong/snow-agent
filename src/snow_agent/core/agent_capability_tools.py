@@ -31,6 +31,7 @@ from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
+from . import platform_proc as pp
 from .agent_plan import (
     AUTO,
     INTERACTIVE_SCHEMAS,
@@ -507,6 +508,8 @@ class AgentTools:
     def primer(self) -> str:
         """The session-start context block: workspace, optional worktree and skill summaries."""
         base = session_primer(self.list_skills(), self.root)
+        if pp.WINDOWS and self.allows("Bash"):
+            base += "\n\nBash runs on " + pp.POWERSHELL_HINT
         if self._worktree is None or not self._worktree.managed:
             return base
         section = format_worktree_primer(self._worktree)

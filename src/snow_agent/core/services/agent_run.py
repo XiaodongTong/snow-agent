@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import signal
 from collections.abc import Callable
 from typing import Any
 
@@ -17,15 +16,7 @@ from ..agent_runtime import (
     TurnStarted,
 )
 from ..errors import SnowError
-
-
-def _watch_sigint(loop: asyncio.AbstractEventLoop, callback: Callable[[], None]) -> bool:
-    """Route SIGINT to ``callback`` while the loop runs; ``False`` if unsupported."""
-    try:
-        loop.add_signal_handler(signal.SIGINT, callback)
-    except (NotImplementedError, RuntimeError, ValueError):
-        return False
-    return True
+from ..platform_proc import install_async_interrupt
 
 
 def agent_run_task(
@@ -137,12 +128,12 @@ def agent_run_task(
         def _on_sigint() -> None:
             nonlocal interrupted
             if interrupted:
-                loop.remove_signal_handler(signal.SIGINT)
+                restore_interrupt()
                 return
             interrupted = True
             runtime.stop()
 
-        watched = _watch_sigint(loop, _on_sigint)
+        restore_interrupt = install_async_interrupt(loop, _on_sigint)
         try:
             async with agent_steer.listen(runtime, steer_socket):
                 if task is None:
@@ -153,8 +144,7 @@ def agent_run_task(
         finally:
             if wait_notice is not None:
                 wait_notice.cancel()
-            if watched:
-                loop.remove_signal_handler(signal.SIGINT)
+            restore_interrupt()
             try:
                 worktree_summary = summarize_active_worktree(
                     runtime.worktree, ensured=ensured

@@ -140,7 +140,25 @@ def _install_fake_env(
     npm.write_text(npm_script, encoding="utf-8")
     npm.chmod(0o755)
 
-    if install_pw:
+    if sys.platform == "win32":
+        from _platform_checks import windows_launcher
+
+        node.with_suffix(".exe").write_bytes(windows_launcher(node.read_text()))
+        target = rt.managed_playwright_cli_bin(snow_config)
+        driver = bin_dir / "playwright.py"
+        driver.write_text(FAKE_PW_CLI.format(python=sys.executable), encoding="utf-8")
+        wrapper = f'@"{sys.executable}" "{driver}" %*'
+        npm.with_suffix(".cmd").write_text(f'@"{sys.executable}" "{npm}" %*')
+        npm.write_text(
+            "from pathlib import Path\n"
+            f"dest = Path({str(target)!r})\n"
+            "dest.parent.mkdir(parents=True, exist_ok=True)\n"
+            f"dest.write_text({wrapper!r})\n", encoding="utf-8",
+        )
+        if install_pw:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(wrapper)
+    elif install_pw:
         managed_pw = rt.managed_playwright_cli_bin(snow_config)
         managed_pw.parent.mkdir(parents=True, exist_ok=True)
         managed_pw.write_text(FAKE_PW_CLI.format(python=sys.executable), encoding="utf-8")

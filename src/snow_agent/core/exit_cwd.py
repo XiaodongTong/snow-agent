@@ -16,6 +16,8 @@ from pathlib import Path
 
 def exit_cwd_command(final: Path) -> str:
     """The command line that moves a shell to ``final``."""
+    if sys.platform == "win32":
+        return "Set-Location -LiteralPath '" + str(final).replace("'", "''") + "'\n"
     return f"cd {shlex.quote(str(final))}\n"
 
 
@@ -30,6 +32,9 @@ def follow_exit_cwd(started: Path, final: Path) -> bool:
     if final == started:
         return False
     command = exit_cwd_command(final)
+    if sys.platform == "win32":
+        sys.stdout.write(f"To stay in the chat's workspace, run: {command}")
+        return False
     try:
         import fcntl
         import termios

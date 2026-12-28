@@ -8,7 +8,6 @@ wrapping the runtime with SIGINT forwarding and CLI result/error mapping.
 from __future__ import annotations
 
 import asyncio
-import signal
 from collections.abc import Callable
 from typing import Any
 
@@ -28,15 +27,7 @@ from .agent_runtime import (
     RuntimeSpec,
 )
 from .errors import SnowError
-
-
-def _watch_sigint(loop: asyncio.AbstractEventLoop, callback: Callable[[], None]) -> bool:
-    """Route SIGINT to ``callback`` while the loop runs; ``False`` if unsupported."""
-    try:
-        loop.add_signal_handler(signal.SIGINT, callback)
-    except (NotImplementedError, RuntimeError, ValueError):
-        return False
-    return True
+from .platform_proc import install_async_interrupt
 
 
 def agent_run_goal(
@@ -124,18 +115,17 @@ def agent_run_goal(
         def _on_sigint() -> None:
             nonlocal interrupted
             if interrupted:
-                loop.remove_signal_handler(signal.SIGINT)
+                restore_interrupt()
                 return
             interrupted = True
             runtime.stop()
 
-        watched = _watch_sigint(loop, _on_sigint)
+        restore_interrupt = install_async_interrupt(loop, _on_sigint)
         try:
             runtime.start_goal(goal, criteria, budget)
             return await runtime.wait_for_completion()
         finally:
-            if watched:
-                loop.remove_signal_handler(signal.SIGINT)
+            restore_interrupt()
             try:
                 worktree_summary = summarize_active_worktree(
                     runtime.worktree, ensured=ensured

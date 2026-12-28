@@ -20,8 +20,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
-import signal
 import subprocess
 import threading
 import time
@@ -30,6 +28,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from . import platform_proc as pp
 from .agent_tool_results import result_json
 from .logutil import log_event
 from .model_messages import NeutralMessage, TextPart, ToolCallPart, ToolResultPart
@@ -368,14 +367,14 @@ class _RunningCommand:
 def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
     """SIGTERM the process group, wait briefly, then SIGKILL hold-outs."""
     with contextlib.suppress(OSError):
-        os.killpg(proc.pid, signal.SIGTERM)
+        pp.signal_group(proc, pp.STOP_TERM)
     try:
         proc.wait(timeout=_STOP_GRACE_SECONDS)
         return
     except (OSError, subprocess.TimeoutExpired):
         pass
     with contextlib.suppress(OSError):
-        os.killpg(proc.pid, signal.SIGKILL)
+        pp.signal_group(proc, pp.STOP_KILL)
     with contextlib.suppress(OSError, subprocess.TimeoutExpired):
         proc.wait(timeout=_STOP_GRACE_SECONDS)
 
@@ -778,7 +777,7 @@ class BackgroundCommandManager:
             return ()
         for entry in targets:
             with contextlib.suppress(OSError):
-                os.killpg(entry.proc.pid, signal.SIGTERM)
+                pp.signal_group(entry.proc, pp.STOP_TERM)
         deadline = time.monotonic() + _STOP_GRACE_SECONDS
         for entry in targets:
             remaining = max(0.0, deadline - time.monotonic())
@@ -786,7 +785,7 @@ class BackgroundCommandManager:
         for entry in targets:
             if not entry.done_event.is_set():
                 with contextlib.suppress(OSError):
-                    os.killpg(entry.proc.pid, signal.SIGKILL)
+                    pp.signal_group(entry.proc, pp.STOP_KILL)
         for entry in targets:
             entry.done_event.wait(timeout=_STOP_GRACE_SECONDS * 2)
         results: list[BackgroundCommandInfo] = []

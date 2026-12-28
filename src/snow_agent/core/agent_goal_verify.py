@@ -21,6 +21,7 @@ commit, or the service's controller commit).
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
@@ -203,8 +204,13 @@ def git_change_hint_sync(root: Path) -> str:
     bash = BashTool(root)
     result = bash.execute(
         {
-            "command": "git status --porcelain 2>/dev/null | head -100;"
-            " git diff --stat 2>/dev/null | tail -10",
+            "command": (
+                "git status --porcelain 2>$null | Select-Object -First 100;"
+                " git diff --stat 2>$null | Select-Object -Last 10"
+                if os.name == "nt" else
+                "git status --porcelain 2>/dev/null | head -100;"
+                " git diff --stat 2>/dev/null | tail -10"
+            ),
             "timeout": _GIT_HINT_TIMEOUT,
         }
     )

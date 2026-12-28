@@ -29,7 +29,6 @@ import platform
 import plistlib
 import re
 import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -39,6 +38,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..core import platform_proc as pp
 from ..core.agent_adapters import (
     AgentStartSpec,
     ProbeResult,
@@ -53,7 +53,7 @@ from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "zcode"
 APPEND_MODE = "interrupt"
-STOP_SEQUENCE = ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0))
+STOP_SEQUENCE = ((pp.STOP_TERM, 10.0), (pp.STOP_KILL, 5.0))
 # Deployment parameter for non-bundle installs (and tests): an explicit
 # override wins even when it points at a missing file, so a wrong value fails
 # loudly instead of silently falling back to a different CLI.
@@ -67,6 +67,12 @@ BUNDLE_CANDIDATES = (
     "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs",
     "~/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs",
 )
+if os.name == "nt":
+    BUNDLE_CANDIDATES = tuple(
+        str(Path(os.environ[key], *parts, "ZCode", "resources", "glm", "zcode.cjs"))
+        for key, parts in (("LOCALAPPDATA", ("Programs",)), ("ProgramFiles", ()))
+        if os.environ.get(key)
+    )
 STATE_DIR_RELATIVE = "~/.zcode/v2"
 PING_PROMPT = "只回复一个词：ping。不要做任何其他事。"
 NOTE = "zcode headless; Start Plan preferred, then connected Coding Plan; no personal fallback"
@@ -542,7 +548,7 @@ def _prepare_model(
         result = subprocess.run(
             command,
             env={**os.environ, "ELECTRON_RUN_AS_NODE": "1"},
-            capture_output=True, text=True, timeout=45,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45,
         )
         if result.returncode != 0:
             error_code, error_message = _parse_runtime_error(result.stderr)
@@ -581,9 +587,9 @@ def _stop_round_group(proc: subprocess.Popen) -> None:
     direct child alone would leave them running, so the ladder is
     SIGTERM (clean exit per E5) then SIGKILL.
     """
-    for sig, wait_s in ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0)):
+    for sig, wait_s in ((pp.STOP_TERM, 10.0), (pp.STOP_KILL, 5.0)):
         try:
-            os.killpg(proc.pid, sig)
+            pp.signal_group(proc, sig)
         except (ProcessLookupError, PermissionError):
             return
         try:
@@ -614,12 +620,11 @@ def _probe_ping(node: str, cjs: str) -> tuple[bool, str]:
     ]
     try:
         prepared = _prepare_model(cjs, Path(scratch))
-        proc = subprocess.Popen(
+        proc = pp.spawn_managed(
             argv,
             cwd=scratch,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            start_new_session=True,
             env={**os.environ, **_catalog_launch_env(cjs, prepared), "LC_ALL": "C",
                  "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE": prepared["personal"],
                  **_app_version_env(prepared)},
@@ -692,7 +697,7 @@ def catalog() -> dict:
             result = subprocess.run(
                 [str(desktop), str(helper), "--catalog", str(resources), app_version],
                 env={**os.environ, "ELECTRON_RUN_AS_NODE": "1"},
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
             )
             if result.returncode == 0:
                 parsed = json.loads(result.stdout)

@@ -21,6 +21,7 @@ from tests._agent_tui_harness import (
 )
 from textual.widgets import OptionList, Static
 
+from _platform_checks import assert_private
 from snow_agent.core.agent_buddies import (
     DEFAULT_ACTIVATION_PROMPT,
     buddies_path,
@@ -126,7 +127,7 @@ def test_buddy_activation_and_decision_model_configuration(snow_config):
     choice = DecisionModel("opencode-go", "jev-1.16", DecisionKey("private-test-key"))
     save_decision_model(choice)
     assert load_decision_model() == choice
-    assert decision_path().stat().st_mode & 0o777 == 0o600
+    assert_private(decision_path(), 0o600)
 
 
 def test_cli_activation_compatibility_and_update(snow_config, capsys):
@@ -488,7 +489,7 @@ def test_workspace_state_is_private_and_merges_concurrent_toggles(tmp_path, snow
             app.execute_command("/buddy")
             assert load_active_buddies(tmp_path) == {"helper", "mentor"}
             assert not (tmp_path / "buddy_state.yaml").exists()
-            assert (snow_config / "buddy_state.yaml").stat().st_mode & 0o777 == 0o600
+            assert_private((snow_config / "buddy_state.yaml"), 0o600)
             app.execute_command("/new")
             await wait_until(lambda: app._active_buddies == {"helper", "mentor"}, pilot)
             save_active_buddies(tmp_path, {"mentor"})

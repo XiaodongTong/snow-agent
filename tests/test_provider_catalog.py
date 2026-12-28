@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from _platform_checks import assert_private
 from snow_agent.core import provider_catalog
 from snow_agent.core.errors import SnowError
 from snow_agent.core.provider_catalog import (
@@ -535,7 +536,7 @@ def test_cache_file_written_with_owner_only_permissions(snow_config: Path) -> No
     load_catalog(fetch=FetchCounter())
     cache = provider_catalog.catalog_cache_path()
     assert cache.is_file()
-    assert (cache.stat().st_mode & 0o777) == 0o600
+    assert_private(cache, 0o600)
     payload = json.loads(cache.read_text(encoding="utf-8"))
     assert "zhipu" in payload["catalog"]
 

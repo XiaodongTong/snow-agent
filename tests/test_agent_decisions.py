@@ -12,6 +12,7 @@ import httpx2
 import pytest
 import yaml
 
+from _platform_checks import assert_private
 from snow_agent.core import agent_decisions as decisions
 from snow_agent.core.agent_decisions import (
     BUNDLED_PROVIDERS,
@@ -181,7 +182,7 @@ def test_settings_save_the_endpoint_and_old_files_still_load(snow_config: Path) 
         "protocol": "decisions", "provider": "vercel", "model": "typesafe-ai/jev",
         "base_url": "https://ai-gateway.vercel.sh/v1", "api_key": "private-key",
     }
-    assert decision_path().stat().st_mode & 0o777 == 0o600
+    assert_private(decision_path(), 0o600)
     reloaded = load_decision_model()
     assert reloaded == DecisionModel("vercel", "typesafe-ai/jev", DecisionKey("private-key"))
     assert reloaded.resolve_endpoint().url == "https://ai-gateway.vercel.sh/v1/decisions"

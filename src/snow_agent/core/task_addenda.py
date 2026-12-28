@@ -9,6 +9,7 @@ from typing import Any
 
 from . import agent_adapters, task_archive
 from .errors import SnowError
+from .platform_fs import is_symlink_or_junction
 from .task_policy import is_free_workflow
 from .task_store import TERMINAL_STATES, TaskStore, sha256_hex
 
@@ -134,7 +135,7 @@ def append_instruction(
             directory.mkdir(mode=0o700, exist_ok=True)
             target = directory / relative
             target.parent.mkdir(mode=0o700, exist_ok=True)
-            if target.parent.is_symlink():
+            if is_symlink_or_junction(target.parent):
                 raise OSError("Unsafe addenda directory")
             with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as f:
                 path = Path(f.name)

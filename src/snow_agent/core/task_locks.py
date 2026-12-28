@@ -29,8 +29,6 @@ All acquisitions are non-blocking; contention is reported, never waited on.
 
 from __future__ import annotations
 
-import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -38,6 +36,14 @@ from pathlib import Path
 from typing import Any
 
 from .daemon_state import running_pid
+from .platform_fs import same_path
+from .platform_locks import (
+    clear_locked_payload,
+    lock_fd,
+    open_lock,
+    unlock_fd,
+    write_locked_payload,
+)
 from .task_git import enclosing_repo_identity
 from .task_store import ACTIVE_STATES, TaskStore
 
@@ -51,7 +57,7 @@ HOLDER_KEYS = ("config_dir", "daemon_pid", "task_id")
 
 
 def _digest(key: str) -> str:
-    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:20]
+    return hashlib.sha1(os.path.normcase(key).encode("utf-8")).hexdigest()[:20]
 
 
 def machine_locks_root() -> Path:
@@ -117,7 +123,7 @@ def holder_is_foreign(holder: dict[str, Any] | None, own_base_dir: Path) -> bool
     config_dir = (holder or {}).get("config_dir")
     if not isinstance(config_dir, str) or not config_dir:
         return False
-    return os.path.realpath(config_dir) != os.path.realpath(own_base_dir)
+    return not same_path(config_dir, own_base_dir)
 
 
 def holder_summary(holder: dict[str, Any] | None) -> str:
@@ -135,8 +141,7 @@ def write_holder(fd: int, holder: dict[str, Any]) -> None:
     """Record the holder identity in the lock file; purely advisory."""
     try:
         payload = json.dumps(holder, ensure_ascii=False).encode("utf-8")
-        os.ftruncate(fd, 0)
-        os.pwrite(fd, payload, 0)
+        write_locked_payload(fd, payload)
     except OSError:
         pass
 
@@ -180,12 +185,14 @@ def _flock_one(path: Path, holder: dict[str, Any] | None) -> int | None:
     caller decides whether a fallback location applies).
     """
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    fd = open_lock(path)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+        if not lock_fd(fd, blocking=False):
+            os.close(fd)
+            return None
+    except BaseException:
         os.close(fd)
-        return None
+        raise
     if holder is not None:
         write_holder(fd, holder)
     return fd
@@ -195,11 +202,11 @@ def release_fds(fds: list[int]) -> None:
     """Unlock and close held lock fds, clearing their holder identity."""
     for fd in reversed(fds):
         try:
-            os.ftruncate(fd, 0)
+            clear_locked_payload(fd)
         except OSError:
             pass
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            unlock_fd(fd)
         except OSError:
             pass
         try:
@@ -272,7 +279,7 @@ def probe_holder(path: Path) -> dict[str, Any] | None:
     fd: int | None = None
     for flags in (os.O_RDWR, os.O_RDONLY):
         try:
-            fd = os.open(path, flags)
+            fd = open_lock(path, flags)
             break
         except OSError:
             continue
@@ -280,12 +287,11 @@ def probe_holder(path: Path) -> dict[str, Any] | None:
         return None
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as err:
-            if err.errno in (errno.EAGAIN, errno.EACCES):
+            if not lock_fd(fd, blocking=False):
                 return read_holder(path)
+        except OSError:
             return None
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        unlock_fd(fd)
         return None
     finally:
         os.close(fd)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from snow_agent.core import agent_shell_readonly as classifier
 from snow_agent.core.agent_shell_readonly import is_readonly_shell
 
 READONLY = [
@@ -99,7 +100,8 @@ OPAQUE = [
 
 
 @pytest.mark.parametrize("command", READONLY)
-def test_readonly_commands_open_no_observation(command: str) -> None:
+def test_readonly_commands_open_no_observation(command: str, monkeypatch) -> None:
+    monkeypatch.setattr(classifier, "WINDOWS", False)
     assert is_readonly_shell(command)
 
 
@@ -111,3 +113,17 @@ def test_opaque_commands_are_observed(command: str) -> None:
 @pytest.mark.parametrize("command", [None, 3, {"command": "ls"}, ["ls"]])
 def test_only_a_command_string_can_be_readonly(command: object) -> None:
     assert not is_readonly_shell(command)
+
+
+def test_powershell_classification(monkeypatch):
+    monkeypatch.setattr(classifier, "WINDOWS", True)
+    for command in (
+        "Get-Content README.md | Select-String snow", "GET-CHILDITEM", "Test-Path src",
+        "Get-Location", "git.exe status", "PYTHON.EXE --version", "fd.exe README",
+    ):
+        assert is_readonly_shell(command), command
+    for command in (
+        "Get-Content a > b", "Get-Location | Out-File log", "Set-Content x y",
+        "Get-Content x | Tee-Object log", "fd -x rm", "python.exe setup.py",
+    ):
+        assert not is_readonly_shell(command), command

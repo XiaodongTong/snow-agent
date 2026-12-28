@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .model_messages import NeutralMessage, neutral_user_message
+from .platform_fs import open_regular
 
 MAX_FILE_BYTES = 64 * 1024
 MAX_REQUEST_BYTES = 128 * 1024
@@ -178,9 +179,8 @@ def _read_agents_uncached(path: Path) -> InstructionSource | InstructionProblem 
             f"larger than {MAX_FILE_BYTES} bytes",
             "Shorten the file to 64 KiB or less.",
         )
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, flags)
+        fd = open_regular(path, os.O_RDONLY)
     except PermissionError:
         return _problem(path, "permission denied", "Grant read permission on this file.")
     except OSError:

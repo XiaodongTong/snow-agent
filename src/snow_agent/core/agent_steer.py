@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
+from . import platform_ipc as ipc
 from . import task_socket
 from .agent_runtime import AgentRuntime
 from .errors import SnowError
@@ -19,9 +18,7 @@ from .errors import SnowError
 def send(path: Path, text: str) -> bool:
     """An absent or closing runtime leaves delivery to the next worker poll."""
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(1)
-            client.connect(str(path))
+        with ipc.connect_local_sync(path, timeout=1) as client:
             client.sendall(json.dumps({"type": "steer", "text": text}).encode() + b"\n")
             with client.makefile("rb") as stream:
                 reply = json.loads(stream.readline(4096))
@@ -71,18 +68,14 @@ async def listen(runtime: AgentRuntime, address: str | None) -> AsyncIterator[No
             with suppress(OSError):
                 await writer.wait_closed()
 
-    # Bind explicitly so asyncio cannot unlink someone else's listening socket.
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        try:
-            task_socket.prepare(path, None, replace=False)
-            sock.bind(str(path))
-        except OSError as err:
-            raise SnowError("ipc_socket_unavailable", "Cannot bind the Steer socket.",
-                            next_steps=("Use a free path in a writable directory.",)) from err
-        try:
-            os.chmod(path, 0o600)
-            server = await asyncio.start_unix_server(handle, sock=sock, limit=128 * 1024)
-            async with server:
-                yield
-        finally:
-            task_socket.cleanup(path)
+    task_socket.prepare(path, None, replace=False)
+    try:
+        server = await ipc.start_local_async_server(path, handle, limit=128 * 1024)
+    except OSError as err:
+        raise SnowError("ipc_socket_unavailable", "Cannot bind the Steer socket.",
+                        next_steps=("Use a free path in a writable directory.",)) from err
+    try:
+        async with server:
+            yield
+    finally:
+        task_socket.cleanup(path)

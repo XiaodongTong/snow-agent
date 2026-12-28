@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,8 +18,13 @@ from typing import Any
 
 import pytest
 
+from _platform_checks import probe_pid, shell_command
 from snow_agent.core import agent_goal as goal_mod
 from snow_agent.core.agent_goal import (
+    STOP_MAX_DURATION,
+    STOP_MAX_ROUNDS,
+    STOP_STEERING_AT_BUDGET,
+    STOP_USER_INTERRUPTED,
     CheckOutcome,
     GoalBudget,
     GoalCriteria,
@@ -31,10 +35,6 @@ from snow_agent.core.agent_goal import (
     GoalStarted,
     GoalStateMachine,
     ReviewVerdict,
-    STOP_MAX_DURATION,
-    STOP_MAX_ROUNDS,
-    STOP_STEERING_AT_BUDGET,
-    STOP_USER_INTERRUPTED,
     build_initial_goal_prompt,
     build_next_round_prompt,
     build_reviewer_prompt,
@@ -204,7 +204,6 @@ def test_normalize_error_text_clamps_tail() -> None:
 
 
 def _record(checks=(), review=None, files=(FileChange("a.md", "created"),), round_no=1):
-    from snow_agent.core.agent_goal import CheckOutcome
 
     return GoalRoundRecord(
         round_no=round_no,
@@ -596,12 +595,23 @@ def test_readonly_tools_allow_reads(tmp_path: Path) -> None:
 def test_run_goal_check_exit_codes_and_timeout(tmp_path: Path) -> None:
     bash = BashTool(tmp_path)
     passed = asyncio.run(
-        run_goal_check(bash=bash, command="true", timeout=5, cancel_event=asyncio.Event())
+        run_goal_check(
+            bash=bash,
+            command=shell_command("true", "exit 0"),
+            timeout=5,
+            cancel_event=asyncio.Event(),
+        )
     )
     assert passed is not None and passed.passed and passed.exit_code == 0
     failed = asyncio.run(
         run_goal_check(
-            bash=bash, command="echo boom >&2; exit 3", timeout=5, cancel_event=asyncio.Event()
+            bash=bash,
+            command=shell_command(
+                "echo boom >&2; exit 3",
+                "[Console]::Error.WriteLine('boom'); exit 3",
+            ),
+            timeout=5,
+            cancel_event=asyncio.Event(),
         )
     )
     assert failed is not None
@@ -645,7 +655,10 @@ def test_run_goal_check_cancellation_kills_process_group(tmp_path: Path) -> None
         task = asyncio.ensure_future(
             run_goal_check(
                 bash=bash,
-                command="echo $$ > check.pid; sleep 30",
+                command=shell_command(
+                    "echo $$ > check.pid; sleep 30",
+                    "Set-Content -Encoding ascii check.pid $PID; sleep 30",
+                ),
                 timeout=30,
                 cancel_event=asyncio.Event(),
             )
@@ -660,7 +673,7 @@ def test_run_goal_check_cancellation_kills_process_group(tmp_path: Path) -> None
     assert time.monotonic() - started < 10.0  # not the 30s command
     pid = int((tmp_path / "check.pid").read_text())
     with pytest.raises(OSError):
-        os.kill(pid, 0)
+        probe_pid(pid)
 
 
 # ---- runner: steering rules --------------------------------------------------------

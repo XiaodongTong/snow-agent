@@ -17,7 +17,7 @@ from typing import Any
 
 from rich.cells import cell_len
 from rich.style import Style
-from textual.app import WINDOWS, App, ComposeResult
+from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.color import Color, ColorParseError
 from textual.containers import Horizontal
@@ -97,7 +97,7 @@ from .status import (
     workspace_path_label,
 )
 from .task_commands import browse_tasks, submit_task
-from .terminal import EofAwareLinuxInlineDriver
+from .terminal import build_inline_driver
 from .tool_detail import clip_cells
 from .transcript import TranscriptWriter
 from .turn_tail import TurnTail
@@ -128,11 +128,11 @@ class AgentTuiApp(App[None]):
     ) -> Any:
         # Textual hard-codes the inline driver when running inline; swap in
         # the stdout/EOF/IME-aware inline variant.
-        if headless or not inline or WINDOWS:
+        if headless or not inline:
             return super()._build_driver(headless, inline, mouse, size)
         from textual import constants
 
-        return EofAwareLinuxInlineDriver(
+        return build_inline_driver(
             self, debug=constants.DEBUG, mouse=mouse, size=size
         )
 

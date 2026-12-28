@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
+from . import platform_fs as fs
 from .agent_models import _CONTROL_RE, _PROVIDER_ID_RE, _base_url_problem
 from .config import ConfigStore
 from .errors import SnowError
@@ -419,13 +420,9 @@ def _write_cache(
             handle.write(payload.encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_name, 0o600)
+        fs.chmod_private(tmp_name, 0o600)
         os.replace(tmp_name, cache_path)
-        dir_fd = os.open(cache_path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        fs.sync_directory(cache_path.parent)
     except BaseException:
         try:
             os.unlink(tmp_name)

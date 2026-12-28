@@ -1,10 +1,12 @@
 """Rule CLI, matching and the actual chat request through a loopback model."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
+from _platform_checks import assert_private
 from snow_agent.cli.app import run_cli
 from snow_agent.core import services
 from snow_agent.core.agent_rules import chat_rules
@@ -43,7 +45,7 @@ def test_rules_cli_scopes_order_and_edit(snow_config, tmp_path, monkeypatch, cap
     second = rules(capsys, "add", "--path", "./demo/.", "--prompt", "第二个")["rule"]
     listing = rules(capsys, "list")
     assert listing["rules"] == [sub, first, general, second]
-    assert Path(listing["config_path"]).stat().st_mode & 0o777 == 0o600
+    assert_private(Path(listing["config_path"]), 0o600)
     assert rules(capsys, "list", "--cwd", "demo/ui")["rules"] == [general, first, second, sub]
     assert rules(capsys, "list", "--cwd", "demo-copy")["rules"] == [general]
     assert rules(capsys, "list", "--cwd", ".")["rules"] == [general]
@@ -102,6 +104,7 @@ def _submit(cli, text):
 
 
 @pytest.mark.e2e
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
 def test_chat_sends_current_rules_once_outside_history(snow_config, tmp_path, capsys):
     workspace = tmp_path / "project" / "workspace"
     workspace.mkdir(parents=True)

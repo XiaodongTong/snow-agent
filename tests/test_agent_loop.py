@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-import os
 import re
 import subprocess
 import sys
@@ -29,6 +28,7 @@ from typing import Any
 import httpx2
 import pytest
 
+from _platform_checks import powershell_child, probe_pid, shell_command
 from snow_agent.core import (
     agent_loop,
     agent_recovery,
@@ -693,7 +693,12 @@ def test_turn_events_carry_created_and_modified_files(tmp_path, monkeypatch):
     bash_call = AdapterToolCall(
         call_id="call_3",
         name="Bash",
-        arguments={"command": "printf 'shell-side' > untracked.txt"},
+        arguments={
+            "command": shell_command(
+                "printf 'shell-side' > untracked.txt",
+                "Set-Content -NoNewline -Encoding ascii untracked.txt shell-side",
+            )
+        },
     )
 
     # The terminal event extends the ordered, direct Write/Edit ledger.
@@ -1144,7 +1149,10 @@ def _bash_with_pid_files(tmp_path: Path) -> AdapterToolCall:
         call_id="call_1",
         name="Bash",
         arguments={
-            "command": "echo $$ > self.pid; sleep 30 & echo $! > child.pid; wait",
+            "command": shell_command(
+                "echo $$ > self.pid; sleep 30 & echo $! > child.pid; wait",
+                powershell_child("child.pid", "self.pid") + "$p.WaitForExit()",
+            ),
             "timeout": 30,
         },
     )
@@ -1166,7 +1174,7 @@ def _wait_pid_gone(pid: int, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            os.kill(pid, 0)
+            probe_pid(pid)
         except OSError:
             return
         time.sleep(0.02)
@@ -2012,8 +2020,20 @@ def test_anthropic_continue_after_tool_without_replaying_or_saving_empty_step(
 ):
     fake = FakeAnthropicHttp().install(monkeypatch)
     fake.responses = [
-        _anthropic_tool_call_frames("Bash", '{"command":"printf x >> count.txt"}'),
-        _anthropic_empty(), _anthropic_empty(), _anthropic_text_frames(),
+        _anthropic_tool_call_frames(
+            "Bash",
+            json.dumps(
+                {
+                    "command": shell_command(
+                        "printf x >> count.txt",
+                        "Add-Content -NoNewline -Encoding ascii count.txt x",
+                    )
+                }
+            ),
+        ),
+        _anthropic_empty(),
+        _anthropic_empty(),
+        _anthropic_text_frames(),
     ]
     tools = WorkspaceTools(tmp_path)
     session = AgentSession(ANTHROPIC_ENTRY, tools)
@@ -2195,8 +2215,21 @@ def test_anthropic_529_retries_only_request_after_bash(tmp_path, monkeypatch, re
     fake = FakeAnthropicHttp().install(monkeypatch)
     rejected = (529, b'{"error":{"type":"overloaded_error","message":"private"}}')
     fake.responses = [
-        _anthropic_tool_call_frames("Bash", '{"command":"printf x >> count.txt && printf ran"}'),
-        rejected, rejected, rejected, _anthropic_text_frames() if recovers else rejected,
+        _anthropic_tool_call_frames(
+            "Bash",
+            json.dumps(
+                {
+                    "command": shell_command(
+                        "printf x >> count.txt && printf ran",
+                        "Add-Content -NoNewline -Encoding ascii count.txt x; echo ran",
+                    )
+                }
+            ),
+        ),
+        rejected,
+        rejected,
+        rejected,
+        _anthropic_text_frames() if recovers else rejected,
     ]
     tools = WorkspaceTools(tmp_path)
     session = AgentSession(ANTHROPIC_ENTRY, tools)
@@ -3781,12 +3814,30 @@ def test_loop_session_uses_persisted_id(tmp_path):
 
 def test_turn_files_merge_tools_by_first_change_and_reset_between_turns(tmp_path, monkeypatch):
     (tmp_path / "old").write_bytes(b"original")
-    create = AdapterToolCall("c1", "Bash", {"command": "printf one > z"})
+    create = AdapterToolCall(
+        "c1",
+        "Bash",
+        {
+            "command": shell_command(
+                "printf one > z",
+                "Set-Content -NoNewline -Encoding ascii z one",
+            )
+        },
+    )
     write = AdapterToolCall("c2", "Write", {"file_path": "a", "content": "a"})
     edit = AdapterToolCall("c3", "Edit", {
         "file_path": "z", "old_string": "one", "new_string": "two",
     })
-    shell = AdapterToolCall("c4", "Bash", {"command": "printf b >> a; printf replaced > old"})
+    shell = AdapterToolCall(
+        "c4",
+        "Bash",
+        {
+            "command": shell_command(
+                "printf b >> a; printf replaced > old",
+                "Add-Content -NoNewline -Encoding ascii a b; Set-Content -NoNewline -Encoding ascii old replaced",
+            )
+        },
+    )
     again = AdapterToolCall("c5", "Write", {"file_path": "a", "content": "again"})
     session, _, _ = _make_session(tmp_path, monkeypatch, [
         _tool_request(create, write, edit, shell), _final("one"),
@@ -3812,10 +3863,19 @@ def test_workspace_files_filter_ignored_git_symlinks_and_transient_changes(tmp_p
         AdapterToolCall("one", "Write", {"file_path": "build/skip", "content": "ignored"}),
         AdapterToolCall("two", "Write", {"file_path": "../external", "content": "outside"}),
         AdapterToolCall("three", "Write", {"file_path": "keep", "content": "new"}),
-        AdapterToolCall("four", "Bash", {"command": (
-            "touch excluded .git/internal ignored.log link/out; printf changed > alias; "
-            "printf same > keep; touch tmp; rm tmp; mkdir sub; printf ok > sub/.hidden"
-        )}),
+        AdapterToolCall(
+            "four",
+            "Bash",
+            {
+                "command": (
+                    shell_command(
+                        "touch excluded .git/internal ignored.log link/out; printf changed > alias; "
+                        "printf same > keep; touch tmp; rm tmp; mkdir sub; printf ok > sub/.hidden",
+                        "New-Item -Type File -Path excluded,.git/internal,ignored.log,link/out,tmp; Set-Content -NoNewline -Encoding ascii alias changed; Set-Content -NoNewline -Encoding ascii keep same; Remove-Item tmp; mkdir sub; Set-Content -Encoding ascii sub/.hidden ok",
+                    )
+                )
+            },
+        ),
     ]
     session, _, _ = _make_session(root, monkeypatch, [_tool_request(*calls), _final("done")])
     assert _collect(session)[-1].files == (FileChange("sub/.hidden", "created"),)
@@ -3879,9 +3939,25 @@ def test_foreign_writes_outside_bash_windows_are_not_reported(tmp_path, monkeypa
 def test_bash_window_reports_its_own_writes_in_call_order(tmp_path, monkeypatch):
     (tmp_path / "b.txt").write_text("original", encoding="utf-8")
     first = AdapterToolCall(
-        "c1", "Bash", {"command": "printf one > a.txt; printf two > b.txt"}
+        "c1",
+        "Bash",
+        {
+            "command": shell_command(
+                "printf one > a.txt; printf two > b.txt",
+                "Set-Content -Encoding ascii a.txt one; Set-Content -Encoding ascii b.txt two",
+            )
+        },
     )
-    second = AdapterToolCall("c2", "Bash", {"command": "printf three > c.txt"})
+    second = AdapterToolCall(
+        "c2",
+        "Bash",
+        {
+            "command": shell_command(
+                "printf three > c.txt",
+                "Set-Content -Encoding ascii c.txt three",
+            )
+        },
+    )
     session, _, _ = _make_session(tmp_path, monkeypatch, [
         _tool_request(first),
         _request_after(_foreign_write(tmp_path, "foreign.txt"), _tool_request(second)),
@@ -4064,8 +4140,24 @@ def test_nested_repository_changes_follow_its_own_status(tmp_path, monkeypatch):
     repo = _committed_repo(tmp_path / "repo")
     _committed_repo(repo / "vendor" / "lib")
     target = "vendor/lib/tracked.txt"
-    first = AdapterToolCall("first", "Bash", {"command": f"printf changed > {target}"})
-    second = AdapterToolCall("second", "Bash", {"command": f"printf final > {target}"})
+    first = AdapterToolCall(
+        "first",
+        "Bash",
+        {
+            "command": shell_command(
+                f"printf changed > {target}", f"Set-Content -Encoding ascii {target} changed"
+            )
+        },
+    )
+    second = AdapterToolCall(
+        "second",
+        "Bash",
+        {
+            "command": shell_command(
+                f"printf final > {target}", f"Set-Content -Encoding ascii {target} final"
+            )
+        },
+    )
     commit = AdapterToolCall("commit", "Bash", {"command": "git -C vendor/lib commit -qam nested"})
     session, _, _ = _make_session(repo, monkeypatch, [
         _tool_request(first), _final("edited"), _tool_request(second, commit), _final("committed"),

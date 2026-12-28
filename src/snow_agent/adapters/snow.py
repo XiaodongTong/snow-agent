@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-import signal
 from pathlib import Path
 from typing import Any
 
+from ..core import platform_proc as pp
 from ..core.agent_adapters import AgentStartSpec, ProbeResult
 from ..core.agent_models import describe_models, load_models_config, read_api_key, select_model
 from ..core.agent_session_store import SessionStore
@@ -17,7 +17,7 @@ from ._process import JsonlProcess, spawn_jsonl_agent
 
 # agent run handles SIGINT by stopping its tool processes, including background Bash.
 APPEND_MODE = "steer"
-STOP_SEQUENCE = ((signal.SIGINT, 10.0), (signal.SIGKILL, 5.0))
+STOP_SEQUENCE = ((pp.STOP_INT, 10.0), (pp.STOP_KILL, 5.0))
 
 
 def probe() -> ProbeResult:

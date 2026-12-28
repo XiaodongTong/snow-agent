@@ -23,6 +23,7 @@ import pytest
 
 import test_delegation_loop as loop
 from snow_agent.core import delegation, services, task_git
+from snow_agent.core import platform_proc as pp
 from snow_agent.core.errors import SnowError
 from snow_agent.core.task_store import TaskStore, sha256_hex
 from snow_agent.core.util import group_alive, process_alive, process_start_time
@@ -36,6 +37,14 @@ harness = loop.harness  # reuse the delegation harness fixture verbatim
 DEAD_PID = 999999
 DEAD_STARTED_AT = "Wed Dec 31 00:00:00 2025"
 EXPIRED_STAGE_DEADLINE = "2000-01-01T00:00:00+00:00"
+
+
+
+def _kill_agent(pid):
+    if pp.WINDOWS:
+        pp.stop_verified_tree(pid, pp.windows_start_time(pid))
+    else:
+        os.killpg(pid, signal.SIGKILL)
 
 
 def wait_for_session(store: TaskStore, task_id: str, timeout_s: float = 20.0) -> dict:
@@ -71,7 +80,7 @@ def wait_worker_replaced(
 
 
 def kill_worker(task: dict) -> None:
-    os.kill(task["worker_pid"], signal.SIGKILL)
+    os.kill(task["worker_pid"], pp.STOP_KILL)
 
 
 # ---- worker crash while the agent round is still running -----------------------
@@ -136,7 +145,7 @@ def test_worker_crash_then_agent_exit_runs_missing_report_round(
     assert attempt["attempt_id"] == attempt_one["attempt_id"]
     assert attempt["agent_pid"] == attempt_one["agent_pid"]
     # stop the hung agent; the adopting worker observes the exit and continues
-    os.killpg(attempt["agent_pid"], signal.SIGKILL)
+    _kill_agent(attempt["agent_pid"])
 
     final = harness.wait_for(task_id, "completed", timeout_s=150)
     head = git("rev-parse", "HEAD", cwd=repo)
@@ -176,7 +185,7 @@ def test_externally_killed_agent_retries_then_fails(harness: loop.Harness, tmp_p
             and group_alive(int(attempt["agent_pid"]))
         ):
             try:
-                os.killpg(int(attempt["agent_pid"]), signal.SIGKILL)
+                _kill_agent(int(attempt["agent_pid"]))
             except (ProcessLookupError, PermissionError):
                 pass  # the group ended (or was recycled) between check and kill
         time.sleep(0.3)
@@ -602,9 +611,8 @@ def test_verify_task_holds_on_blocked_pgid(snow_config) -> None:
     """Persisted pgid keeps agent_processes_alive blocked until the group dies."""
     store = TaskStore()
     store.init()
-    child = subprocess.Popen(
+    child = pp.spawn_managed(
         [sys.executable, "-c", "import time; time.sleep(60)"],
-        start_new_session=True,
     )
     try:
         task_id = _queued_task(store, "/pgid-hold")
@@ -633,14 +641,14 @@ def test_verify_task_holds_on_blocked_pgid(snow_config) -> None:
         hold = delegation.verify_task(store.get_task(task_id), store=store)
         assert hold["action"] == "blocked"
         assert hold["reason"] == "agent_process_alive"
-        os.killpg(child.pid, signal.SIGKILL)
+        pp.signal_group(child, pp.STOP_KILL)
         child.wait(timeout=5)
         free = delegation.verify_task(store.get_task(task_id), store=store)
         assert free["action"] == "requeue"
         assert free["stage"] == "finalize"
     finally:
         if child.poll() is None:
-            os.killpg(child.pid, signal.SIGKILL)
+            pp.signal_group(child, pp.STOP_KILL)
             child.wait(timeout=5)
 
 

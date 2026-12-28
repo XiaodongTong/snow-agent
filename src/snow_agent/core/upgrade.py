@@ -832,7 +832,8 @@ def fetch_pypi_payload(opener=None) -> dict[str, Any]:
         raise SnowError(
             "upgrade_check_failed",
             "PyPI did not return JSON for the snow-agent project.",
-            next_steps=("Retry 'snow-agent upgrade'.",),
+            next_steps=(_WINDOWS_RETRY if getattr(err, "winerror", None) in (5, 32)
+                        else ("Retry 'snow-agent upgrade'.",)),
             details={"reason": _failure_reason(err)},
         ) from err
     if not isinstance(payload, dict):
@@ -880,8 +881,7 @@ def run_command(argv: list[str]) -> subprocess.CompletedProcess[str]:
         argv,
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        text=True,
-        errors="replace",
+        text=True, encoding="utf-8", errors="replace",
         timeout=UPGRADE_TIMEOUT_S,
         check=False,
     )
@@ -892,10 +892,19 @@ def scrub_text(text: str) -> str:
     return _URL_USERINFO_RE.sub(r"\1", text or "")
 
 
+_WINDOWS_RETRY = (
+    "Close running Snow processes and retry with 'python -m snow_agent upgrade' "
+    "or 'python -m pip install --upgrade snow-agent' in the installation environment.",
+)
+
+
 def _run_upgrade(info: InstallInfo, *, current: str, latest: str) -> str:
     completed = _invoke(list(info.command))
     output = _combined_output(completed)
     if completed.returncode != 0:
+        if os.name == "nt" and re.search(r"WinError (?:5|32)\b", output, re.I):
+            raise SnowError("upgrade_failed", "Windows could not replace the running launcher.",
+                            next_steps=_WINDOWS_RETRY)
         if _pip_module_missing(info, output):
             _log_failure(info, "upgrade_tool_missing")
             raise SnowError(
@@ -961,7 +970,8 @@ def _invoke(argv: list[str]) -> subprocess.CompletedProcess[str]:
         raise SnowError(
             "upgrade_failed",
             f"The upgrade command could not be started ({type(err).__name__}).",
-            next_steps=("Retry 'snow-agent upgrade'.",),
+            next_steps=(_WINDOWS_RETRY if getattr(err, "winerror", None) in (5, 32)
+                        else ("Retry 'snow-agent upgrade'.",)),
             details={"reason": _failure_reason(err)},
         ) from err
 

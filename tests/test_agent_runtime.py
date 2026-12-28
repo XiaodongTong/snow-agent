@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import os
 import sys
 import threading
 import time
@@ -22,6 +21,7 @@ import pytest
 import yaml
 from tests._agent_tui_harness import transcript, wait_until
 
+from _platform_checks import probe_pid, shell_command
 from snow_agent.cli.app import run_cli
 from snow_agent.core import agent_loop
 from snow_agent.core.agent_background import BackgroundNotification
@@ -832,16 +832,26 @@ def test_teardown_arrival_order_queue_a_bg_b_queue_c_with_barrier(
 def test_oneshot_stops_only_unneeded_bash_and_waits_for_long_test(tmp_path, monkeypatch):
     cfg, _ = _write_models_yaml(tmp_path)
     release = tmp_path / "release"
-    adapter = _ScriptedAdapter([
-        _tool_call("service", "Bash", {"command": "sleep 3600", "timeout": 1}),
-        _tool_call("tests", "Bash", {
-            "command": "while [ ! -f release ]; do sleep 0.1; done; echo suite-passed",
-            "timeout": 1, "background_timeout": 7200,
-        }),
-        _tool_call("end", "TaskStop", {"task_id": "bg-1"}),
-        _reply("waiting for tests"),
-        _reply("tests passed"),
-    ])
+    adapter = _ScriptedAdapter(
+        [
+            _tool_call("service", "Bash", {"command": "sleep 3600", "timeout": 1}),
+            _tool_call(
+                "tests",
+                "Bash",
+                {
+                    "command": shell_command(
+                        "while [ ! -f release ]; do sleep 0.1; done; echo suite-passed",
+                        "while (!(Test-Path release)) { Start-Sleep -Milliseconds 100 }; echo suite-passed",
+                    ),
+                    "timeout": 1,
+                    "background_timeout": 7200,
+                },
+            ),
+            _tool_call("end", "TaskStop", {"task_id": "bg-1"}),
+            _reply("waiting for tests"),
+            _reply("tests passed"),
+        ]
+    )
     monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: adapter)
 
     async def run():
@@ -855,7 +865,7 @@ def test_oneshot_stops_only_unneeded_bash_and_waits_for_long_test(tmp_path, monk
             stopped = rt.get_background_command("bg-1")
             assert stopped.status == "stopped" and not stopped.terminated_by_user
             with pytest.raises(ProcessLookupError):
-                os.kill(stopped.pid, 0)
+                probe_pid(stopped.pid)
             assert not waiter.done()
             running = rt.get_background_command("bg-2")
             assert running.status == "running" and running.hard_timeout_seconds == 7200
@@ -919,7 +929,13 @@ def test_background_delivery_oneshot_waits_and_goal_waits_before_check(
             _tool_call(
                 "b1",
                 "Bash",
-                {"command": "sleep 1.2; echo finished > bg_out.txt", "timeout": 1},
+                {
+                    "command": shell_command(
+                        "sleep 1.2; echo finished > bg_out.txt",
+                        "Start-Sleep -Milliseconds 1200; Set-Content -Encoding ascii bg_out.txt finished",
+                    ),
+                    "timeout": 1,
+                },
             ),
             _reply("started background"),
             _reply("final summary after bg"),
@@ -957,7 +973,13 @@ def test_background_delivery_oneshot_waits_and_goal_waits_before_check(
             _tool_call(
                 "b2",
                 "Bash",
-                {"command": "sleep 1.2; echo ready > marker.txt", "timeout": 1},
+                {
+                    "command": shell_command(
+                        "sleep 1.2; echo ready > marker.txt",
+                        "Start-Sleep -Milliseconds 1200; Set-Content -Encoding ascii marker.txt ready",
+                    ),
+                    "timeout": 1,
+                },
             ),
             _reply("launched bg work"),
             _reply("bg work delivered"),
@@ -1515,7 +1537,15 @@ def test_goal_check_short_circuit_verify_resume_and_steering_at_budget(
         try:
             rt.start_goal(
                 "verify pause test",
-                GoalCriteria(checks=("sleep 0.4; true",), reviewer=False),
+                GoalCriteria(
+                    checks=(
+                        shell_command(
+                            "sleep 0.4; true",
+                            "Start-Sleep -Milliseconds 400; exit 0",
+                        ),
+                    ),
+                    reviewer=False,
+                ),
                 GoalBudget(max_rounds=1, max_stalls=2, max_duration_seconds=30),
             )
             await asyncio.wait_for(in_check.wait(), timeout=5.0)
@@ -1782,12 +1812,24 @@ def test_side_questions_have_independent_tools_history_and_background(tmp_path, 
     ws.mkdir()
     (ws / "example.txt").write_text("side-only-file-data")
     main = _ScriptedAdapter([_reply("primary answer"), _reply("ordinary answer")])
-    first = _ScriptedAdapter([
-        _tool_call("read1", "Read", {"file_path": "example.txt"}),
-        _tool_call("bash1", "Bash", {"command": "sleep 1.3; echo side-only-result", "timeout": 1}),
-        _reply("waiting for command"),
-        _reply("independent answer"),
-    ])
+    first = _ScriptedAdapter(
+        [
+            _tool_call("read1", "Read", {"file_path": "example.txt"}),
+            _tool_call(
+                "bash1",
+                "Bash",
+                {
+                    "command": shell_command(
+                        "sleep 1.3; echo side-only-result",
+                        "Start-Sleep -Milliseconds 1300; echo side-only-result",
+                    ),
+                    "timeout": 1,
+                },
+            ),
+            _reply("waiting for command"),
+            _reply("independent answer"),
+        ]
+    )
     second = _ScriptedAdapter([
         _tool_call("bash2", "Bash", {"command": "touch forbidden"}),
         _reply("plan answer"),
@@ -1887,15 +1929,33 @@ def test_buddy_write_tools_plan_and_background_reply(tmp_path, snow_config, monk
     ws = tmp_path / "workspace"
     ws.mkdir()
     manage_buddies("add", name="helper", tools=("Write", "Edit", "Bash", "Read"))
-    auto = _ScriptedAdapter([
-        _tool_call("write", "Write", {"file_path": "result.txt", "content": "before"}),
-        _tool_call("edit", "Edit", {
-            "file_path": "result.txt", "old_string": "before", "new_string": "after",
-        }),
-        _tool_call("bash", "Bash", {"command": "sleep 1.3; cat result.txt", "timeout": 1}),
-        _reply("intermediate answer"),
-        _reply("final result"),
-    ])
+    auto = _ScriptedAdapter(
+        [
+            _tool_call("write", "Write", {"file_path": "result.txt", "content": "before"}),
+            _tool_call(
+                "edit",
+                "Edit",
+                {
+                    "file_path": "result.txt",
+                    "old_string": "before",
+                    "new_string": "after",
+                },
+            ),
+            _tool_call(
+                "bash",
+                "Bash",
+                {
+                    "command": shell_command(
+                        "sleep 1.3; cat result.txt",
+                        "Start-Sleep -Milliseconds 1300; Get-Content result.txt",
+                    ),
+                    "timeout": 1,
+                },
+            ),
+            _reply("intermediate answer"),
+            _reply("final result"),
+        ]
+    )
     plan = _ScriptedAdapter([
         _tool_call("write2", "Write", {"file_path": "blocked.txt", "content": "blocked"}),
         _tool_call("bash2", "Bash", {"command": "touch forbidden"}),
@@ -1933,7 +1993,6 @@ def test_buddy_write_tools_plan_and_background_reply(tmp_path, snow_config, monk
 
 @pytest.mark.parametrize("cancel", [True, False])
 def test_buddy_stops_bash_on_cancel_or_error(tmp_path, snow_config, monkeypatch, cancel):
-    import os
     from dataclasses import replace
 
     from snow_agent.core.agent_buddies import default_buddy
@@ -1941,7 +2000,10 @@ def test_buddy_stops_bash_on_cancel_or_error(tmp_path, snow_config, monkeypatch,
     config, _ = _write_models_yaml(tmp_path)
     ws = tmp_path / "ws"
     ws.mkdir()
-    command = "echo $$ > running; exec sleep 30"
+    command = shell_command(
+        "echo $$ > running; exec sleep 30",
+        "Set-Content -Encoding ascii running $PID; sleep 30",
+    )
     adapter = _ScriptedAdapter([
         _tool_call("bash", "Bash", {"command": command, "timeout": 1}),
         _reply("waiting") if cancel else SnowError("model_request_failed", "failed"),
@@ -1967,7 +2029,7 @@ def test_buddy_stops_bash_on_cancel_or_error(tmp_path, snow_config, monkeypatch,
                 assert not result.ok and result.error.code == "model_request_failed"
             pid = int((ws / "running").read_text())
             with pytest.raises(ProcessLookupError):
-                os.kill(pid, 0)
+                probe_pid(pid)
         finally:
             await runtime.close()
 

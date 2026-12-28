@@ -15,6 +15,7 @@ from . import agent_buddy_store as buddies
 from . import agent_goal as goal
 from . import agent_live as live
 from . import agent_runtime as rt
+from . import platform_ipc as ipc
 from .agent_models import load_models_config
 from .agent_notify import can_notify
 from .agent_session_store import SessionStore
@@ -40,10 +41,8 @@ class Binding:
     """A reserved stream and its corresponding committed history prefix."""
 
     def __init__(self, sid: str):
-        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock = ipc.connect_local_sync(live.endpoint(sid), timeout=5)
         try:
-            self.sock.settimeout(5)
-            self.sock.connect(str(live.endpoint(sid)))
             self.sock.sendall(live.encode({"op": "chat", "notify": can_notify()}))
             hello = _greeting(self.sock)
             self.sock.setblocking(False)
@@ -104,7 +103,7 @@ def _connect(spec: rt.RuntimeSpec) -> Binding:
         meta = SessionStore().latest_session_for_cwd(directory)
         sid = meta.session_id if meta else None
     try:
-        if sid and live.endpoint(sid).is_socket():
+        if sid and ipc.endpoint_exists(live.endpoint(sid)):
             try:
                 target = Binding(sid)
             except (ConnectionRefusedError, FileNotFoundError):
