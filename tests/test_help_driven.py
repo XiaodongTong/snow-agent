@@ -55,35 +55,17 @@ def run_json(capsys, *args: str) -> tuple[int, dict]:
     return code, json.loads(captured.out)
 
 
-def test_agent_pairs_and_executes_from_help_alone(
+def test_agent_executes_from_help_alone(
     tmp_path: Path,
     snow_config: Path,
     capsys,
 ) -> None:
     # The agent starts from the root help and finds the quick path.
     root = help_text(capsys, "--help")
-    assert "daemon start --port" in root
-    assert "host pair" in root
+    assert "daemon start" in root
     assert "exec" in root
 
-    # Step 1: discover 'host pair' through the group help, then its example.
-    host_group = help_text(capsys, "host", "--help")
-    assert "pair" in host_group and "paired" in host_group and "unpair" in host_group
-    pair_help = help_text(capsys, "host", "pair", "--help")
-    pair_args = derive_example(pair_help, "snow-agent host pair")
-    assert pair_args[:2] == ["host", "pair"]
-    assert pair_args[2].startswith("http://")
-
-    # Substituting an address where nothing listens yields the documented,
-    # structured failure with recovery steps naming the daemon listener.
-    code, payload = run_json(
-        capsys, "host", "pair", "http://127.0.0.1:1", "main", "--json"
-    )
-    assert code == 1
-    assert payload["error"]["code"] == "pairing_unreachable"
-    assert any("daemon start --port" in step for step in payload["error"]["next_steps"])
-
-    # Step 2: run a one-shot command locally, discovering exec in the help.
+    # Run a one-shot command locally, discovering exec in the help.
     exec_help = help_text(capsys, "exec", "--help")
     assert "--json" in exec_help
     code, payload = run_json(capsys, "exec", "--json", "--", "true")
@@ -93,7 +75,6 @@ def test_agent_pairs_and_executes_from_help_alone(
         "finished",
         0,
     )
-    assert payload["host"] == "local"
 
 
 def test_agent_registers_and_reuses_a_command_from_help_alone(
@@ -112,28 +93,23 @@ def test_agent_registers_and_reuses_a_command_from_help_alone(
     assert "add" in command_group and "check" in command_group
     assert "run" in command_group
 
-    # Step 1: command add, values substituted into the shown example; the
-    # example's --host local is the only host commands accept.
+    # Step 1: command add, values substituted into the shown example.
     add_help = help_text(capsys, "command", "add", "--help")
     add_args = derive_example(add_help, "snow-agent command add")
     assert add_args[:2] == ["command", "add"]
-    assert "--host" in add_args and "--bin" in add_args
-    host_value = add_args[add_args.index("--host") + 1]
-    assert host_value == "local"
+    assert "--bin" in add_args
     code, payload = run_json(
         capsys,
         "command",
         "add",
         "probe",
-        "--host",
-        host_value,
         "--bin",
         str(dump),
         "--json",
     )
     assert code == 0
     assert payload["ok"] is True
-    assert payload["command"]["host"] == "local"
+    assert payload["command"]["bin"] == str(dump)
 
     # Step 2: command check resolves the executable without running it.
     check_help = help_text(capsys, "command", "check", "--help")
@@ -170,8 +146,6 @@ def test_agent_registers_and_reuses_a_command_from_help_alone(
         "command",
         "add",
         "ghost",
-        "--host",
-        "local",
         "--bin",
         "no-such-bin-xyz",
         "--json",
@@ -179,7 +153,7 @@ def test_agent_registers_and_reuses_a_command_from_help_alone(
     code, report = run_json(capsys, "command", "check", "ghost", "--json")
     assert code == 1
     assert report["result"] == "fail"
-    assert report["error"]["code"] == "remote_executable_not_found"
+    assert report["error"]["code"] == "executable_not_found"
 
 
 def test_help_is_offline_needs_no_daemon_and_no_config(
@@ -197,10 +171,6 @@ def test_help_is_offline_needs_no_daemon_and_no_config(
         ("init", "--help"),
         ("skill", "--help"),
         ("upgrade", "--help"),
-        ("host", "--help"),
-        ("host", "pair", "--help"),
-        ("host", "paired", "--help"),
-        ("host", "unpair", "--help"),
         ("exec", "--help"),
         ("command", "run", "--help"),
         ("delegate", "--help"),

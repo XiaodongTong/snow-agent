@@ -16,7 +16,6 @@ from snow_agent.cli.app import run_cli
 from snow_agent.core.config import ConfigStore
 
 KEY_MARKER = "sk-super-secret-key-material"
-TOKEN_MARKER = "pairing-token-abcdef"
 
 
 def _json(capsys: pytest.CaptureFixture) -> dict:
@@ -47,11 +46,10 @@ def _write_models_yaml(path: Path, *, key_marker: str) -> Path:
     return models
 
 
-def _register_host_and_command() -> None:
+def _register_command() -> None:
     store = ConfigStore()
     store.init()
-    store.pair_host("main", "http://192.168.1.10:8801", token=TOKEN_MARKER)
-    store.add_command("git", "local", "/usr/bin/git", None)
+    store.add_command("git", "/usr/bin/git", None)
 
 
 # ---- config path ----------------------------------------------------------------
@@ -67,7 +65,7 @@ def test_config_path_zero_side_effects_on_empty_dir(
     assert payload["config_dir_source"] == "env:SNOW_AGENT_CONFIG_DIR"
     paths = payload["paths"]
     assert set(paths) >= {
-        "config_file", "pairings_file", "models_file", "rules_file", "search_file",
+        "config_file", "models_file", "rules_file", "search_file",
         "tasks_db", "jobs_db", "catalog_cache", "daemon_pid", "logs_dir", "tasks_dir",
     }
     assert all(info["exists"] is False for info in paths.values())
@@ -104,7 +102,7 @@ def test_config_show_full_json_contract(
     snow_config: Path, capsys: pytest.CaptureFixture
 ) -> None:
     snow_config.mkdir(parents=True)
-    _register_host_and_command()
+    _register_command()
     _write_models_yaml(snow_config, key_marker=KEY_MARKER)
     assert run_cli(["config", "show", "--json"]) == 0
     payload = _json(capsys)
@@ -118,11 +116,7 @@ def test_config_show_full_json_contract(
         "SNOW_AGENT_CATALOG_URL", "SNOW_DAEMON_TICK_S",
     }
     effective = payload["effective"]
-    hosts = effective["hosts"]
-    assert hosts["status"] == "ok"
-    assert hosts["count"] == 1
-    assert hosts["items"][0]["credential_configured"] is True
-    assert hosts["legacy_ssh_count"] == 0
+    assert "hosts" not in effective
     assert effective["commands"]["count"] == 1
     models = effective["models"]
     assert models["status"] == "ok"
@@ -147,15 +141,8 @@ def test_config_show_is_fully_redacted(
     snow_config: Path, capsys: pytest.CaptureFixture
 ) -> None:
     snow_config.mkdir(parents=True)
-    _register_host_and_command()
+    _register_command()
     _write_models_yaml(snow_config, key_marker=KEY_MARKER)
-    # A pairing on the callee side stores a token hash.
-    (snow_config / "pairings.json").write_text(
-        json.dumps([{"name": "laptop", "ip": "192.168.1.20",
-                     "token_hash": "sha256-internal-hash",
-                     "paired_at": "2026-01-01"}]),
-        encoding="utf-8",
-    )
     # A URL-shaped env value carries userinfo that must be stripped.
     import os
 
@@ -166,8 +153,7 @@ def test_config_show_is_fully_redacted(
     finally:
         del os.environ["SNOW_AGENT_CATALOG_URL"]
     dumped = json.dumps(payload)
-    for marker in (KEY_MARKER, TOKEN_MARKER, "bearer-static-secret",
-                   "sha256-internal-hash", "secret-pw", "user:secret-pw"):
+    for marker in (KEY_MARKER, "bearer-static-secret", "secret-pw", "user:secret-pw"):
         assert marker not in dumped, marker
     assert payload["env"]["SNOW_AGENT_CATALOG_URL"]["value"].endswith("mirror.example.com/api.json")
     # Header names appear; header values never do.
@@ -197,7 +183,7 @@ def test_config_show_survives_broken_models_yaml(
     snow_config: Path, capsys: pytest.CaptureFixture
 ) -> None:
     snow_config.mkdir(parents=True)
-    _register_host_and_command()
+    _register_command()
     (snow_config / "models.yaml").write_text("{{{ not yaml", encoding="utf-8")
     assert run_cli(["config", "show", "--json"]) == 0
     payload = _json(capsys)
@@ -205,18 +191,17 @@ def test_config_show_survives_broken_models_yaml(
     assert effective["models"]["status"] == "invalid"
     assert effective["models"]["error"]["code"]
     # Every other section still renders.
-    assert effective["hosts"]["status"] == "ok"
+    assert effective["commands"]["status"] == "ok"
     assert effective["daemon"]["running"] is False
 
 
-def test_config_show_reports_broken_config_json_in_hosts_only(
+def test_config_show_reports_broken_config_json_in_commands(
     snow_config: Path, capsys: pytest.CaptureFixture
 ) -> None:
     snow_config.mkdir(parents=True)
     (snow_config / "config.json").write_text("not json at all", encoding="utf-8")
     assert run_cli(["config", "show", "--json"]) == 0
     effective = _json(capsys)["effective"]
-    assert effective["hosts"]["status"] == "invalid"
     assert effective["commands"]["status"] == "invalid"
 
 

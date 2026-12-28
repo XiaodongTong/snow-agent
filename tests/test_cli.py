@@ -44,7 +44,7 @@ def test_no_arguments_non_interactive_shows_root_help(
     out = capsys.readouterr().out
     assert code == 0
     assert "QUICK PATH" in out
-    assert "host pair" in out
+    assert "daemon start" in out
 
 
 def test_no_arguments_interactive_launches_tty_tui(
@@ -70,33 +70,13 @@ def test_root_help_and_layered_help(capsys) -> None:
     code, out, _ = cli(capsys, "--help")
     assert code == 0
     assert "SUBCOMMANDS" in out
-    code, out, _ = cli(capsys, "host", "--help")
+    code, out, _ = cli(capsys, "command", "--help")
     assert code == 0
-    assert "pair" in out and "remove" in out and "paired" in out and "unpair" in out
-    code, out, _ = cli(capsys, "host", "pair", "--help")
+    assert "add" in out and "remove" in out and "check" in out and "run" in out
+    code, out, _ = cli(capsys, "command", "add", "--help")
     assert code == 0
-    assert "ADDRESS NAME" in out or "ADDRESS" in out
+    assert "--bin" in out
     assert "EXAMPLES" in out and "OUTPUT" in out and "ERRORS" in out
-
-
-def test_help_tree_mentions_no_ssh_usage(capsys) -> None:
-    """The command tree and layered help no longer teach the SSH transport."""
-    code, out, _ = cli(capsys, "--help")
-    assert code == 0
-    assert "ssh" not in out.lower().replace("re-pair", "")
-    for path in (
-        ("host", "pair"),
-        ("host", "list"),
-        ("host", "paired"),
-        ("daemon", "start"),
-        ("exec",),
-        ("command", "add"),
-        ("delegate", "submit"),
-        ("task", "list"),
-    ):
-        text = render_text(path)
-        assert "--ssh" not in text, path
-        assert "ssh destination" not in text.lower(), path
 
 
 def test_help_command_is_offline_json(capsys) -> None:
@@ -104,9 +84,7 @@ def test_help_command_is_offline_json(capsys) -> None:
     assert code == 0
     assert payload["kind"] == "capability"
     assert payload["path"] == ["command", "add"]
-    assert payload["usage"] == (
-        "snow-agent command add NAME [--host local] --bin EXECUTABLE"
-    )
+    assert payload["usage"] == "snow-agent command add NAME --bin EXECUTABLE [--cwd PATH]"
     assert any(opt["flag"] == "--bin" and opt["required"] for opt in payload["options"])
     assert payload["examples"]
 
@@ -138,7 +116,7 @@ def test_unknown_command_returns_structured_error(capsys) -> None:
 
 
 def test_unknown_format_value_is_structured_error(capsys) -> None:
-    code, payload = json_out(capsys, "help", "host", "--format", "xml", "--json")
+    code, payload = json_out(capsys, "help", "command", "--format", "xml", "--json")
     assert code == 1
     assert payload["ok"] is False
     assert payload["error"]["code"] == "invalid_option_value"
@@ -146,9 +124,9 @@ def test_unknown_format_value_is_structured_error(capsys) -> None:
 
 
 def test_help_short_alias_is_accepted(capsys) -> None:
-    code, out, _ = cli(capsys, "host", "pair", "-h")
+    code, out, _ = cli(capsys, "command", "add", "-h")
     assert code == 0
-    assert "ADDRESS" in out
+    assert "--bin" in out
 
 
 def test_help_alias_is_declared_in_capability_object() -> None:
@@ -189,7 +167,6 @@ def test_json_field_enumeration_covers_result_contract(path) -> None:
     text = render_text(path)
     for field in (
         "schema_version",
-        "host",
         "status",
         "execution",
         "exit_code",
@@ -216,8 +193,8 @@ def test_cwd_not_found_is_declared_where_it_can_occur(path) -> None:
 
 
 def test_cwd_not_found_is_not_declared_where_it_cannot_occur() -> None:
-    """host paired reads no working directories, so it must not claim the code."""
-    payload = capability_json(("host", "paired"))
+    """command list reads no working directories, so it must not claim the code."""
+    payload = capability_json(("command", "list"))
     assert "cwd_not_found" not in {entry["code"] for entry in payload["errors"]}
 
 
@@ -262,7 +239,6 @@ def test_local_exec_json_contract(capsys, config: Path) -> None:
     code, payload = json_out(capsys, "exec", "--json", "--", *_echo_argv("hi"))
     assert code == 0
     assert payload["schema_version"] == 1
-    assert payload["host"] == "local"
     assert payload["status"] == "completed"
     assert payload["execution"] == "finished"
     assert payload["exit_code"] == 0
@@ -326,131 +302,43 @@ def test_text_mode_passes_target_output_through(capsys, config: Path) -> None:
     assert err == ""
 
 
-# ---- host and command lifecycle ---------------------------------------------
+# ---- init and command lifecycle ---------------------------------------------
 
 
-def _write_legacy_ssh_config(config: Path) -> None:
-    """A schema-1 document with an SSH host and a command referencing it."""
-    config.mkdir(parents=True, exist_ok=True)
-    (config / "config.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "hosts": [
-                    {
-                        "name": "legacy",
-                        "transport": "ssh",
-                        "ssh_destination": "user@192.168.1.99",
-                    }
-                ],
-                "commands": [
-                    {"name": "meishi", "host": "legacy", "bin": "meishi", "cwd": None}
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-
-
-def test_init_host_and_command_lifecycle(capsys, config: Path) -> None:
+def test_init_and_command_lifecycle(capsys, config: Path) -> None:
     code, payload = json_out(capsys, "init", "--json")
     assert code == 0 and payload["created"] is True
     code, payload = json_out(capsys, "init", "--json")
     assert code == 0 and payload["created"] is False
 
-    from snow_agent.core.config import ConfigStore
-
-    ConfigStore().pair_host(
-        "main", "http://192.168.1.10:8801", "tok-1", paired_ip="192.168.1.5"
-    )
-
-    code, payload = json_out(capsys, "host", "show", "main", "--json")
-    assert code == 0
-    assert payload["host"] == {
-        "name": "main",
-        "transport": "http",
-        "address": "http://192.168.1.10:8801",
-    }
-    assert "token" not in payload["host"]
-
-    code, payload = json_out(capsys, "host", "list", "--json")
-    assert code == 0 and [h["name"] for h in payload["hosts"]] == ["main"]
-
-    # Re-pairing the same name replaces the record instead of erroring.
-    ConfigStore().pair_host("main", "http://192.168.1.10:8802", "tok-2")
-    code, payload = json_out(capsys, "host", "show", "main", "--json")
-    assert payload["host"]["address"] == "http://192.168.1.10:8802"
-
     code, payload = json_out(
-        capsys, "command", "add", "sh", "--host", "local", "--bin", "/bin/sh", "--json"
+        capsys, "command", "add", "sh", "--bin", "/bin/sh", "--json"
     )
     assert code == 0
-    assert payload["command"] == {"name": "sh", "host": "local", "bin": "/bin/sh", "cwd": None}
+    assert payload["command"] == {"name": "sh", "bin": "/bin/sh", "cwd": None}
 
-    code, payload = json_out(capsys, "host", "remove", "main", "--json")
-    assert code == 0 and payload["removed"] == "main"
-
-    code, payload = json_out(capsys, "host", "remove", "main", "--json")
-    assert code == 1 and payload["error"]["code"] == "host_not_found"
-
-
-def test_command_add_rejects_remote_host(capsys, config: Path) -> None:
-    code, payload = json_out(
-        capsys, "command", "add", "x", "--host", "main", "--bin", "x", "--json"
-    )
-    assert code == 1
-    assert payload["error"]["code"] == "remote_exec_unsupported"
-
-
-def test_legacy_ssh_records_guide_repair_instead_of_crashing(
-    capsys, config: Path
-) -> None:
-    _write_legacy_ssh_config(config)
-
-    code, payload = json_out(capsys, "host", "list", "--json")
+    code, payload = json_out(capsys, "command", "show", "sh", "--json")
     assert code == 0
-    assert payload["hosts"] == [
-        {
-            "name": "legacy",
-            "transport": "ssh",
-            "ssh_destination": "user@192.168.1.99",
-        }
-    ]
-    code, out, _ = cli(capsys, "host", "list")
-    assert "re-pair required" in out
+    assert payload["command"] == {"name": "sh", "bin": "/bin/sh", "cwd": None}
 
-    code, payload = json_out(capsys, "host", "remove", "legacy", "--json")
-    assert code == 1
-    assert payload["error"]["code"] == "host_in_use"
-    assert payload["error"]["details"]["referenced_by"] == ["meishi"]
+    code, payload = json_out(capsys, "command", "list", "--json")
+    assert code == 0 and [c["name"] for c in payload["commands"]] == ["sh"]
 
-    # Delegation through the legacy record gives the re-pair guidance.
-    code, payload = json_out(capsys, "task", "list", "--host", "legacy", "--json")
-    assert code == 1
-    assert payload["error"]["code"] == "ssh_transport_removed"
-    steps = " ".join(payload["error"]["next_steps"])
-    assert "daemon start --port" in steps and "host pair" in steps
+    code, payload = json_out(capsys, "command", "remove", "sh", "--json")
+    assert code == 0 and payload["removed"] == "sh"
 
-    # Running the legacy command points at the same repair path.
-    code, payload = json_out(capsys, "command", "run", "meishi", "--json")
-    assert code == 1
-    assert payload["error"]["code"] == "ssh_transport_removed"
-
-    code, payload = json_out(capsys, "command", "remove", "meishi", "--json")
-    assert code == 0
-    code, payload = json_out(capsys, "host", "remove", "legacy", "--json")
-    assert code == 0 and payload["removed"] == "legacy"
+    code, payload = json_out(capsys, "command", "remove", "sh", "--json")
+    assert code == 1 and payload["error"]["code"] == "command_not_found"
 
 
-def test_command_run_uses_registered_host(capsys, config: Path) -> None:
-    cli(capsys, "command", "add", "sh", "--host", "local", "--bin", sys.executable, "--json")
+def test_command_run_executes_registered_bin(capsys, config: Path) -> None:
+    cli(capsys, "command", "add", "sh", "--bin", sys.executable, "--json")
     # Arguments after '--' go to the registered bin, including option-like ones.
     code, payload = json_out(
         capsys, "command", "run", "sh", "--json", "--", "-c", "print('from-run', end='')"
     )
     assert code == 0
     assert payload["stdout"] == "from-run"
-    assert payload["host"] == "local"
 
 
 def test_command_run_unknown_command(capsys, config: Path) -> None:
@@ -460,10 +348,10 @@ def test_command_run_unknown_command(capsys, config: Path) -> None:
 
 
 def test_errors_go_to_stderr_in_text_mode(capsys, config: Path) -> None:
-    code, out, err = cli(capsys, "host", "show", "ghost")
+    code, out, err = cli(capsys, "command", "show", "ghost")
     assert code == 1
     assert out == ""
-    assert "error[host_not_found]" in err
+    assert "error[command_not_found]" in err
     assert "next:" in err
 
 
@@ -471,60 +359,6 @@ def test_invalid_duration_is_structured_error(capsys, config: Path) -> None:
     code, payload = json_out(capsys, "exec", "--json", "--timeout", "abc", "--", "true")
     assert code == 1
     assert payload["error"]["code"] == "invalid_duration"
-
-
-# ---- pairing CLI surface -------------------------------------------------------
-
-
-def test_host_pair_rejects_invalid_address_before_network(capsys, config: Path) -> None:
-    code, payload = json_out(
-        capsys, "host", "pair", "ftp://192.168.1.10:8801", "main", "--json"
-    )
-    assert code == 1
-    assert payload["error"]["code"] == "invalid_pairing_address"
-
-
-def test_host_pair_rejects_invalid_name(capsys, config: Path) -> None:
-    code, payload = json_out(
-        capsys, "host", "pair", "http://127.0.0.1:8801", "bad!name", "--json"
-    )
-    assert code == 1
-    assert payload["error"]["code"] == "invalid_host_name"
-
-
-def test_host_pair_unreachable_is_structured(capsys, config: Path) -> None:
-    # Port 1 on loopback is not listening in test environments; the failure
-    # must be a structured, actionable error either way.
-    code, payload = json_out(
-        capsys, "host", "pair", "http://127.0.0.1:1", "main", "--timeout", "1s", "--json"
-    )
-    assert code == 1
-    assert payload["error"]["code"] == "pairing_unreachable"
-    assert payload["error"]["next_steps"]
-
-
-def test_host_paired_and_unpair_lifecycle(capsys, config: Path) -> None:
-    from snow_agent.core.pairing import PairingStore
-
-    PairingStore().confirm("backup", "192.168.1.5")
-
-    code, payload = json_out(capsys, "host", "paired", "--json")
-    assert code == 0
-    assert payload["pairings"] == [
-        {"name": "backup", "ip": "192.168.1.5", "paired_at": payload["pairings"][0]["paired_at"]}
-    ]
-    code, out, _ = cli(capsys, "host", "paired")
-    assert "backup" in out and "192.168.1.5" in out
-
-    code, payload = json_out(capsys, "host", "unpair", "ghost", "--json")
-    assert code == 1
-    assert payload["error"]["code"] == "pairing_not_found"
-
-    code, payload = json_out(capsys, "host", "unpair", "backup", "--json")
-    assert code == 0 and payload["removed"] == "backup"
-
-    code, payload = json_out(capsys, "host", "paired", "--json")
-    assert code == 0 and payload["pairings"] == []
 
 
 # ---- delegate models / model selection -------------------------------------
@@ -573,8 +407,8 @@ def test_delegate_models_json_envelope(capsys, config: Path, monkeypatch) -> Non
 
     captured: dict = {}
 
-    def fake_delegate_models(agent: str, *, host: str = "local") -> dict:
-        captured.update(agent=agent, host=host)
+    def fake_delegate_models(agent: str) -> dict:
+        captured.update(agent=agent)
         return {
             "agent": agent,
             "source": "cli-catalog",
@@ -601,7 +435,7 @@ def test_delegate_models_json_envelope(capsys, config: Path, monkeypatch) -> Non
     monkeypatch.setattr(services, "delegate_models", fake_delegate_models)
     code, payload = json_out(capsys, "delegate", "models", "--agent", "codex", "--json")
     assert code == 0
-    assert captured == {"agent": "codex", "host": "local"}
+    assert captured == {"agent": "codex"}
     assert payload["ok"] is True
     catalog = payload["catalog"]
     assert catalog["fast_supported"] is True
@@ -616,7 +450,7 @@ def test_delegate_models_text_mode_lists_reasoning_and_fast(
     monkeypatch.setattr(
         services,
         "delegate_models",
-        lambda agent, host="local": {
+        lambda agent: {
             "agent": agent,
             "source": "cli-catalog",
             "source_command": "agent models",
@@ -747,7 +581,7 @@ def test_delegate_models_text_and_json_render_zcode_plans(
             "start_plan": {"status": "available", "models": ["GLM-5.3-Flash"], "reason": None},
         }
     )
-    monkeypatch.setattr(services, "delegate_models", lambda agent, host="local": confirmed_catalog)
+    monkeypatch.setattr(services, "delegate_models", lambda agent: confirmed_catalog)
     code, out, _ = cli(capsys, "delegate", "models", "--agent", "zcode")
     assert code == 0
     assert "Start Plan (account:bigmodel-start-plan)  [source: live-entitlement, status: available]:" in out
@@ -790,7 +624,7 @@ def test_delegate_models_text_and_json_render_zcode_plans(
             "start_plan": {"status": "query_failed", "models": None, "reason": "balance_request_failed"},
         }
     )
-    monkeypatch.setattr(services, "delegate_models", lambda agent, host="local": unknown_catalog)
+    monkeypatch.setattr(services, "delegate_models", lambda agent: unknown_catalog)
     code, out, _ = cli(capsys, "delegate", "models", "--agent", "zcode")
     assert code == 0
     assert "status: query_failed" in out

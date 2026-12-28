@@ -19,14 +19,13 @@ from .render import emit_json, render_check_report, render_command_line, success
 def _cmd_command_add(parsed: ParsedInvocation) -> int:
     cmd = services.add_command(
         parsed.arguments["NAME"],
-        parsed.options.get("--host", "local"),
         parsed.options["--bin"],
         parsed.options.get("--cwd"),
     )
     if parsed.options.get("--json"):
         emit_json(success_envelope({"command": cmd}))
         return 0
-    print(f"Command '{cmd['name']}' added (host: {cmd['host']}, bin: {cmd['bin']}).")
+    print(f"Command '{cmd['name']}' added (bin: {cmd['bin']}).")
     print(f"  next: snow-agent command check {cmd['name']}")
     return 0
 
@@ -38,7 +37,7 @@ def _cmd_command_list(parsed: ParsedInvocation) -> int:
         return 0
     if not commands:
         print("No commands registered.")
-        print("  next: snow-agent command add NAME --host HOST --bin EXECUTABLE")
+        print("  next: snow-agent command add NAME --bin EXECUTABLE")
         return 0
     print("Registered commands:")
     for cmd in commands:
@@ -52,9 +51,8 @@ def _cmd_command_show(parsed: ParsedInvocation) -> int:
         emit_json(success_envelope({"command": cmd}))
         return 0
     print(f"name: {cmd['name']}")
-    print(f"host: {cmd['host']}")
     print(f"bin: {cmd['bin']}")
-    print(f"cwd: {cmd['cwd'] if cmd['cwd'] is not None else '(target default)'}")
+    print(f"cwd: {cmd['cwd'] if cmd['cwd'] is not None else '(current directory)'}")
     return 0
 
 
@@ -72,7 +70,6 @@ def _cmd_command_check(parsed: ParsedInvocation) -> int:
 def _cmd_command_run(parsed: ParsedInvocation) -> int:
     cmd = services.resolve_command(parsed.arguments["NAME"])
     request = ExecutionRequest(
-        host=cmd.host,
         argv=(cmd.bin, *parsed.target_argv),
         cwd=cmd.cwd,
         stdin=forwardable_stdin(),
@@ -80,7 +77,7 @@ def _cmd_command_run(parsed: ParsedInvocation) -> int:
     )
     capture = bool(parsed.options.get("--json"))
     result = run_with_interrupt(
-        lambda is_capture: services.execute(request, capture=is_capture), cmd.host, capture
+        lambda is_capture: services.execute(request, capture=is_capture), capture
     )
     return emit_execution(result, capture=capture)
 

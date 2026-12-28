@@ -119,14 +119,14 @@ def test_activity_group_keeps_recent_tool_window_on_settle() -> None:
 
 def test_settle_preserves_wrapped_read_and_bash_rows() -> None:
     group = ActivityGroup(clock=_FakeClock())
-    group.ensure_open_thinking().reel.push("检查远程调用流程")
+    group.ensure_open_thinking().reel.push("检查本地委派流程")
     calls = [
-        ("Grep", "host pair · 2 matches"),
+        ("Grep", "submit_task · 2 matches"),
         ("Read", "config.py · 100 lines"),
         ("Bash", "pwd · exit 0"),
-        ("Read", "src/snow_agent/core/pairing.py · 582 lines"),
-        ("Read", "src/snow_agent/core/task_transport.py · 338 lines"),
-        ("Bash", "grep -n 'host pair' docs/cli-usage.md · exit 0"),
+        ("Read", "src/snow_agent/core/delegation.py · 582 lines"),
+        ("Read", "src/snow_agent/core/task_store.py · 338 lines"),
+        ("Bash", "grep -n 'delegate submit' docs/cli-usage.md · exit 0"),
     ]
     for i, (name, target) in enumerate(calls):
         result = f"✓ {name} {target}"
@@ -134,7 +134,7 @@ def test_settle_preserves_wrapped_read_and_bash_rows() -> None:
 
     before = group.lines(44)
     assert len(before) > 5
-    assert "检查远程调用流程" in before[0]
+    assert "检查本地委派流程" in before[0]
     # The summary stops before the reserved last cell; the scrollback keeps
     # the same row instead of a wider one the live renderer would crop.
     assert before[1] == "  │ … 3 earlier (1 search · 1 read · 1 bas…"

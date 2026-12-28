@@ -1,7 +1,7 @@
 """``doctor`` diagnostic tree tests.
 
-The paired RPC and model endpoint probes added by --network use
-monkeypatched transports to cover pass, auth, timeout and unreachable verdicts.
+The model endpoint probes added by --network use monkeypatched transports to
+cover pass, auth, timeout and unreachable verdicts.
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ def test_doctor_offline_covers_all_seven_domains(snow_config: Path) -> None:
         "env.git", "env.shell", "env.cli_path", "env.config_dir",
         "models.config", "models.credentials", "models.catalog_cache",
         "search.config", "daemon.process", "daemon.task_store",
-        "hosts.config", "jobs.store",
+        "jobs.store",
         "browser.node", "browser.cli", "browser.chrome", "browser.attach",
     ):
         assert check_id in _check_ids(result), check_id
@@ -231,37 +231,6 @@ def test_doctor_task_store_blocked_tasks_warn(snow_config: Path) -> None:
     assert any("task list" in step for step in check["next_steps"])
 
 
-# ---- hosts domain -------------------------------------------------------------------
-
-
-def test_doctor_hosts_legacy_ssh_warns(snow_config: Path) -> None:
-    snow_config.mkdir(parents=True)
-    (snow_config / "config.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "hosts": [
-                    {"name": "old", "transport": "ssh", "ssh_destination": "u@h"}
-                ],
-                "commands": [],
-            }
-        ),
-        encoding="utf-8",
-    )
-    result = doctor.run_doctor(only="hosts")
-    check = _status(result, "hosts.config")
-    assert check["status"] == "warn"
-    assert "old" in check["summary"]
-    assert _status(result, "hosts.connectivity")["status"] == "skip"
-
-
-def test_doctor_hosts_broken_config_fails(snow_config: Path) -> None:
-    snow_config.mkdir(parents=True)
-    (snow_config / "config.json").write_text("garbage", encoding="utf-8")
-    result = doctor.run_doctor(only="hosts")
-    assert _status(result, "hosts.config")["status"] == "fail"
-
-
 # ---- adapters domain -----------------------------------------------------------------
 
 
@@ -316,87 +285,22 @@ def test_doctor_jobs_enabled_but_daemon_down_warns(snow_config: Path) -> None:
 def test_doctor_network_skips_become_probes(
     snow_config: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    snow_config.mkdir(parents=True)
-    (snow_config / "config.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "hosts": [
-                    {
-                        "name": "main",
-                        "transport": "http",
-                        "address": "http://192.168.1.10:8801",
-                        "token": "doctor-test-token",
-                    }
-                ],
-                "commands": [],
-            }
-        ),
-        encoding="utf-8",
-    )
     _write_models(snow_config)
-    seen_calls: list[tuple[str, str]] = []
     seen_endpoints: list[tuple[str, str]] = []
-
-    def fake_remote_call(host, op, params, **kwargs):
-        seen_calls.append((host, op))
-        return {"targets": ["codex", "zcode"]}
 
     def fake_probe(protocol, base_url, api_key, timeout_s):
         seen_endpoints.append((protocol, base_url))
         assert api_key == "doctor-test-key"
         return 42
 
-    monkeypatch.setattr("snow_agent.core.task_transport.remote_call", fake_remote_call)
     monkeypatch.setattr(doctor, "_probe_endpoint", fake_probe)
 
     result = doctor.run_doctor(network=True)
     assert result["mode"] == "network"
-    host_check = _status(result, "hosts.connectivity.main")
-    assert host_check["status"] == "pass"
-    assert host_check["details"]["targets"] == 2
-    assert seen_calls == [("main", "targets")]
     endpoint = _status(result, "models.endpoint.prov")
     assert endpoint["status"] == "pass"
     assert seen_endpoints == [("openai", "https://api.example.com/v1")]
-    # The token never leaks into the result.
-    assert "doctor-test-token" not in json.dumps(result)
-
-
-def test_doctor_network_host_failure_maps_to_fail(
-    snow_config: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    snow_config.mkdir(parents=True)
-    (snow_config / "config.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "hosts": [
-                    {
-                        "name": "main",
-                        "transport": "http",
-                        "address": "http://192.168.1.10:8801",
-                        "token": "doctor-test-token",
-                    }
-                ],
-                "commands": [],
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    def fake_remote_call(host, op, params, **kwargs):
-        raise SnowError(
-            "rpc_auth_rejected",
-            "The pairing credential was rejected.",
-            next_steps=("Re-run 'snow-agent host pair'.",),
-        )
-
-    monkeypatch.setattr("snow_agent.core.task_transport.remote_call", fake_remote_call)
-    result = doctor.run_doctor(network=True, only="hosts")
-    check = _status(result, "hosts.connectivity.main")
-    assert check["status"] == "fail"
-    assert any("host pair" in step for step in check["next_steps"])
+    assert "doctor-test-key" not in json.dumps(result)
 
 
 def test_doctor_network_endpoint_timeout_maps_to_fail(

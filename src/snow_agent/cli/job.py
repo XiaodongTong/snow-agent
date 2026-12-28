@@ -41,7 +41,6 @@ def _cmd_job_add(parsed: ParsedInvocation) -> int:
         action_task=parsed.options.get("--action-task"),
         action_cwd=parsed.options.get("--action-cwd"),
         action_agent=parsed.options.get("--action-agent"),
-        action_host=parsed.options.get("--action-host"),
         overlap=parsed.options.get("--overlap"),
         disabled=bool(parsed.options.get("--disabled")),
     )

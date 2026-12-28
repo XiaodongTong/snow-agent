@@ -15,7 +15,7 @@ HELP = _leaf(
     arguments=(
         ArgDecl(
             name="PATH",
-            help="Command path, e.g. 'host add'. Omit for the root help.",
+            help="Command path, e.g. 'delegate submit'. Omit for the root help.",
             required=False,
             variadic=True,
         ),
@@ -26,7 +26,7 @@ HELP = _leaf(
     ),
     examples=(
         "snow-agent help",
-        "snow-agent help host add",
+        "snow-agent help delegate submit",
         "snow-agent help command add --format json",
     ),
     output="stdout: help text, or one JSON capability object with --format json;"
@@ -58,7 +58,7 @@ INIT = _leaf(
         "Creates ~/.snow-agent/config.json (override the directory with"
         " SNOW_AGENT_CONFIG_DIR), owner-only."
     ),
-    next_steps=("snow-agent host pair http://<target-ip>:<port> main",),
+    next_steps=("snow-agent daemon start",),
 )
 
 SKILL = _leaf(

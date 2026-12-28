@@ -5,11 +5,13 @@ own the rest of the family: ``agent_goal.py`` (``run --goal``),
 
 from __future__ import annotations
 
+import math
 import sys
 from collections.abc import Callable
 
 from ..core import services
 from ..core.errors import SnowError
+from ..core.util import parse_duration
 from .agent_search import read_secret_stdin as _read_secret_stdin
 from .parser import ParsedInvocation
 from .render import emit_json, stdout_is_tty, success_envelope
@@ -168,6 +170,14 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
     from .agent_goal import run_goal_command, validate_run_mode
 
     validate_run_mode(parsed)
+    raw_timeout = parsed.options.get("--timeout")
+    timeout = None
+    if raw_timeout is not None:
+        if parsed.options.get("--goal"):
+            raise SnowError("invalid_arguments", "--timeout cannot be used with --goal.")
+        timeout = parse_duration(raw_timeout)
+        if not math.isfinite(timeout):
+            raise SnowError("invalid_duration", "The duration must be finite.")
     if parsed.options.get("--goal") and parsed.options.get("--steer-socket"):
         raise SnowError("invalid_arguments", "--steer-socket cannot be used with --goal.")
     validate_worktree_options(
@@ -213,6 +223,7 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
             report_recovery=report_recovery,
             report_background_wait=report_recovery if show_wait else None,
             steer_socket=parsed.options.get("--steer-socket"),
+            timeout=timeout,
         )
     except SnowError as err:
         notify_run_finished(err)

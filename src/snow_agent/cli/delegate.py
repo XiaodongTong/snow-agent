@@ -17,7 +17,6 @@ def _cmd_delegate_submit(parsed: ParsedInvocation) -> int:
         file=parsed.options.get("--file"),
         task=parsed.options.get("--task"),
         title=parsed.options.get("--title"),
-        host=str(parsed.options.get("--host", "local")),
         workflow=parsed.options.get("--workflow"),
         idempotency_key=parsed.options.get("--idempotency-key"),
         provider=parsed.options.get("--provider"),
@@ -77,9 +76,7 @@ def _cmd_delegate_config(parsed: ParsedInvocation) -> int:
 
 
 def _cmd_delegate_models(parsed: ParsedInvocation) -> int:
-    catalog = services.delegate_models(
-        str(parsed.options["--agent"]), host=str(parsed.options.get("--host", "local"))
-    )
+    catalog = services.delegate_models(str(parsed.options["--agent"]))
     if parsed.options.get("--json"):
         emit_json(success_envelope({"catalog": catalog}))
         return 0
@@ -88,12 +85,12 @@ def _cmd_delegate_models(parsed: ParsedInvocation) -> int:
 
 
 def _cmd_delegate_targets(parsed: ParsedInvocation) -> int:
-    targets = services.delegate_targets(host=str(parsed.options.get("--host", "local")))
+    targets = services.delegate_targets()
     if parsed.options.get("--json"):
         emit_json(success_envelope({"targets": targets}))
         return 0
     if not targets:
-        print("No delegation targets are usable on the execution device.")
+        print("No delegation targets are usable on this machine.")
         print("  next: configure Snow with agent setup or install a supported agent")
         print("  (codex, opencode, claude-code, antigravity, zcode, or Grok Build).")
         return 0

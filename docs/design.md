@@ -24,7 +24,7 @@
 发起方 Agent / 用户
         │
   CLI（delegate / task）
-        │  本地调用 / HTTP 配对转发（daemon --port 的 /v1/rpc）
+        │
         ▼
  Task Daemon（单实例调度；SQLite Task Store 是唯一状态真相）
         │ 按队列领取
@@ -37,8 +37,7 @@
  目标 Agent ── task report（本机 task id，指定了轮次端点的证据文件走 IPC）──┘
 ```
 
-- **入口**：`delegate submit/targets/models/config` 与 `task list/show/append/cancel/pause/delete/resume/report` 已交付。调用按 `--host` 路由：本地直接读写执行核心；跨设备经局域网 HTTP 配对通道转发到执行端 daemon 的 `/v1/rpc`（一次一个 JSON 请求与响应，重试复用同一 request id，由执行端按幂等键去重）。配对通道同时校验调用凭据与来源 IP（任一不满足即拒绝；未配对请求得到统一 404，不暴露信息），且只开放委派与任务操作 `submit/targets/list/show/append/cancel/pause/delete/resume`（list 全程透传 limit/cursor/type 分页对象）——`delegate models` 与 `delegate config` 只在执行端本机查询，`exec`/`command` 没有跨设备路径。MCP 接入后续交付。
-- **配对监听（Pairing Listener）**：`daemon start --port <port>` 时随调度器启动的局域网 HTTP 监听（`runtime/pairing_server.py`）。配对码一次性、10 分钟有效，确认只能在被调用方本机浏览器完成（loopback 来源 + 自定义配对头，阻止其他设备与网页静默触发；Host 头必须是 IP 字面量或 localhost，阻断 DNS rebinding）。确认后签发与调用方 IP 绑定的长期凭据：调用方明文保存于其配置文件（0600），被调用方只保存凭据哈希（`pairings.json`）。`host paired/unpair` 即时生效；daemon 重启后配对保持。本期明文 HTTP、仅 IPv4 局域网。
+- **入口**：`delegate submit/targets/models/config` 与 `task list/show/append/cancel/pause/delete/resume/report` 已交付，直接读写本机执行核心（`list` 全程透传 limit/cursor/type 分页对象）。MCP 接入后续交付。
 - **Task Daemon**：单用户单实例调度器。任务真相只在 SQLite Task Store；daemon 每个周期先完成没有活 Worker 的持久停止请求（pause/cancel/delete 的统一收尾），再恢复 worker 已死的任务，并重审两类需核实的阻塞：`agent_processes_alive`（进程组仍存活则保持 blocked；进程组退出后走同一恢复决策表自动 requeue，例如已有有效 `committed` 报告则进入 `finalize`，无需人工 `task resume`）与存量 `worktree_not_clean`（任一受管仓库，含未被忽略的嵌套仓库，仍有未提交变更则保持 blocked，且不 reset/clean/stash；全部工作区变干净后自动 requeue 回 preflight，继续同一任务）。只有 `queued/running` 占用项目队列。失败任务保留在历史中，人工暂停的任务在默认列表中可见。daemon 每周期做幂等的终态历史维护：热库只保留最近 20 条 completed/cancelled（跨项目合计），更老的先原子归档到 `logs/tasks/<task_id>/`（版本化 manifest + 行快照 + 受保护任务材料，排除凭据、report token 与 socket），再从事务中移除热库行并回收任务目录；`logs/tasks/index.jsonl` 维护可重建的最小索引支持归档分页、按 task_id 与原幂等键查找；seq 用持久单调计数，归档/删空热库不复用。`daemon stop` 只停止调度：运行中的 Worker 保留项目锁并完成当前轮次。
 - **Worker**：每个活动任务一个独立进程，先取得项目/仓库文件锁再经 SQLite 比较更新领取任务（锁竞争时任务保持 queued 由 Daemon 重试），持有 Agent 进程组、任务 IPC（本地 socket 与轮次 token），经同一 Core 事务写执行端 SQLite。仓库锁键为该仓库 `git rev-parse --git-common-dir` 的绝对路径（相对结果相对仓库目录解析，不依赖 Worker 进程 cwd），因此独立仓库互不阻塞，同一仓库的主工作区与 linked worktree 共用一把锁；锁文件随工作区存放在该 git 公共目录的 `snow-agent/locks/` 下（项目锁放在所属仓库的同一位置，键仍为 project_key），所以任意两个配置目录（不同 `SNOW_AGENT_CONFIG_DIR`，如发布版与源码运行）的 daemon 对同一仓库争抢同一文件，任一时刻只有一个 Worker 在该仓库运行；非 git 工作区或仓库 git 目录不可写时，退回机器级位置 `~/.snow-agent-locks/`（按解析后路径哈希命名，`SNOW_AGENT_MACHINE_LOCK_DIR` 可覆盖位置）；锁位与退路都不可用时取锁失败（Worker 进入有限重试），不会只凭下文的旧版锁位放行。互斥以两侧解析出同一锁位为前提：一侧的 git 不可用而另一侧可用时，项目锁会分别落在退路位置与 git 公共目录，只靠项目锁的 free 任务此时不互斥（coding 任务离了 git 本就无法执行）。锁的定位、加锁与持有者探测统一在 `core/task_locks.py`。持有者在取得锁后把身份（配置目录、daemon pid、任务 id）写入锁文件。竞争失败的 Worker 读取对方身份：来自另一配置目录时，在仍由 Snow 调度（queued，或即将被自己重新入队）的任务上记录被抢占的锁，不消耗重试预算，领取成功即清除；期间已被暂停或取消的任务不被改写。任务视图（`task list` / `task show`）读取这条记录时实时探测该锁，只在它仍被另一配置目录持有时给出 `workspace_occupied`（工作区、锁文件与持有方），`next_steps` 说明任务会自动开始、无需处理，`error` 保持为空；`daemon status` / `daemon start` 的 `occupied` 与 `delegate submit` 的 `workspace_occupied` 同样实时探测并指明占用者。本配置目录内部的排队阻塞仍由本地队列视图表达。升级兼容：没有工作区锁的旧版把锁放在各自配置目录的 `locks/` 下，新代码在取工作区锁之外照取本配置目录旧位置的锁，因此同一配置目录内尚未退出的旧版 Worker（或停止流程）与新代码仍互斥；另一配置目录上的旧版不认识工作区锁，跨配置目录串行要求两侧都是含工作区锁的版本。恢复时若存量任务记录里的 `common_dir` 仍是旧版相对 cwd 误解析的值（例如 `/.git`），Worker/上报核验会在 `git_dir` 未漂移时就地改写为正确绝对路径后再加锁。Worker 死亡后的处理走统一恢复决策表：依据持久记录判定 hold（worker 仍存活）、requeue（从核实阶段续接，含提交意图与 Git 实际提交的唯一匹配回收；部分仓库完成后继续提交阶段补齐上报）、blocked（需人工核实）或 failed（恢复预算已耗尽，转入失败列表 等待人工 resume）。轮次结束后若任务进程组在写入停止核验窗口内仍存活，Worker 以 `agent_processes_alive` 阻塞并记录 `pgid`；进程组退出后由 Daemon 自动重审，已持久化的提交报告在 `finalize` 中幂等复用，不二次提交。
 - **证据上报通道**。`TaskStore.socket_path` 通过 `core/task_socket.py` 推导地址。Windows 在任务目录发布 `task.sock` 端点文件，`core/platform_ipc.py` 先验证回环连接的令牌，再执行任务上报协议。POSIX 下 `<配置目录>/tasks/<task_id>/task.sock` 的绝对路径按文件系统编码小于 104 字节时原样使用，给 macOS 的路径终止符留出空间。达到该边界时，使用 `/tmp/snow-agent-<有效 UID>/<摘要>.sock`。摘要是对解析后的 `tasks` 目录与任务 ID 组成的路径计算的 SHA-256。这样不同配置目录互不占用，路径长度固定，已有队列和接管进程无需保存或查询地址映射。固定使用 `/tmp` 可避开同样很长或随进程变化的 `TMPDIR`，要求执行双方能访问同一临时目录。Worker 检查短路径目录是当前用户所有的 0700 实目录，socket 权限为 0600。
@@ -89,7 +88,7 @@ Daemon 与 Worker 是独立进程；Loop 内嵌于 Worker，Adapter 接口与业
 
 ## 待验证和确定
 
-- Codex 已用当前英文提示词与 CLI 上报契约完成真实产品的单任务与无变更闭环验收，包括按当前代码调整方案实施细节、同步测试与文档、自测上报及同会话提交。六个外部目标的单任务、同项目串行、漏报补报、无变更、查询/取消、崩溃恢复及当轮修正报告，通过脚本化替身驱动真实 daemon/Worker/SQLite/IPC 验证。Grok Build 2.0.13 已通过真实无头写文件与同会话续接，完整 coding 闭环由假 CLI 矩阵覆盖；OpenCode 2.5.1 已通过真实的启动、续接、`#variant` 生效、取消与会话中断，完整 coding 闭环同样由假 CLI 矩阵覆盖；各 Adapter 的原生调用实测见 [外部 Agent 委派能力调研](agent-delegation-research/README.md)。跨设备 HTTP 配对转发已经过本机回环双部署（真实监听、真实配对确认、真实委派闭环）与 CLI 双设备端到端验收；跨网络（非同一局域网）场景未验收。
+- Codex 已用当前英文提示词与 CLI 上报契约完成真实产品的单任务与无变更闭环验收，包括按当前代码调整方案实施细节、同步测试与文档、自测上报及同会话提交。六个外部目标的单任务、同项目串行、漏报补报、无变更、查询/取消、崩溃恢复及当轮修正报告，通过脚本化替身驱动真实 daemon/Worker/SQLite/IPC 验证。Grok Build 2.0.13 已通过真实无头写文件与同会话续接，完整 coding 闭环由假 CLI 矩阵覆盖；OpenCode 2.5.1 已通过真实的启动、续接、`#variant` 生效、取消与会话中断，完整 coding 闭环同样由假 CLI 矩阵覆盖；各 Adapter 的原生调用实测见 [外部 Agent 委派能力调研](agent-delegation-research/README.md)。
 - 目标 CLI 改变启动参数或事件形态后的适配，以及其他产品目标的接入验收。
 - 能否向桌面应用已有会话派活并接收结果；不能假设 CLI 与桌面端共享会话。
 - 崩溃恢复决策表（Worker/Agent 崩溃、漏报轮次、提交意图与 Git 实际提交的匹配回收）已实现并经单元与闭环测试验证；真实长时间运行与重叠工作区的恢复、互斥仍需实际验收。

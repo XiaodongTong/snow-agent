@@ -2,19 +2,12 @@
 
 The daemon owns no task truth - SQLite does. Each tick it finishes persisted
 stop requests for tasks without a live worker, re-verifies tasks whose worker
-died,
-maintains the terminal-history retention window, then spawns one worker
+died, maintains the terminal-history retention window, then spawns one worker
 process per eligible queued task (workers enforce the project FIFO and
 repository locks themselves at claim time; backoff delays live in the
 database as ``not_before``). Paused tasks are never scheduled and never hold
 a project queue slot. Stopping the daemon stops scheduling only; running
 workers keep their locks and finish their rounds.
-
-Started with ``--port`` the daemon additionally listens on the LAN for
-pairing and paired delegation calls (see
-:mod:`snow_agent.runtime.pairing_server`). Stopping it stops serving too;
-established pairings persist and work again after the next
-``daemon start --port``.
 """
 
 from __future__ import annotations
@@ -22,7 +15,6 @@ from __future__ import annotations
 import json
 import os
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -32,9 +24,7 @@ from typing import Any
 from ..core import daemon_state, delegation, task_archive, task_locks
 from ..core import platform_fs as fs
 from ..core import platform_proc as pp
-from ..core.daemon_state import read_pid_file
 from ..core.errors import SnowError
-from ..core.pairing import lan_addresses
 from ..core.platform_locks import (
     lock_fd,
     open_lock,
@@ -72,17 +62,6 @@ class DaemonControl:
     def __init__(self, store: TaskStore | None = None) -> None:
         self.store = store or TaskStore()
 
-    def _read_pid_file(self) -> dict[str, Any] | None:
-        return read_pid_file(self.store.base_dir)
-
-    def listen_port(self) -> int | None:
-        """The port this daemon listens on, when it was started with one."""
-        data = self._read_pid_file()
-        if data is None or self.running_pid() is None:
-            return None
-        port = data.get("listen_port")
-        return port if isinstance(port, int) else None
-
     def running_pid(self) -> int | None:
         return daemon_state.running_pid(self.store.base_dir)
 
@@ -91,7 +70,6 @@ class DaemonControl:
 
     def status(self) -> dict[str, Any]:
         pid = self.running_pid()
-        port = self.listen_port() if pid is not None else None
         counts = dict.fromkeys(TASK_STATES, 0)
         active: list[dict[str, Any]] = []
         try:
@@ -112,57 +90,24 @@ class DaemonControl:
         status: dict[str, Any] = {
             "running": pid is not None,
             "pid": pid,
-            "listening": port is not None,
-            "port": port,
             "tasks": counts,
             "active": active,
             "occupied": _occupied_workspaces_safe(self.store),
         }
         status["jobs"] = _jobs_counts()
-        if port is not None:
-            status["addresses"] = [f"http://{ip}:{port}" for ip in lan_addresses()]
         if pid is None:
             status["next_steps"] = ["Run 'snow-agent daemon start' to begin scheduling."]
         return status
 
-    @staticmethod
-    def _check_port_free(port: int) -> None:
-        """Fail fast on an occupied port, before any process is spawned."""
-        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            probe.bind(("", port))
-        except OSError as err:
-            raise SnowError(
-                "daemon_port_in_use",
-                f"Port {port} is not available on this machine.",
-                next_steps=(
-                    f"Stop whatever listens on {port}, or start the daemon"
-                    " with another '--port' value.",
-                ),
-            ) from err
-        finally:
-            probe.close()
-
-    def start(self, *, port: int | None = None) -> dict[str, Any]:
+    def start(self) -> dict[str, Any]:
         existing = self.running_pid()
         if existing is not None:
             return {
                 "started": False,
                 "already_running": True,
                 "pid": existing,
-                "listening": self.listen_port() is not None,
-                "port": self.listen_port(),
                 "occupied": _occupied_workspaces_safe(self.store),
             }
-        if port is not None and not (0 < port < 65536):
-            raise SnowError(
-                "invalid_option_value",
-                f"The --port value must be 1-65535, got {port!r}.",
-                next_steps=("Pick the port the target device should call, e.g. 8801.",),
-            )
-        if port is not None:
-            self._check_port_free(port)
         self.store.ensure_layout()
         log_path = self.store.logs_dir / "daemon.log"
         log = open(log_path, "ab", buffering=0)
@@ -171,8 +116,6 @@ class DaemonControl:
         except OSError:
             pass
         argv = module_command("snow_agent.runtime.daemon", "--run")
-        if port is not None:
-            argv += ["--port", str(port)]
         try:
             pp.spawn_detached(
                 argv,
@@ -187,19 +130,12 @@ class DaemonControl:
         while time.monotonic() < deadline:
             pid = self.running_pid()
             if pid is not None:
-                result: dict[str, Any] = {
+                return {
                     "started": True,
                     "already_running": False,
                     "pid": pid,
-                    "listening": port is not None,
-                    "port": port,
                     "occupied": _occupied_workspaces_safe(self.store),
                 }
-                if port is not None:
-                    result["addresses"] = [
-                        f"http://{ip}:{port}" for ip in lan_addresses()
-                    ]
-                return result
             time.sleep(0.25)
         raise SnowError(
             "daemon_start_failed",
@@ -412,7 +348,7 @@ def _schedule(store: TaskStore, spawned: dict[str, tuple[int, float]]) -> None:
         spawned[task["task_id"]] = (pid, _time.monotonic())
 
 
-def run_loop(port: int | None = None) -> int:
+def run_loop() -> int:
     store = TaskStore()
     store.init()
     lock_fd = _hold_instance_lock(store)
@@ -423,28 +359,12 @@ def run_loop(port: int | None = None) -> int:
     except Exception:  # noqa: BLE001 - maintenance must never block scheduling
         pass
     _job_hook("recover")  # reap runs whose worker died while the daemon was down
-    listener = None
-    if port is not None:
-        try:
-            from .pairing_server import start_listener
-
-            listener = start_listener(port)
-        except OSError as err:
-            print(f"[daemon] cannot listen on port {port}: {err}", flush=True)
-            try:
-                unlock_fd(lock_fd)
-                os.close(lock_fd)
-            except OSError:
-                pass
-            return 4
     from ..core.util import process_start_time
 
     pid_payload: dict[str, Any] = {
         "pid": os.getpid(),
         "started_at": process_start_time(os.getpid()) or "",
     }
-    if port is not None:
-        pid_payload["listen_port"] = port
     pid_file = store.base_dir / "daemon.pid"
     stop_file = store.base_dir / "daemon.stop"
     if pp.WINDOWS:
@@ -485,8 +405,6 @@ def run_loop(port: int | None = None) -> int:
             pid_file.unlink()
         except OSError:
             pass
-        if listener is not None:
-            listener.shutdown()
         try:
             unlock_fd(lock_fd)
             os.close(lock_fd)
@@ -497,19 +415,10 @@ def run_loop(port: int | None = None) -> int:
 
 def main(argv: list[str]) -> int:
     args = list(argv[1:])
-    if args and args[0] == "--run":
-        rest = args[1:]
-        if not rest:
-            return run_loop()
-        if len(rest) == 2 and rest[0] == "--port":
-            try:
-                port = int(rest[1])
-            except ValueError:
-                port = 0
-            if 0 < port < 65536:
-                return run_loop(port)
+    if args == ["--run"]:
+        return run_loop()
     print(
-        "usage: python -m snow_agent.runtime.daemon --run [--port PORT]",
+        "usage: python -m snow_agent.runtime.daemon --run",
         file=sys.stderr,
     )
     return 2

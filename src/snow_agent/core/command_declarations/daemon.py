@@ -2,53 +2,34 @@
 
 from __future__ import annotations
 
-from .types import CommandDecl, _leaf, _value
+from .types import CommandDecl, _leaf
 
 DAEMON_START = _leaf(
     path=("daemon", "start"),
-    summary="Start the task daemon, optionally listening for paired devices.",
-    usage="snow-agent daemon start [--port PORT]",
+    summary="Start the local task daemon.",
+    usage="snow-agent daemon start",
     details=(
         "Starts the scheduler in the background and returns once it is ready."
         " Already running is reported as such. The daemon recovers interrupted"
-        " tasks on start. With --port it also listens on the local network"
-        " for pairing and paired delegation calls, and prints every usable"
-        " http://<ip>:<port> address (all of this device's LAN addresses)."
-        " Without --port it serves this device only. Stopping the daemon"
-        " stops serving; established pairings persist and work again after"
-        " the next 'daemon start --port'."
-    ),
-    options=(
-        _value(
-            "--port",
-            "PORT",
-            "LAN port to listen on, e.g. 8801; omit to serve this device only.",
-        ),
+        " tasks on start."
     ),
     examples=(
         "snow-agent daemon start",
-        "snow-agent daemon start --port 8801",
-        "snow-agent daemon start --port 8801 --json",
+        "snow-agent daemon start --json",
     ),
     output=(
-        "stdout: pid and started state, plus the listening addresses with"
-        " --port; --json: {schema_version, ok, started, pid, listening,"
-        " port, addresses, occupied}. occupied lists this config directory's"
-        " workspaces currently held by another config directory's task; tasks"
-        " for them queue until that task finishes."
+        "stdout: pid and started state; --json: {schema_version, ok, started,"
+        " pid, occupied}. occupied lists this config directory's workspaces"
+        " currently held by another config directory's task; tasks for them"
+        " queue until that task finishes."
     ),
     errors=(
         ("daemon_start_failed", "The daemon process did not become ready."),
-        ("daemon_port_in_use", "The requested port is not available on this machine."),
     ),
-    side_effects=(
-        "Runs a background scheduler process on this device; with --port it"
-        " accepts pairing and paired delegation calls from the local network."
-    ),
+    side_effects="Runs a background scheduler process on this machine.",
     next_steps=(
         "snow-agent daemon status",
         "snow-agent delegate submit ...",
-        "On the calling device: snow-agent host pair http://<this-ip>:<port> NAME",
     ),
 )
 
@@ -85,7 +66,7 @@ DAEMON_STATUS = _leaf(
 
 DAEMON = CommandDecl(
     path=("daemon",),
-    summary="Run the delegation scheduler on this device.",
+    summary="Run the delegation scheduler on this machine.",
     usage="snow-agent daemon SUBCOMMAND",
     details=(
         "One daemon instance per user schedules the task queue. It owns no task"

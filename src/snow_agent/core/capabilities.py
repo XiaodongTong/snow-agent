@@ -16,7 +16,7 @@ from .command_declarations.delegation import DELEGATE, TASK
 from .command_declarations.general import HELP, INIT, SKILL, UPGRADE
 from .command_declarations.job import JOB
 from .command_declarations.ops import CONFIG, DOCTOR
-from .command_declarations.resources import COMMAND, EXEC, HOST
+from .command_declarations.resources import COMMAND, EXEC
 from .command_declarations.types import ArgDecl as ArgDecl
 from .command_declarations.types import CommandDecl as CommandDecl
 from .command_declarations.types import OptDecl as OptDecl
@@ -29,15 +29,14 @@ PLANNED_COMMANDS = (
 
 ROOT = CommandDecl(
     path=(),
-    summary="Cross-device agent orchestration over LAN pairings.",
+    summary="Local AI agent orchestration, delegation and automation CLI.",
     usage="snow-agent COMMAND [SUBCOMMAND] [OPTIONS] [-- TARGET ARGV...]",
     details=(
-        "Snow pairs devices on the local network and delegates development"
-        " work to native coding agents. One-shot and reusable commands run on"
-        " this device only; a paired device serves delegation and task"
-        " operations and nothing else. Every command has layered help and a"
-        " machine-readable result; no daemon, network or login is needed to"
-        " read help."
+        "Snow delegates development work to native coding agents, provides a"
+        " built-in interactive coding agent, manages reusable local commands"
+        " and scheduled jobs, and automates browser checks. Every command has"
+        " layered help and a machine-readable result; no daemon, network or"
+        " login is needed to read help."
     ),
     options=(
         _flag("--help", "Show help for the current command level.", alias="-h"),
@@ -52,27 +51,24 @@ ROOT = CommandDecl(
         ),
     ),
     examples=(
-        "snow-agent daemon start --port 8801",
-        "snow-agent host pair http://192.168.1.10:8801 main",
-        "snow-agent delegate submit --host main --cwd /workspace/repo --agent codex"
-        " --file plan.md",
+        "snow-agent daemon start",
+        "snow-agent delegate targets",
+        "snow-agent delegate submit --cwd /workspace/repo --agent codex"
+        " --title 'Fix login' --file plan.md",
     ),
     extra=(
         "QUICK PATH",
-        "  snow-agent daemon start --port 8801                  # on the device to call;",
-        "                                                        # it prints http://<ip>:8801",
-        "  snow-agent host pair http://192.168.1.10:8801 main   # on the calling device;",
-        "                                                        # confirm in the target's browser",
-        "  snow-agent delegate submit --host main --cwd /repo --agent codex --file plan.md",
-        "  Pairings are per-direction and serve delegation/task operations only;",
-        "  'exec' and 'command' run on this device.",
+        "  snow-agent daemon start",
+        "  snow-agent delegate targets",
+        "  snow-agent delegate submit --cwd /repo --agent codex --title 'Fix login' --file plan.md",
+        "  snow-agent task show TASK_ID",
         "",
         "PLANNED (declared in the architecture, not available in this build)",
         f"  {' '.join(PLANNED_COMMANDS)}",
         "  Invoking a planned command returns a structured not_available error.",
     ),
     next_steps=(
-        "Run 'snow-agent COMMAND --help' for any command, e.g. 'snow-agent host pair --help'.",
+        "Run 'snow-agent COMMAND --help' for any command, e.g. 'snow-agent delegate submit --help'.",
         "Run 'snow-agent help COMMAND --format json' for the machine-readable contract.",
     ),
     subcommands=(
@@ -80,7 +76,6 @@ ROOT = CommandDecl(
         INIT,
         SKILL,
         UPGRADE,
-        HOST,
         COMMAND,
         EXEC,
         DELEGATE,

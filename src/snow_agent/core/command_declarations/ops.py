@@ -38,20 +38,19 @@ CONFIG_SHOW = _leaf(
     ),
     details=(
         "Renders the runtime identity, the relevant environment variables,"
-        " the file paths and the effective configuration: hosts (with the"
-        " callee-side pairings), registered commands, agent models (key"
-        " presence and provider header names only), search providers, job"
-        " store counts and the task-daemon liveness. Strictly read-only and"
-        " redacted: API keys, key files, pairing tokens, token hashes and"
-        " custom header values never appear; a URL-shaped environment value"
-        " has user:password userinfo stripped. A corrupt file marks only"
-        " its own section invalid; the rest still render."
+        " the file paths and the effective configuration: registered commands,"
+        " agent models (key presence and provider header names only), search"
+        " providers, job store counts and the task-daemon liveness. Strictly"
+        " read-only and redacted: API keys, key files and custom header values"
+        " never appear; a URL-shaped environment value has user:password"
+        " userinfo stripped. A corrupt file marks only its own section"
+        " invalid; the rest still render."
     ),
     options=(
         _value(
             "--section",
             "SECTION",
-            "all | paths | env | hosts | commands | models | search | jobs | daemon.",
+            "all | paths | env | commands | models | search | jobs | daemon.",
             default="all",
         ),
         _value(
@@ -69,14 +68,13 @@ CONFIG_SHOW = _leaf(
         "stdout: one section per block with key-value rows (text mode);"
         " --json: {schema_version, ok, section, runtime:{version,"
         " dev_runtime, config_dir, config_dir_source}, env:{<VAR>:"
-        " {set, value}}, paths:{...}, effective:{hosts:{status,"
-        " schema_version, count, legacy_ssh_count, items, pairings},"
-        " commands:{status, count, items}, models:{status, config_path,"
-        " default_model, model_count, providers:[{id, name, protocol,"
-        " base_url, key_source, key_configured, model_count,"
-        " header_names}]}, search:{status, config_path, default_provider,"
-        " providers, unrecognized}, jobs:{status, db_path, total,"
-        " enabled, running}, daemon:{running, pid, listening, port}}}."
+        " {set, value}}, paths:{...}, effective:{commands:{status, count,"
+        " items}, models:{status, config_path, default_model, model_count,"
+        " providers:[{id, name, protocol, base_url, key_source,"
+        " key_configured, model_count, header_names}]}, search:{status,"
+        " config_path, default_provider, providers, unrecognized},"
+        " jobs:{status, db_path, total, enabled, running}, daemon:{running,"
+        " pid}}}."
     ),
     errors=(("invalid_option_value", "The --section value is not a known section."),),
     side_effects="none (read-only; no directory or file is ever created).",
@@ -102,7 +100,7 @@ CONFIG = CommandDecl(
 
 DOCTOR = _leaf(
     path=("doctor",),
-    summary="Run the structured health checks across eight diagnostic domains.",
+    summary="Run the structured health checks across seven diagnostic domains.",
     usage=(
         "snow-agent doctor [--only CATEGORY] [--network] [--config PATH]"
         " [--timeout DURATION] [--strict] [--json]"
@@ -111,27 +109,24 @@ DOCTOR = _leaf(
         "Checks the runtime environment (python, git, shell, CLI resolution,"
         " config directory), the agent model configuration and credentials,"
         " the search provider configuration, the task daemon and its task"
-        " store, the registered hosts, the six delegation products, the job"
-        " store and browser automation (Node, @playwright/cli, Chrome/Edge"
-        " and attach readiness)."
+        " store, the delegation targets, the job store and browser automation"
+        " (Node, @playwright/cli, Chrome/Edge and attach readiness)."
         " Grok Build is listed as cursor, grok and grok-build with a shared probe."
         " Native adapter probes can contact their account services. With --network"
-        " the paired hosts are probed through their RPC channel and the"
-        " configured model endpoints receive one read-only /models call,"
-        " each bounded by --timeout. Every warn or fail carries executable"
+        " the configured model endpoints receive one read-only /models call,"
+        " bounded by --timeout. Every warn or fail carries executable"
         " next steps; --strict makes warnings exit non-zero too."
     ),
     options=(
         _value(
             "--only",
             "CATEGORY",
-            "Comma-separated domains: env, models, search, daemon, hosts,"
+            "Comma-separated domains: env, models, search, daemon,"
             " adapters, jobs, browser.",
         ),
         _flag(
             "--network",
-            "Also probe paired hosts (RPC targets) and model endpoints"
-            " (read-only /models).",
+            "Also probe configured model endpoints (read-only /models).",
         ),
         _value(
             "--config",

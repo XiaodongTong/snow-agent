@@ -337,7 +337,6 @@ def task_view(
     view: dict[str, Any] = {
         "task_id": task["task_id"],
         "seq": task["seq"],
-        "host": "local",
         "project": task["project_key"],
         "agent": task["agent"],
         "workflow": normalize_workflow(task["workflow"]),
@@ -641,7 +640,6 @@ def list_tasks(
                 archived_row = {
                     "task_id": payload["task_id"],
                     "seq": payload["seq"],
-                    "host": "local",
                     "project": payload.get("project"),
                     "agent": payload.get("agent"),
                     "workflow": normalize_workflow(payload.get("workflow")),
@@ -731,7 +729,6 @@ def archived_task_view(store: TaskStore, manifest: dict[str, Any]) -> dict[str, 
     view = {
         "task_id": manifest["task_id"],
         "seq": manifest["seq"],
-        "host": "local",
         "project": manifest.get("project"),
         "agent": manifest.get("agent"),
         "workflow": normalize_workflow(manifest.get("workflow")),
@@ -787,16 +784,16 @@ def show_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, Any]
         return archived_task_view(effective_store, manifest)
     raise SnowError(
         "task_not_found",
-        f"Task {task_id!r} does not exist on this execution device.",
+        f"Task {task_id!r} does not exist.",
         next_steps=("Run 'snow-agent task list' (or 'task list --type history').",),
     )
 
 
 def local_task_detail(*, cwd: str, task_id: str | None = None) -> dict[str, Any]:
-    """Inspect one local task, defaulting to the newest submission in the workspace.
+    """Inspect one task, defaulting to the newest submission in the workspace.
 
-    Keep report text local. The standard task view also travels over paired RPC
-    and in submit receipts, neither of which needs the implementation summary.
+    The implementation summary is read here rather than included in submit
+    receipts or list rows.
     """
     store = TaskStore()
     if task_id is None:

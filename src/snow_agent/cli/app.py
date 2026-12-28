@@ -7,7 +7,7 @@ keeps the target's code, Snow-side failures exit 1, unknown outcomes exit 2.
 In ``--json`` mode stdout carries exactly one result object.
 
 One module owns one command family, handlers and ``HANDLERS`` table alike
-(``general``, ``host``, ``command``, ``exec``, ``delegate``, ``task``, ``daemon``,
+(``general``, ``command``, ``exec``, ``delegate``, ``task``, ``daemon``,
 ``agent`` and its ``agent_*`` siblings, ``job``, ``ops``). This module only
 merges those tables and dispatches: a new subcommand is added inside its
 family module and never here.
@@ -31,7 +31,6 @@ from . import (
     daemon,
     delegate,
     general,
-    host,
     job,
     ops,
     task,
@@ -44,7 +43,6 @@ from .render import emit_json, error_envelope, render_error
 #: The command family modules, in CLI order; each exports a ``HANDLERS`` table.
 _FAMILIES = (
     general,
-    host,
     command,
     execute,
     delegate,

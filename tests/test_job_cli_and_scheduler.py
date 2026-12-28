@@ -32,7 +32,7 @@ def store(snow_config: Path) -> JobStore:
 
 
 def _register_command(name: str = "echo-cmd") -> None:
-    ConfigStore().add_command(name, "local", "hostname" if os.name == "nt" else "/bin/echo", None)
+    ConfigStore().add_command(name, "hostname" if os.name == "nt" else "/bin/echo", None)
 
 
 def _collect(text: str) -> list[str]:

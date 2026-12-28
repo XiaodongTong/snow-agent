@@ -101,7 +101,7 @@ def _collector_outcome(
         stdin = b"" if spec.get("stdin") is None else spec["stdin"]
         with _job_env(job_name, run_id, trigger):
             result = execute(
-                ExecutionRequest(host="local", argv=argv, cwd=cwd, stdin=stdin, timeout=timeout_s),
+                ExecutionRequest(argv=argv, cwd=cwd, stdin=stdin, timeout=timeout_s),
                 capture=True,
             )
     except SnowError as err:
@@ -225,7 +225,6 @@ def _action_command(
     with _job_env(job["name"], run_id, trigger):
         result = execute(
             ExecutionRequest(
-                host="local",
                 argv=argv,
                 cwd=action.get("cwd") or cmd.cwd,
                 stdin=_stdin_for(action, collector),
@@ -254,7 +253,6 @@ def _action_exec(
     with _job_env(job["name"], run_id, trigger):
         result = execute(
             ExecutionRequest(
-                host="local",
                 argv=argv,
                 cwd=action.get("cwd"),
                 stdin=_stdin_for(action, collector),
@@ -297,7 +295,6 @@ def _action_delegate(
 
     task = render_task_template(action.get("task_template") or "", collector["stdout"])
     result = submit_delegation(
-        host=action.get("host") or "local",
         cwd=action["cwd"],
         agent=action["agent"],
         workflow=action.get("workflow"),
@@ -313,7 +310,6 @@ def _action_delegate(
     return {
         "task_id": result.get("task_id"),
         "state": result.get("state"),
-        "host": action.get("host") or "local",
     }
 
 

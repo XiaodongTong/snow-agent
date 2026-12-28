@@ -27,7 +27,7 @@ def _cmd_config_path(parsed: ParsedInvocation) -> int:
     return 0
 
 
-_SECTION_ORDER = ("hosts", "commands", "models", "search", "jobs", "daemon")
+_SECTION_ORDER = ("commands", "models", "search", "jobs", "daemon")
 
 
 def _cmd_config_show(parsed: ParsedInvocation) -> int:
@@ -68,24 +68,6 @@ def _render_config_text(result: dict[str, Any]) -> None:
             print(f"  {line}")
 
 
-def _render_hosts(section: dict[str, Any]) -> list[str]:
-    status = section["status"]
-    lines = [f"status: {status}"]
-    if status == "invalid":
-        error = section.get("error") or {}
-        lines.append(f"error: {error.get('code')} - {error.get('message')}")
-        return lines
-    lines.append(f"count: {section['count']}")
-    lines.append(f"legacy ssh records: {section['legacy_ssh_count']}")
-    for item in section.get("items") or []:
-        lines.append(f"host {item['name']}: {item['transport']} {item['address'] or '-'}")
-    for pairing in section.get("pairings") or []:
-        lines.append(
-            f"pairing {pairing['name']}: ip {pairing['ip']} paired {pairing['paired_at']}"
-        )
-    return lines
-
-
 def _render_commands(section: dict[str, Any]) -> list[str]:
     lines = [f"status: {section['status']}"]
     if section["status"] == "invalid":
@@ -94,7 +76,7 @@ def _render_commands(section: dict[str, Any]) -> list[str]:
         return lines
     lines.append(f"count: {section['count']}")
     for item in section.get("items") or []:
-        lines.append(f"command {item['name']}: host {item['host']} bin {item['bin']}")
+        lines.append(f"command {item['name']}: bin {item['bin']}")
     return lines
 
 
@@ -147,8 +129,6 @@ def _render_daemon(section: dict[str, Any]) -> list[str]:
     lines = [
         f"running: {'yes' if section['running'] else 'no'}",
         f"pid: {section['pid'] or '-'}",
-        f"listening: {'yes' if section['listening'] else 'no'}"
-        + (f" (port {section['port']})" if section.get("port") else ""),
     ]
     if section.get("stale_pid_file"):
         lines.append("note: stale daemon.pid present")
@@ -156,7 +136,6 @@ def _render_daemon(section: dict[str, Any]) -> list[str]:
 
 
 _SECTION_RENDERERS = {
-    "hosts": _render_hosts,
     "commands": _render_commands,
     "models": _render_models,
     "search": _render_search,

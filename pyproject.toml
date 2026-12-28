@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "snow-agent"
-description = "Cross-device agent orchestration CLI over LAN pairings."
+description = "Local AI agent orchestration and delegation CLI."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -23,7 +23,6 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development",
-    "Topic :: System :: Distributed Computing",
 ]
 dependencies = [
     "anthropic>=2.0,<3",
@@ -75,7 +74,7 @@ snow_agent = [
 testpaths = ["tests"]
 addopts = "-q -n logical --maxprocesses=8 --dist worksteal -m 'not e2e_delegation'"
 markers = [
-    "e2e: Real-process end-to-end tests (daemon/worker, PTY, cross-device pairing)",
+    "e2e: Real-process end-to-end tests (daemon/worker, PTY)",
     "e2e_delegation: Real daemon/worker delegation loop and recovery E2E tests",
 ]
 

@@ -12,12 +12,11 @@ from ..models import ExecutionRequest, ExecutionResult
 
 def add_command(
     name: str,
-    host: str,
     bin_path: str,
     cwd: str | None,
     store: ConfigStore | None = None,
 ) -> dict[str, Any]:
-    return (store or ConfigStore()).add_command(name, host, bin_path, cwd)
+    return (store or ConfigStore()).add_command(name, bin_path, cwd)
 
 
 def list_commands(store: ConfigStore | None = None) -> list[dict[str, Any]]:
@@ -42,8 +41,7 @@ def resolve_command(name: str, store: ConfigStore | None = None) -> CommandConfi
             f"Command {name!r} is not registered.",
             next_steps=(
                 "Run 'snow-agent command list' to see registered commands.",
-                "Register it with 'snow-agent command add <alias> --host <host>"
-                " --bin <executable>'.",
+                "Register it with 'snow-agent command add <alias> --bin <executable>'.",
             ),
         )
     return cmd
@@ -60,6 +58,6 @@ def run_command(
     """Run a registered command's executable with ``argv`` as its arguments."""
     cmd = resolve_command(name, store)
     request = ExecutionRequest(
-        host=cmd.host, argv=(cmd.bin, *argv), cwd=cmd.cwd, timeout=timeout
+        argv=(cmd.bin, *argv), cwd=cmd.cwd, timeout=timeout
     )
-    return execute(request, capture=capture, store=store)
+    return execute(request, capture=capture)

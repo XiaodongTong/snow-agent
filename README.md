@@ -43,11 +43,11 @@
   每轮对话都存到本地，关掉终端后台照跑，回来再接入。上下文快满时，自动把过时的工具输出压成摘要，还会对照原始记录核查摘要有没有跑偏，原文随时能翻回去看。被限流或额度用尽，恢复后原地续接。
 
 - **一个终端，调度所有 Agent**\
-  任务派给本机的 Codex、Claude Code 等 7 个目标，同一项目严格串行，Agent 自测后由 snow 核对并提交 Git；也能跨设备派活。
+  任务派给本机的 Codex、Claude Code 等 7 个目标，同一项目严格串行，Agent 自测后由 snow 核对并提交 Git。
 
 ## 安装
 
-支持 macOS、Linux 和 Windows。通过 pip 安装需要 Python 3.10 或更高版本。[1.6.4 已发布至 PyPI](https://pypi.org/project/snow-agent/1.6.4/)。
+支持 macOS、Linux 和 Windows。通过 pip 安装需要 Python 3.10 或更高版本。[1.6.5 已发布至 PyPI](https://pypi.org/project/snow-agent/1.6.5/)。
 
 ```bash
 pip install snow-agent
@@ -62,7 +62,6 @@ snow --version
 
 - Python 安装可运行 `py -m pip install snow-agent`。Windows ARM64 请使用 Python 安装。定时任务使用 IANA 时区名时，若系统缺少时区数据，可运行 `py -m pip install tzdata`。
 - 使用独立包时，下载对应版本的 `snow-agent-v<版本>-windows-x86_64.zip` 和 `SHA256SUMS.txt`，用 `Get-FileHash .\snow-agent-v<版本>-windows-x86_64.zip` 核对 SHA-256。完整解压并保留 `_internal`，在解压目录运行 `.\snow.exe doctor --json` 或 `.\snow-agent.exe`。将该目录加入用户 PATH 后可直接运行 `snow`。
-- 首次运行 `snow daemon start --port 8801` 时，按 Windows 防火墙提示允许受信任的专用网络访问该端口。仅在本机使用时不需要开放端口。
 
 ## 三分钟上手
 
@@ -102,8 +101,6 @@ snow task list                                          # 进度；task show / a
 
 同一项目上的任务严格串行：前一个自测、提交之后，后一个才在干净的代码上开始。不想让它提交 Git，加 `--workflow free`。daemon 启动后，在 Auto 模式的聊天里输入 `/task codex 需求描述` 也能直接派活。
 
-跨设备：被调用方 `snow daemon start --port 8801`，调用方 `snow host pair http://<ip>:8801 main`，在被调用方浏览器确认后，用 `--host main` 派活。
-
 ## 已支持的 Agent
 
 `snow delegate targets` 一键检测本机已安装且可用的 Agent：
@@ -136,7 +133,6 @@ snow task list                                          # 进度；task show / a
 ## 当前边界
 
 - MCP 接入仍在规划中。
-- 跨设备配对仅限同一局域网，使用明文 HTTP。
 
 ## 深入了解
 

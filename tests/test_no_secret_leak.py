@@ -2,10 +2,8 @@
 
 Markers planted in argv, stdin and business output may only reappear in the
 sanctioned result fields (stdout/stderr). Diagnostics logs carry correlation
-id, host alias, stage, duration and error code only; the caller's pairing
-credential lives solely in the owner-only configuration file and the callee's
-pairing store keeps only its hash — neither ever reaches an output, a log
-line or the browser-visible pairing surface.
+id, stage, duration and error code only; model and search credentials live
+solely in owner-only configuration files and never reach an output or log line.
 
 Log lines are captured at file-descriptor level (capfd) because the logging
 handler binds a stderr object created earlier in the process lifetime; fd
@@ -32,7 +30,7 @@ ARGV_MARKER = "SECRET-MARKER-ARGV"
 STDIN_MARKER = "SECRET-MARKER-STDIN"
 STDOUT_MARKER = "SECRET-MARKER-STDOUT"
 STDERR_MARKER = "SECRET-MARKER-STDERR"
-TOKEN_MARKER = "SNOW-TEST-PAIRING-CREDENTIAL"
+TOKEN_MARKER = "SNOW-TEST-SECRET-CREDENTIAL"
 
 
 class _LogBuffer:
@@ -160,17 +158,14 @@ def test_config_file_holds_only_declared_fields(
     capfd,
 ) -> None:
     run_cli(["init", "--json"])
-    ConfigStore().pair_host("main", "http://192.168.1.10:8801", "cred-xyz")
-    run_cli(["command", "add", "meishi", "--json", "--host", "local", "--bin", "meishi"])
+    run_cli(["command", "add", "meishi", "--json", "--bin", "meishi"])
     capfd.readouterr()
 
     raw = (snow_config / "config.json").read_text()
     document = json.loads(raw)
-    assert set(document) == {"schema_version", "hosts", "commands"}
-    for host in document["hosts"]:
-        assert set(host) == {"name", "transport", "address", "token"}
+    assert set(document) == {"schema_version", "commands"}
     for command in document["commands"]:
-        assert set(command) == {"name", "host", "bin", "cwd"}
+        assert set(command) == {"name", "bin", "cwd"}
 
     lowered = raw.lower()
     for forbidden in (
@@ -183,39 +178,6 @@ def test_config_file_holds_only_declared_fields(
         STDIN_MARKER.lower(),
     ):
         assert forbidden not in lowered
-
-
-def test_pairing_credential_never_reaches_outputs_or_logs(
-    snow_config: Path,
-    log_capture,
-    capfd,
-) -> None:
-    ConfigStore().pair_host("main", "http://192.168.1.10:8801", TOKEN_MARKER)
-
-    for args in (
-        ["host", "list", "--json"],
-        ["host", "show", "main", "--json"],
-        ["host", "list"],
-        ["host", "show", "main"],
-    ):
-        run_cli(args)
-    captured = capfd.readouterr()
-    assert TOKEN_MARKER not in captured.out
-    assert TOKEN_MARKER not in captured.err
-    assert TOKEN_MARKER not in log_capture.text()
-
-
-def test_callee_pairing_store_holds_hash_not_credential(
-    snow_config: Path,
-) -> None:
-    from snow_agent.core.pairing import PairingStore
-
-    store = PairingStore()
-    token = store.confirm("backup", "192.168.1.5")
-    # The marker-equivalent check: the plaintext credential itself is absent.
-    raw = (snow_config / "pairings.json").read_text()
-    assert token not in raw
-    assert "token" not in json.loads(raw)["pairings"][0]
 
 
 def test_log_lines_carry_only_whitelisted_fields(
@@ -233,7 +195,7 @@ def test_log_lines_carry_only_whitelisted_fields(
         parts = line.split(" ", 3)
         assert len(parts) == 4
         fields = json.loads(parts[3])
-        assert set(fields) <= {"host", "transport", "cid", "duration_ms", "error_code"}
+        assert set(fields) <= {"transport", "cid", "duration_ms", "error_code"}
         assert STDOUT_MARKER not in line
 
 
@@ -348,8 +310,7 @@ def test_ops_commands_never_leak_credentials(
     """config / doctor / job surfaces stay credential-free end to end."""
     import yaml
 
-    ConfigStore().pair_host("main", "http://192.168.1.10:8801", TOKEN_MARKER)
-    ConfigStore().add_command("meishi", "local", "meishi", None)
+    ConfigStore().add_command("meishi", "meishi", None)
     key_file = snow_config / "model-key.env"
     key_file.write_text(f"{TOKEN_MARKER}\n", encoding="utf-8")
     (snow_config / "models.yaml").write_text(
@@ -379,10 +340,6 @@ def test_ops_commands_never_leak_credentials(
         ),
         encoding="utf-8",
     )
-    # A callee-side pairing store with a hashed credential.
-    from snow_agent.core.pairing import PairingStore
-
-    PairingStore().confirm("laptop", "192.168.1.20")
     # A job whose task text embeds a marker (user content, not credentials —
     # but job history must still not echo prompt bodies).
     from snow_agent.core.job_store import JobStore
@@ -410,10 +367,9 @@ def test_ops_commands_never_leak_credentials(
         ["config", "show"],
         ["config", "show", "--section", "models", "--json"],
         ["config", "show", "--section", "search", "--json"],
-        ["config", "show", "--section", "hosts", "--json"],
         ["doctor", "--json"],
         ["doctor"],
-        ["doctor", "--only", "models,search,hosts", "--json"],
+        ["doctor", "--only", "models,search", "--json"],
         ["job", "show", "leaky", "--json"],
         ["job", "history", "leaky", "--json"],
         ["job", "list", "--json"],
@@ -426,6 +382,6 @@ def test_ops_commands_never_leak_credentials(
         assert TOKEN_MARKER not in captured.err, args
         assert TOKEN_MARKER not in log_capture.text(), args
 
-    # The config.json three-key contract is untouched by the ops commands.
+    # The config.json two-key contract is untouched by the ops commands.
     document = json.loads((snow_config / "config.json").read_text())
-    assert set(document) == {"schema_version", "hosts", "commands"}
+    assert set(document) == {"schema_version", "commands"}

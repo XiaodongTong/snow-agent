@@ -767,33 +767,3 @@ def test_claude_selection_args_map_to_model_and_effort() -> None:
         "low",
     ]
     assert selection_args(ModelSelection()) == []
-
-
-# ---- executor version skew -------------------------------------------------------
-
-
-def test_submit_detects_an_executor_that_ignored_the_selection(
-    monkeypatch, snow_config, tmp_path
-) -> None:
-    """A pre-selection executor drops the params and answers without the field."""
-    from snow_agent.core import services
-
-    def fake_remote_call(host, op, params):
-        assert op == "submit"
-        return {  # a task view from an older daemon: no model_selection_request
-            "task_id": "t-old",
-            "state": "queued",
-            "queue_position": 0,
-            "project": str(tmp_path),
-        }
-
-    monkeypatch.setattr(services.delegation, "remote_call", fake_remote_call)
-    with pytest.raises(SnowError) as err:
-        services.submit_delegation(
-            cwd=str(tmp_path), agent="codex", task="plan", model="gpt-6.1-sol"
-        )
-    assert err.value.code == "executor_model_selection_unsupported"
-    assert err.value.details["task_id"] == "t-old"
-    # without a selection the same response is accepted as before
-    result = services.submit_delegation(cwd=str(tmp_path), agent="codex", task="plan")
-    assert result["task_id"] == "t-old"

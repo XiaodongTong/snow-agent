@@ -75,7 +75,6 @@ JOB_ADD = _leaf(
             "AGENT",
             "Target for delegate actions. Grok Build accepts cursor, grok or grok-build.",
         ),
-        _value("--action-host", "HOST", "Execution host for delegate actions (default local)."),
         _value("--overlap", "POLICY", "skip (default: one run at a time) or allow."),
         _flag("--disabled", "Create the job disabled (no next run scheduled)."),
     ),
@@ -100,7 +99,6 @@ JOB_ADD = _leaf(
         ("invalid_schedule", "The schedule expression is invalid."),
         ("invalid_job_spec", "The collector, filter or action spec is invalid."),
         ("command_not_found", "A referenced command alias is not registered."),
-        ("host_not_found", "The delegate action's host is not registered."),
         ("unknown_agent", "The delegate action's agent is not available."),
     ),
     side_effects=(

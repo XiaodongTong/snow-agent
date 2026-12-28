@@ -4,8 +4,8 @@ The CLI and any future TUI/agent loop call these functions; the behaviour
 lives in the per-domain modules of this package while frontends only parse
 input and render results. This module is the stable surface frontends import:
 call ``services.<operation>()`` here, and add an operation to the module that
-owns its domain (pairing, commands, delegation, daemon, providers, search,
-sessions, agent_run) instead of widening this file.
+owns its domain (commands, delegation, daemon, providers, search, sessions,
+agent_run) instead of widening this file.
 """
 
 from ..execution import execute
@@ -51,15 +51,6 @@ from .delegation import (
     show_delegation,
     submit_delegation,
 )
-from .pairing import (
-    await_pairing,
-    list_hosts,
-    list_paired_devices,
-    remove_host,
-    show_host,
-    start_pairing,
-    unpair_device,
-)
 from .providers import agent_list_models, agent_list_providers, agent_setup_provider
 from .rules import agent_rules_add, agent_rules_list, agent_rules_remove, agent_rules_update
 from .search import (
@@ -104,7 +95,6 @@ __all__ = [
     "agent_worktree_list",
     "agent_worktree_prune",
     "agent_worktree_remove",
-    "await_pairing",
     "browser_clean",
     "browser_connect",
     "browser_run",
@@ -126,14 +116,11 @@ __all__ = [
     "install_snow_skill",
     "list_commands",
     "list_delegations",
-    "list_hosts",
-    "list_paired_devices",
     "local_task_detail",
     "append_delegation",
     "pause_delegation",
     "read_plan_input",
     "remove_command",
-    "remove_host",
     "report_stage",
     "resolve_command",
     "resume_delegation",
@@ -141,9 +128,6 @@ __all__ = [
     "run_doctor",
     "show_command",
     "show_delegation",
-    "show_host",
-    "start_pairing",
     "submit_delegation",
-    "unpair_device",
     "upgrade_package",
 ]

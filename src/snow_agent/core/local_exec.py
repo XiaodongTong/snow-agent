@@ -35,15 +35,15 @@ class LocalExecutor:
 
     def execute(self, request: ExecutionRequest, *, capture: bool = True) -> ExecutionResult:
         stopwatch = util.Stopwatch()
-        logutil.log_event("exec_start", host=request.host, transport="local")
+        logutil.log_event("exec_start", transport="local")
         try:
             validate_target_argv(request.argv)
             if request.cwd is not None and not os.path.isdir(request.cwd):
                 raise SnowError(
                     "cwd_not_found",
-                    f"The working directory {request.cwd!r} does not exist on the local machine.",
+                    f"The working directory {request.cwd!r} does not exist on this machine.",
                     next_steps=(
-                        "Create the directory or pass a --cwd that exists on the execution host.",
+                        "Create the directory or pass a --cwd that exists on this machine.",
                     ),
                 )
             stdin = request.stdin if request.stdin is not None else b""
@@ -57,32 +57,27 @@ class LocalExecutor:
             )
         except SnowError as err:
             return self._done(
-                request,
-                result_from_error(request.host, err, duration_ms=stopwatch.elapsed_ms()),
+                result_from_error(err, duration_ms=stopwatch.elapsed_ms()),
             )
         except FileNotFoundError:
             return self._done(
-                request,
                 result_from_error(
-                    request.host,
                     SnowError(
                         "executable_not_found",
                         "The program could not be started; it was not found on PATH.",
-                        next_steps=("Check the program name, or install it on the local machine.",),
+                        next_steps=("Check the program name, or install it on this machine.",),
                     ),
                     duration_ms=stopwatch.elapsed_ms(),
                 ),
             )
         except PermissionError:
             return self._done(
-                request,
                 result_from_error(
-                    request.host,
                     SnowError(
                         "executable_not_permitted",
                         "The program could not be started; permission was denied.",
                         next_steps=(
-                            "Check the execute permission of the program on the local machine."
+                            "Check the execute permission of the program on this machine.",
                         ),
                     ),
                     duration_ms=stopwatch.elapsed_ms(),
@@ -90,9 +85,7 @@ class LocalExecutor:
             )
         except OSError:
             return self._done(
-                request,
                 result_from_error(
-                    request.host,
                     SnowError(
                         "process_start_failed",
                         "The program could not be started.",
@@ -130,20 +123,18 @@ class LocalExecutor:
             err_stream = CapturedStream.decoded(err)
             build = timeout_result if stop_reason == "timeout" else interrupted_result
             result = build(
-                request.host,
                 duration,
                 output_complete=drained_complete,
                 stdout=out_stream,
                 stderr=err_stream,
             )
-            return self._done(request, result)
+            return self._done(result)
 
         assert proc.returncode is not None
         status = "completed" if proc.returncode == 0 else "failed"
         stdout_text, stdout_enc, stdout_trunc = decode_stream(out or b"")
         stderr_text, stderr_enc, stderr_trunc = decode_stream(err or b"")
         result = ExecutionResult(
-            host=request.host,
             status=status,
             execution="finished",
             exit_code=proc.returncode,
@@ -159,7 +150,7 @@ class LocalExecutor:
             stdout_raw=out or b"",
             stderr_raw=err or b"",
         )
-        return self._done(request, result)
+        return self._done(result)
 
     @staticmethod
     def _communicate_windows(proc, stdin, timeout):
@@ -193,11 +184,10 @@ class LocalExecutor:
             return b"", b"", False
 
     @staticmethod
-    def _done(request: ExecutionRequest, result: ExecutionResult) -> ExecutionResult:
+    def _done(result: ExecutionResult) -> ExecutionResult:
         error_code = (result.error or {}).get("code")
         logutil.log_event(
             "exec_done",
-            host=request.host,
             transport="local",
             duration_ms=result.duration_ms,
             error_code=error_code,

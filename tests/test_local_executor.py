@@ -13,7 +13,7 @@ from snow_agent.core.models import ExecutionRequest, validate_target_argv
 
 
 def run(argv, **kwargs) -> object:
-    request = ExecutionRequest(host="local", argv=tuple(argv), **kwargs)
+    request = ExecutionRequest(argv=tuple(argv), **kwargs)
     return LocalExecutor().execute(request)
 
 
