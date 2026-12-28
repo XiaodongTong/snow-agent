@@ -11,6 +11,7 @@ llm/*.env
 .venv-demo/
 /uv.lock
 /snow-agent-proposals/
+/snow-agent-videos/
 /case/
 .DS_Store
 .zcode/plans
