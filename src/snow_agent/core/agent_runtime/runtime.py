@@ -52,11 +52,10 @@ from .events import (
     ModeChanged,
     RuntimeNote,
     StateChanged,
-    TaskCompleted,
     TurnCommitted,
 )
 from .goal.driver import GoalDriver
-from .loop.completion import evaluate_completion
+from .loop.completion import wait_for_completion
 from .loop.driver import TurnLoop
 from .loop.single_turn import TurnInput
 from .session.assembly import AssembledSession, open_runtime_session
@@ -115,7 +114,7 @@ class AgentRuntime:
             reviewer_session_factory=spec.reviewer_session_factory,
             tools_factory=spec.tools_factory,
             binding=binding,
-            activity=ActivityState(),
+            activity=ActivityState(run_deadline=spec.run_deadline),
             inputs=InputState(inbox=inbox),
             view=TurnView(),
             goal=GoalState(),
@@ -1176,35 +1175,17 @@ class AgentRuntime:
     # ---- one-shot completion waiting -----------------------------------------------
 
     async def wait_for_completion(self) -> RuntimeOutcome:
-        activity = self._state.activity
-        activity.ensure_loop()
-        assert activity.wake_event is not None
-        while True:
-            if activity.active_run is None and not activity.pump_scheduled:
-                self._turn_loop.pump()
-            outcome = evaluate_completion(
-                binding=self._state.binding,
-                activity=activity,
-                inputs=self._state.inputs,
-                view=self._state.view,
-                goal=self._state.goal,
-                task=self._state.task,
-            )
-            if outcome is not None:
-                await self._events.emit(TaskCompleted(outcome))
-                return outcome
-            if activity.closed:
-                return RuntimeOutcome(
-                    ok=False,
-                    session_id=self.session_id,
-                    entry=self.entry,
-                    reply=self._state.task.reply,
-                    files=tuple(self._state.task.files),
-                    usage=self._current_usage(),
-                    model_fallback_from=self.info.model_fallback_from,
-                )
-            activity.wake_event.clear()
-            await activity.wake_event.wait()
+        """Wait for convergence, optionally until a monotonic deadline for an ordinary run."""
+        return await wait_for_completion(
+            binding=self._state.binding,
+            activity=self._state.activity,
+            inputs=self._state.inputs,
+            view=self._state.view,
+            goal=self._state.goal,
+            task=self._state.task,
+            events=self._events,
+            pump=self._turn_loop.pump,
+        )
 
     # ---- internal helpers shared with the runtime components ------------------------
 

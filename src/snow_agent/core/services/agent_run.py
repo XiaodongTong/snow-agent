@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import signal
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -17,6 +18,7 @@ from ..agent_runtime import (
     TurnStarted,
 )
 from ..errors import SnowError
+from ..logutil import log_event
 
 
 def _watch_sigint(loop: asyncio.AbstractEventLoop, callback: Callable[[], None]) -> bool:
@@ -42,12 +44,15 @@ def agent_run_task(
     worktree_base: str | None = None,
     report_recovery: Callable[[str], None] | None = None,
     report_background_wait: Callable[[str], None] | None = None,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     """Run one foreground agent task and its background continuations.
 
     Finished turns persist in indexed JSONL files. Interruption or
     exit terminates the session's background commands and subagents.
     """
+    deadline = time.monotonic() + timeout if timeout is not None else None
+
     from .. import agent_steer
     from ..agent_events import CompactionProgress, ModelRecoveryWait
     from ..agent_usage import attach_requested_usage, empty_usage_dict, usage_to_dict
@@ -85,6 +90,7 @@ def agent_run_task(
             continue_latest=continue_latest,
             reasoning=reasoning,
             worktree=ensured.context if ensured is not None else None,
+            run_deadline=deadline,
         )
     )
 
@@ -149,7 +155,18 @@ def agent_run_task(
                     runtime.retry_request()
                 else:
                     runtime.submit(task)
-                return await runtime.wait_for_completion()
+                outcome = await runtime.wait_for_completion()
+                if outcome.deadline_reached:
+                    log_event(
+                        "agent_run_deadline",
+                        session_id=outcome.session_id,
+                        background_ids=[
+                            cmd.command_id for cmd in runtime.running_background_commands()
+                        ],
+                        active_turn=runtime.turn_running,
+                        has_running_subagents=runtime.has_running_subagents,
+                    )
+                return outcome
         finally:
             if wait_notice is not None:
                 wait_notice.cancel()
@@ -200,6 +217,8 @@ def agent_run_task(
             usage_to_dict(outcome.usage) if outcome.usage is not None else empty_usage_dict()
         ),
     }
+    if outcome.deadline_reached:
+        result["deadline_reached"] = True
     if outcome.model_fallback_from:
         result["model_fallback_from"] = outcome.model_fallback_from
     if worktree_summary is not None:

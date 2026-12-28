@@ -89,6 +89,7 @@ class RuntimeSpec:
     initial_turns: tuple[ReplayTurn, ...] = ()
     total_turns: int = 0
     startup_notes: tuple[str, ...] = ()
+    run_deadline: float | None = None  # Absolute time.monotonic() for an ordinary run.
 
 
 @dataclass(frozen=True)
@@ -189,6 +190,7 @@ class RuntimeOutcome:
     persist_error: SnowError | None = None
     executed: bool = True
     notes: tuple[str, ...] = field(default=())
+    deadline_reached: bool = False
 
 
 __all__ = [

@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+from collections.abc import Callable
 from typing import Any
 
 from ...agent_usage import attach_requested_usage
 from ...errors import SnowError
 from ..context import (
     ActivityState,
+    EventHub,
     GoalState,
     InputState,
     SessionBinding,
     TaskAccumulator,
     TurnView,
 )
+from ..events import TaskCompleted
 from ..goal.errors import goal_stop_error
 from ..state import RuntimeOutcome
 
@@ -24,7 +29,7 @@ def _current_usage(binding: SessionBinding, view: TurnView) -> Any:
     return getattr(binding.session, "usage_snapshot", None)
 
 
-def evaluate_completion(
+async def wait_for_completion(
     *,
     binding: SessionBinding,
     activity: ActivityState,
@@ -32,14 +37,61 @@ def evaluate_completion(
     view: TurnView,
     goal: GoalState,
     task: TaskAccumulator,
+    events: EventHub,
+    pump: Callable[[], None],
+) -> RuntimeOutcome:
+    activity.ensure_loop()
+    wake = activity.wake_event
+    assert wake is not None
+    deadline = activity.run_deadline
+    while True:
+        if activity.active_run is None and not activity.pump_scheduled:
+            pump()
+        outcome = _evaluate_completion(
+            binding=binding, activity=activity, inputs=inputs, view=view, goal=goal, task=task,
+            expired=activity.deadline_reached,
+        )
+        if outcome is not None:
+            await events.emit(TaskCompleted(outcome))
+            return outcome
+        if activity.closed:
+            return RuntimeOutcome(
+                ok=False,
+                session_id=binding.session_id,
+                entry=binding.entry,
+                reply=task.reply,
+                files=tuple(task.files),
+                usage=_current_usage(binding, view),
+                model_fallback_from=binding.info.model_fallback_from,
+            )
+        wake.clear()
+        if deadline is None:
+            await wake.wait()
+        else:
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=deadline - time.monotonic())
+            except asyncio.TimeoutError:
+                pass  # Re-evaluate the last committed turn at the absolute deadline.
+
+
+def _evaluate_completion(
+    *,
+    binding: SessionBinding,
+    activity: ActivityState,
+    inputs: InputState,
+    view: TurnView,
+    goal: GoalState,
+    task: TaskAccumulator,
+    expired: bool,
 ) -> RuntimeOutcome | None:
-    """Return a terminal :class:`RuntimeOutcome` once all work for the task has converged."""
-    if activity.active_run is not None or activity.pump_scheduled:
+    if not expired and (activity.active_run is not None or activity.pump_scheduled):
         return None
     usage = _current_usage(binding, view)
     if task.mode == "goal":
         return _evaluate_goal_completion(binding=binding, goal=goal, task=task, usage=usage)
-    return _evaluate_turn_completion(binding=binding, inputs=inputs, task=task, usage=usage)
+    return _evaluate_turn_completion(
+        binding=binding, inputs=inputs, task=task, usage=usage, expired=expired,
+    )
 
 
 def _evaluate_goal_completion(
@@ -106,7 +158,8 @@ def _evaluate_goal_completion(
 
 
 def _evaluate_turn_completion(
-    *, binding: SessionBinding, inputs: InputState, task: TaskAccumulator, usage: Any
+    *, binding: SessionBinding, inputs: InputState, task: TaskAccumulator, usage: Any,
+    expired: bool,
 ) -> RuntimeOutcome | None:
     if task.persist_error is not None:
         err = task.persist_error
@@ -156,7 +209,25 @@ def _evaluate_turn_completion(
             error=err,
             executed=False,
         )
-    if binding.pending_request is not None:
+    if expired and not task.committed:
+        err = SnowError(
+            "agent_run_timeout",
+            "The agent run reached its deadline before committing a reply.",
+            details={"files": list(task.files)},
+        )
+        attach_requested_usage(err.details, usage)
+        return RuntimeOutcome(
+            ok=False,
+            session_id=binding.session_id,
+            entry=binding.entry,
+            files=tuple(task.files),
+            usage=usage,
+            model_fallback_from=binding.info.model_fallback_from,
+            error=err,
+            executed=False,
+            deadline_reached=True,
+        )
+    if not expired and binding.pending_request is not None:
         err = SnowError(
             "model_recovery_pending",
             binding.pending_request.recovery.reason + ".",
@@ -178,10 +249,11 @@ def _evaluate_turn_completion(
             error=err,
             executed=False,
         )
-    if not inputs.inbox_paused and inputs.inbox.has_pending:
-        return None
-    if not inputs.notifications_paused and binding.has_background_work():
-        return None
+    if not expired:
+        if not inputs.inbox_paused and inputs.inbox.has_pending:
+            return None
+        if not inputs.notifications_paused and binding.has_background_work():
+            return None
     return RuntimeOutcome(
         ok=True,
         session_id=binding.session_id,
@@ -190,7 +262,8 @@ def _evaluate_turn_completion(
         files=tuple(task.files),
         usage=usage,
         model_fallback_from=binding.info.model_fallback_from,
+        deadline_reached=expired,
     )
 
 
-__all__ = ["evaluate_completion"]
+__all__ = ["wait_for_completion"]

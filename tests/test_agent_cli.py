@@ -11,20 +11,25 @@ log-capture pattern from ``tests/test_no_secret_leak.py``.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
 import os
 import shlex
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from snow_agent.cli.app import run_cli
-from snow_agent.core import agent_loop
+from snow_agent.core import agent_loop, agent_shell
 from snow_agent.core.agent_loop import TurnCancelled, TurnFailed, TurnFinished
+from snow_agent.core.agent_runtime import AgentRuntime
 from snow_agent.core.agent_runtime.session import assembly as session_assembly
+from snow_agent.core.agent_session_store import SessionStore
+from snow_agent.core.agent_shell import RunBashLimits
 from snow_agent.core.agent_tools import FileChange
 from snow_agent.core.model_adapter import AssistantDone, StreamDone
 from snow_agent.core.model_adapter import TextDelta as AdapterTextDelta
@@ -415,6 +420,118 @@ def test_run_timeout_reports_wait_then_delivers_result_to_model(
     assert "Background time limit of 6s reached" in notice and "background_timeout" in notice
     with pytest.raises(ProcessLookupError):
         os.kill(int((workspace / "slow.pid").read_text()), 0)
+
+
+@pytest.fixture
+def harbor_run(models_yaml, workspace, monkeypatch, capsys):
+    # Scale 600s/900s down to 2s/3s. Cut off a little earlier for CLI cleanup.
+    monkeypatch.setattr(RunBashLimits, "from_env", classmethod(lambda cls: cls(2, 10)))
+    monkeypatch.setattr(agent_shell, "BACKGROUND_HANDOFF_SECONDS", 0.1)
+    wait = AgentRuntime.wait_for_completion
+
+    async def wait_under_harbor(runtime):
+        return await asyncio.wait_for(wait(runtime), timeout=3)
+
+    monkeypatch.setattr(AgentRuntime, "wait_for_completion", wait_under_harbor)
+
+    def run(steps):
+        from test_agent_runtime import _ScriptedAdapter
+
+        adapter = _ScriptedAdapter(steps)
+        monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: adapter)
+        started = time.monotonic()
+        code, result = json_out(
+            capsys, "agent", "run", "--config", str(models_yaml), "--cwd", str(workspace),
+            "--timeout", "2.4s", "--json", "run a task",
+        )
+        assert time.monotonic() - started < 3
+        return code, result, adapter.requests
+
+    return run
+
+
+def test_run_deadline_stops_late_background_command(harbor_run, workspace, log_capture):
+    from test_agent_runtime import _reply, _tool_call
+
+    async def late_command(_history, _tools):
+        await asyncio.sleep(0.6)
+        return _tool_call("late", "Bash", {
+            "command": "echo $$ > late.pid; exec sleep 30", "timeout": 1,
+        })
+
+    code, result, requests = harbor_run([late_command, _reply("initial answer")])
+
+    assert code == 0 and result["ok"] and result["deadline_reached"]
+    assert result["reply"] == "initial answer"
+    assert result["files"] == [{"path": "late.pid", "change": "created"}]
+    assert len(requests) == 2
+    events = log_capture.text()
+    assert '"background_ids": ["bg-1"]' in events.split("agent_run_deadline ", 1)[1]
+    assert 'agent_bg_finished {"command_id": "bg-1", "status": "stopped"' in events
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((workspace / "late.pid").read_text()), 0)
+
+
+def test_run_deadline_spans_background_continuations(harbor_run):
+    from test_agent_runtime import _reply, _tool_call, _user_texts
+
+    cancelled = False
+
+    async def stalled_continuation(_history, _tools):
+        nonlocal cancelled
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled = True
+
+    steps = []
+    for index in range(3):
+        steps.extend([
+            _tool_call(f"job-{index}", "Bash", {
+                "command": f"sleep 0.6; echo finished-{index}", "background": True,
+            }),
+            _reply(f"saved reply {index}"),
+        ])
+    code, result, requests = harbor_run([*steps, stalled_continuation])
+
+    assert code == 0 and result["ok"] and result["deadline_reached"]
+    assert result["reply"] == "saved reply 2"
+    assert cancelled
+    assert len(requests) == 7
+    for index, request in enumerate(requests[2::2]):
+        assert f"finished-{index}" in _user_texts(request["history"])[-1]
+    stored = SessionStore().load_session(result["session_id"], include_turns=True)
+    assert [turn.messages[-1].parts[0].text for turn in stored.turns] == [
+        f"saved reply {index}" for index in range(3)
+    ]
+
+
+def test_run_deadline_allows_normal_long_background_delivery(harbor_run):
+    from test_agent_runtime import _reply, _tool_call, _user_texts
+
+    code, result, requests = harbor_run([
+        _tool_call("tests", "Bash", {
+            "command": "sleep 1.4; echo suite-passed", "background": True,
+        }),
+        _reply("waiting for test results"),
+        _reply("tests passed"),
+    ])
+
+    assert code == 0 and result["ok"] and result["reply"] == "tests passed"
+    assert "deadline_reached" not in result
+    assert len(requests) == 3
+    assert "suite-passed" in _user_texts(requests[-1]["history"])[-1]
+
+
+def test_run_deadline_before_first_commit_returns_error(harbor_run):
+    async def stalled_request(_history, _tools):
+        await asyncio.Event().wait()
+
+    code, result, requests = harbor_run([stalled_request])
+
+    assert code == 1 and not result["ok"]
+    assert result["error"]["code"] == "agent_run_timeout"
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize("stderr_tty,stdout_tty,expected", [

@@ -459,7 +459,7 @@ AGENT_RUN = _leaf(
         "snow-agent agent run [PROMPT] [--goal [--check CMD]...]"
         " [--config PATH] [--model ID] [--reasoning LEVEL] [--cwd PATH]"
         " [--worktree NAME [--worktree-base REF]] [--continue | --session ID]"
-        " [--steer-socket PATH]"
+        " [--steer-socket PATH] [--timeout DURATION]"
     ),
     details=(
         "Pass one quoted prompt or redirect UTF-8 text on stdin. An explicit"
@@ -486,6 +486,10 @@ AGENT_RUN = _leaf(
         " or use TaskStop to stop one command. BASH_DEFAULT_TIMEOUT_MS and"
         " BASH_MAX_TIMEOUT_MS can raise these limits. Completion and timeout results"
         " return to the model before run prints the final reply."
+        " --timeout is a wall-clock budget shared by the whole ordinary run,"
+        " including model recovery, background waits and continuation turns."
+        " At expiry, Snow starts cleanup and returns the latest committed reply"
+        " if available. Leave time for cleanup and output before an external deadline."
         " With --session ID or --continue alone, run"
         " resumes a pending model request while respecting its saved deadline."
         " Recovery waits are reported on stderr. --goal opens an iterative goal loop:"
@@ -540,6 +544,7 @@ AGENT_RUN = _leaf(
     ),
     options=(
         _value("--steer-socket", "PATH", "Local Unix socket for live instructions (0600)."),
+        _value("--timeout", "DURATION", "Wall-clock time to work before cleanup (ordinary run)."),
         _value(
             "--reasoning", "LEVEL",
             "Thinking level for this task or goal worker, from agent models reasoning_levels."
@@ -648,7 +653,8 @@ AGENT_RUN = _leaf(
         " cache_creation_input_tokens, reasoning_tokens, requests,"
         " provider_reported, context_tokens, context_window,"
         " context_percent, context_source, summary:{requests, token counts,"
-        " provider_reported}}} plus model_fallback_from"
+        " provider_reported}}} plus deadline_reached:true when --timeout"
+        " ends the run with a committed reply, model_fallback_from"
         " when the saved session's model is no longer configured, and"
         " worktree:{name, path, branch, origin_repo_root, base_commit, dirty,"
         " ahead_commits} when running in a managed worktree; goal runs"
@@ -663,6 +669,8 @@ AGENT_RUN = _leaf(
     ),
     errors=(
         ("invalid_task_input", "The task text is empty or unreadable."),
+        ("invalid_duration", "Use a positive finite duration for --timeout."),
+        ("agent_run_timeout", "The deadline expired before a reply was committed."),
         ("invalid_reasoning", "The requested reasoning level is unavailable for the model."),
         ("model_recovery_pending", "The session has a pending model request."),
         ("model_recovery_not_found", "The selected session has no pending model request."),

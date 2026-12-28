@@ -188,6 +188,11 @@ class ActivityState:
     stopping: bool = False
     closing: bool = False
     closed: bool = False
+    run_deadline: float | None = None
+
+    @property
+    def deadline_reached(self) -> bool:
+        return self.run_deadline is not None and time.monotonic() >= self.run_deadline
 
     @property
     def turn_running(self) -> bool:
@@ -322,6 +327,7 @@ class TaskAccumulator:
     error: SnowError | None = None
     persist_error: SnowError | None = None
     wait_cancelled: bool = False
+    committed: bool = False
 
     def reset(self, mode: Literal["turn", "goal"], goal: GoalState) -> None:
         self.mode = mode
@@ -330,12 +336,14 @@ class TaskAccumulator:
         self.error = None
         self.persist_error = None
         self.wait_cancelled = False
+        self.committed = False
         goal.last_runner = None
 
     def record(self, result: TurnExecutionResult) -> None:
         merge_file_entries(self.files, result.files)
         if result.outcome == "finished":
             self.reply = result.reply
+            self.committed |= result.committed
             if result.persist_error is not None:
                 self.persist_error = result.persist_error
         else:

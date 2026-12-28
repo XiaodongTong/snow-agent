@@ -116,6 +116,7 @@ class TurnLoop:
             self.activity.closed
             or self.activity.closing
             or self.activity.phase != "idle"
+            or self.activity.deadline_reached
             or self.activity.active_run is not None
         ):
             self.emit_state()
@@ -217,6 +218,8 @@ class TurnLoop:
             tools.workspace.set_run_limits(RunBashLimits.from_env())
             tools.run_commands = ()
         try:
+            if self.activity.deadline_reached:
+                return
             async for event, pause_on_error in stream_single_turn(
                 session=self.binding.session,
                 entry=self.binding.entry,
