@@ -129,6 +129,12 @@ _BUDGET_MARK = "\n[... output truncated to fit the result budget ...]\n"
 #: it off; long enough for a command that fails at once to report its exit.
 BACKGROUND_HANDOFF_SECONDS = 1
 
+_OUTPUT_HELP = (
+    " Returns stdout and stderr. Foreground results omit exit code 0 and show"
+    " nonzero codes as 'Exit code: N' (negative for signals). A background handoff"
+    " has no final exit code yet. Large outputs keep the head and tail."
+)
+
 _PROCESS_GROUP_HELP = (
     " When the shell exits, remaining children in its process group are terminated,"
     " even with nohup or &. For managed background work, run the program directly"
@@ -145,10 +151,9 @@ BASH_SCHEMA: dict[str, Any] = {
     "description": (
         ("Run a non-interactive PowerShell command with inherited" if pp.WINDOWS else
          "Run a non-interactive shell command (/bin/bash -c or sh) with inherited")
-        +
-        " environment and closed stdin. Returns stdout, stderr and exit code"
-        " (negative for signals). Large outputs keep the head and tail."
-        " Commands still running at timeout continue in the background."
+        + " environment and closed stdin."
+        + _OUTPUT_HELP
+        + " Commands still running at timeout continue in the background."
         " Snow automatically notifies you of the final result without polling."
         " The 24-hour runtime limit includes foreground and background time."
         + _PROCESS_GROUP_HELP
@@ -223,9 +228,9 @@ class RunBashLimits:
     def schema(self) -> dict[str, Any]:
         schema = copy.deepcopy(BASH_SCHEMA)
         schema["description"] = (
-            "Run a non-interactive shell command with closed stdin. Returns stdout,"
-            " stderr and exit code. Large outputs keep the head and tail. Commands"
-            " still running after the foreground wait continue in the background."
+            "Run a non-interactive shell command with closed stdin."
+            + _OUTPUT_HELP
+            + " Commands still running after the foreground wait continue in the background."
             " Snow waits for results automatically. Use TaskStop for unneeded commands."
             + _PROCESS_GROUP_HELP
         )

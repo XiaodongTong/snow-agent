@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from snow_agent.core.agent_shell import BASH_SCHEMA, RunBashLimits
 from snow_agent.core.agent_tool_text import (
     MAX_TOOL_TEXT_BYTES,
     TEXT_TOOLS,
@@ -175,6 +176,12 @@ def test_write_and_edit() -> None:
 
 
 def test_bash() -> None:
+    for schema in (BASH_SCHEMA, RunBashLimits.from_env().schema()):
+        description = schema["description"]
+        assert "Foreground results omit exit code 0" in description
+        assert "nonzero codes as 'Exit code: N'" in description
+        assert "background handoff has no final exit code yet" in description
+
     done = {"exit_code": 0, "stdout": "out\n", "stderr": "", "timed_out": False, "truncated": False}
     assert text("Bash", done) == "out\n"
     assert text("Bash", {**done, "stdout": "", "stderr": "err\n"}) == "[stderr]\nerr\n"
