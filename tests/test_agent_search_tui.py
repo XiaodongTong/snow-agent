@@ -348,28 +348,32 @@ def test_a_failed_save_reports_the_error_without_the_key(tmp_path: Path) -> None
     asyncio.run(scenario())
 
 
-def test_connect_is_the_single_provider_command_in_the_menu_and_help(tmp_path: Path) -> None:
+@pytest.mark.parametrize("command", ["/connect", "/provider"])
+def test_provider_commands_complete_and_open_the_llm_tab(tmp_path: Path, command: str) -> None:
     app, _tools = make_app(tmp_path, {})
 
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            app._input.text = "/conn"
+            app._input.text = command[:5]
             await pilot.pause()
             assert app._input.menu_open
             menu_text = str(app.query_one("#command-menu", Static).content)
-            assert "/connect" in menu_text and "LLM and Web Search" in menu_text
+            assert command in menu_text and "LLM and Web Search" in menu_text
             await pilot.press("tab")
             await pilot.pause()
-            assert app._input.text == "/connect"
+            assert app._input.text == command
 
-            await pilot.press("ctrl+u")  # clear the draft
+            await pilot.press("enter")
+            await wait_until(lambda: bool(screen_query(app, "#provider-list")), pilot)
+            assert "[LLM]" in str(app.screen.query_one("#connect-tabs", Static).content)
+            await pilot.press("escape")
             await pilot.press("question_mark")
             await wait_until(lambda: bool(screen_query(app, "#help-screen")), pilot)
             help_text = "\n".join(
                 str(widget.content) for widget in screen_query(app, "#help-screen Static")
             )
-            assert "/connect" in help_text and "LLM and Web Search" in help_text
+            assert command in help_text and "LLM and Web Search" in help_text
             assert "/search" not in help_text
 
     asyncio.run(scenario())

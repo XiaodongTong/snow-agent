@@ -1322,8 +1322,8 @@ def test_connect_cancel_and_fetch_error_return_to_chat_without_changes(
 
 
 
-def test_connect_refused_while_turn_running_keeps_draft(tmp_path: Path) -> None:
-    """/connect during a running turn behaves like /model: note, draft kept."""
+@pytest.mark.parametrize("command", ["/connect", "/provider"])
+def test_connect_refused_while_turn_running_keeps_draft(tmp_path: Path, command: str) -> None:
     config_path, ws = _seed_config(tmp_path)
 
     async def lister(**kwargs: Any) -> list[Any]:
@@ -1340,13 +1340,13 @@ def test_connect_refused_while_turn_running_keeps_draft(tmp_path: Path) -> None:
             await pilot.press("enter")
             await wait_until(lambda: app.turn_running, pilot)
 
-            await type_text(pilot, "/connect")
+            await type_text(pilot, command)
             await pilot.press("enter")
             await wait_until(
                 lambda: "Finish or cancel the current turn" in transcript(app), pilot
             )
             assert len(app.screen_stack) == 1  # no wizard opened
-            assert app._input.text == "/connect"  # draft stays for editing
+            assert app._input.text == command  # draft stays for editing
 
             await pilot.press("ctrl+c")  # stop the turn before teardown
             await wait_until(lambda: not app.turn_running, pilot)
