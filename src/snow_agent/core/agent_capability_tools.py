@@ -59,7 +59,7 @@ from .agent_skills import (
     skill_invocation,
 )
 from .agent_subagent_roles import SubagentRoles, load_subagent_roles
-from .agent_tool_schemas import HISTORY_SCHEMAS, task_stop_schema
+from .agent_tool_schemas import HISTORY_SCHEMAS, TASK_STOP_SCHEMA
 from .agent_tools import FileChange, HistoryLines, WorkspaceTools
 from .agent_web_tools import WebTools
 from .agent_worktree import (
@@ -274,10 +274,10 @@ class AgentTools:
         if self._can_enter_worktree():
             schemas.append(ENTER_WORKTREE_SCHEMA)
         if self.allows("TaskStop"):
-            ids = [cmd.command_id for cmd in self.background.running_commands()]
-            self.run_commands = tuple(ids)
-            if ids:
-                schemas.append(task_stop_schema(ids))
+            # Keep the eligible IDs local to this request. A later call in
+            # the same batch cannot guess the ID of a newly started command.
+            self.run_commands = tuple(cmd.command_id for cmd in self.background.running_commands())
+            schemas.append(TASK_STOP_SCHEMA)
         return schemas
 
     def _worker_tool_names(self) -> frozenset[str]:
@@ -375,10 +375,10 @@ class AgentTools:
             return _error("invalid_params", "Specify one background task_id.")
         task_id = params["task_id"]
         if not self.run_commands or task_id not in self.run_commands:
-            return _error("not_found", "Unknown background task ID.")
+            return _error("not_found", "No running background task with this ID in the request.")
         info = self.background.stop_for_model(task_id)
         if info is None:
-            return _error("not_found", "Unknown background task ID.")
+            return _error("not_found", "This background task has ended or is already stopping.")
         log_event("agent_bg_stop", command_id=task_id, pid=info.pid, status=info.status)
         return {"ok": True, "data": {"task_id": task_id, "status": info.status}}
 

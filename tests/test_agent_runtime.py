@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +76,7 @@ from snow_agent.core.model_adapter import (
 from snow_agent.core.model_adapter import (
     ToolCall as AdapterToolCall,
 )
+from snow_agent.core.model_anthropic import AnthropicModelAdapter, _anthropic_tools
 from snow_agent.core.model_limits import LimitSignal
 from snow_agent.core.model_messages import TextPart, ToolCallPart
 from snow_agent.core.model_transport import ModelLimitError
@@ -432,6 +434,7 @@ def test_shared_tool_assembly_and_permissions_without_tui(tmp_path: Path) -> Non
         assert [s["name"] for s in tools_oneshot.schemas(history=True)] == [
             s["name"] for s in tools_interactive.schemas(history=True)
         ]
+        assert not tools_interactive.allows("TaskStop")
         assert tools_oneshot.execute("Read", {"file_path": "a.txt"}) == (
             tools_interactive.execute("Read", {"file_path": "a.txt"})
         )
@@ -829,6 +832,70 @@ def test_teardown_arrival_order_queue_a_bg_b_queue_c_with_barrier(
 # ---- Scenario 5: Background Bash & Subagent delivery + pre/post-claim rollback ----
 
 
+def test_oneshot_background_commands_preserve_request_prefix(tmp_path, monkeypatch):
+    cfg, _ = _write_models_yaml(tmp_path)
+    encoder = AnthropicModelAdapter(_make_entry(tmp_path))
+    prefixes = []
+    start = {"command": "sleep 3600", "background": True}
+
+    def step(*calls):
+        def respond(history, tools):
+            # A tools-first prefix cache can reuse every prior serialized block.
+            system = [p.text for m in history if m.role == "system" for p in m.parts]
+            blocks = [_anthropic_tools(tools), system, *encoder.encode_history(history)]
+            prefixes.append([json.dumps(block) for block in blocks])
+            if not calls:
+                return _reply("done")
+            parts = tuple(ToolCallPart(*c, json.dumps(c[2])) for c in calls)
+            return [
+                *(AdapterToolCall(*c) for c in calls),
+                AssistantDone(NeutralMessage("assistant", parts)),
+                StreamDone(),
+            ]
+        return respond
+
+    # Running at each request: none, bg-1, bg-2, none.
+    adapter = _ScriptedAdapter([
+        step(("first", "Bash", start)),
+        step(
+            ("stop-first", "TaskStop", {"task_id": "bg-1"}),
+            ("repeat", "TaskStop", {"task_id": "bg-1"}),
+            ("second", "Bash", start),
+            ("guess", "TaskStop", {"task_id": "bg-2"}),
+        ),
+        step(("stop-second", "TaskStop", {"task_id": "bg-2"})),
+        step(),
+    ])
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: adapter)
+
+    async def run():
+        rt = AgentRuntime.open(RuntimeSpec(config_path=cfg, cwd=tmp_path))
+        try:
+            rt.submit("replace the background service")
+            assert (await rt.wait_for_completion()).ok
+            assert not rt.has_background_work
+        finally:
+            await rt.close()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=15))
+    assert len(prefixes) == 4
+    for previous, current in pairwise(prefixes):
+        assert len(current) > len(previous) and current[:len(previous)] == previous
+    history = adapter.requests[-1]["history"]
+    assert _tool_pairs(history) == [
+        ("Bash", "first", True),
+        ("TaskStop", "stop-first", True),
+        ("TaskStop", "repeat", False),
+        ("Bash", "second", True),
+        ("TaskStop", "guess", False),
+        ("TaskStop", "stop-second", True),
+    ]
+    assert [t.splitlines()[0] for t in _user_texts(history) if t.startswith("[Background")] == [
+        "[Background Bash Completed: bg-1]",
+        "[Background Bash Completed: bg-2]",
+    ]
+
+
 def test_oneshot_stops_only_unneeded_bash_and_waits_for_long_test(tmp_path, monkeypatch):
     cfg, _ = _write_models_yaml(tmp_path)
     release = tmp_path / "release"
@@ -860,8 +927,7 @@ def test_oneshot_stops_only_unneeded_bash_and_waits_for_long_test(tmp_path, monk
             rt.submit("run tests and stop temporary service")
             waiter = asyncio.create_task(rt.wait_for_completion())
             await _wait_idle(rt, lambda: not rt.turn_running)
-            assert "TaskStop" not in adapter.requests[0]["tool_names"]
-            assert "TaskStop" in adapter.requests[2]["tool_names"]
+            assert all("TaskStop" in request["tool_names"] for request in adapter.requests)
             stopped = rt.get_background_command("bg-1")
             assert stopped.status == "stopped" and not stopped.terminated_by_user
             with pytest.raises(ProcessLookupError):
@@ -875,7 +941,7 @@ def test_oneshot_stops_only_unneeded_bash_and_waits_for_long_test(tmp_path, monk
             assert not rt.has_background_work
             assert len(adapter.requests) == 5
             latest = adapter.requests[-1]
-            assert "TaskStop" not in latest["tool_names"]
+            assert "TaskStop" in latest["tool_names"]
             assert _tool_pairs(latest["history"])[-1] == ("TaskStop", "end", True)
             assert "suite-passed" in _user_texts(latest["history"])[-1]
         finally:

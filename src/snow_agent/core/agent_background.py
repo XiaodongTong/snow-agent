@@ -729,11 +729,9 @@ class BackgroundCommandManager:
         with self._lock:
             entry = self._running.get(command_id)
             if entry is None:
-                if reason == "model":
-                    return next((c for c in self._finished if c.command_id == command_id), None)
                 return None
             if reason == "model" and (entry.terminate_reason or entry.proc.poll() is not None):
-                return entry.snapshot_live(include_output=False)
+                return None
             entry.terminate_reason = reason
             entry.suppress_notification = reason == "shutdown"
         _kill_process_group(entry.proc)

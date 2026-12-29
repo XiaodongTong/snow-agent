@@ -378,7 +378,9 @@ def test_agent_run_json_exits_with_committed_reply_and_stops_leftover_bash(
         request = endpoint.chat_requests[1]
         assert "Use TaskStop" in request["messages"][-1]["content"]
         schema, = [t["function"] for t in request["tools"] if t["function"]["name"] == "TaskStop"]
-        assert schema["parameters"]["properties"]["task_id"]["enum"] == ["bg-1"]
+        task_id = schema["parameters"]["properties"]["task_id"]
+        assert task_id["type"] == "string" and "enum" not in task_id
+        assert all(r["tools"] == request["tools"] for r in endpoint.chat_requests)
         event = result.stderr.split("agent_bg_stop ", 1)[1].splitlines()[0]
         pid, child_pid = _wait_pid_files(workspace)
         assert json.loads(event) == {
