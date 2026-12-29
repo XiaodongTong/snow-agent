@@ -247,9 +247,10 @@ def _read_window(params: dict[str, Any], notes: list[str]) -> None:
 
 
 def _bash_timeout(params: dict[str, Any], notes: list[str]) -> None:
-    """Read a timeout given in milliseconds under either name."""
+    """Cap modest overruns in seconds and accept millisecond-style timeouts."""
     millis = params.pop("timeout_ms", None)
-    if _is_number(millis) and "timeout" not in params:
+    from_millis = _is_number(millis) and "timeout" not in params
+    if from_millis:
         params["timeout"] = max(1, round(millis / 1000))
         notes.append(_changed("timeout", {"timeout_ms": millis}, params["timeout"]))
     timeout = params.get("timeout")
@@ -258,8 +259,15 @@ def _bash_timeout(params: dict[str, Any], notes: list[str]) -> None:
         and not isinstance(timeout, bool)
         and timeout > MAX_BASH_TIMEOUT_SECONDS
     ):
-        # No valid value in seconds exceeds the maximum, so this is a value in
-        # milliseconds (other agents name the same parameter in that unit).
+        # Only infer milliseconds for waits of at least 10,000 ms. A request
+        # for e.g. 900 seconds should still get the full foreground wait.
+        if not from_millis and timeout < 10_000:
+            params["timeout"] = MAX_BASH_TIMEOUT_SECONDS
+            notes.append(
+                f"Parameter 'timeout' of {timeout} seconds exceeded the foreground"
+                f" limit and was capped at {MAX_BASH_TIMEOUT_SECONDS} seconds."
+            )
+            return
         params["timeout"] = max(1, round(timeout / 1000))
         notes.append(
             f"Parameter 'timeout' is in seconds (at most {MAX_BASH_TIMEOUT_SECONDS});"

@@ -280,16 +280,24 @@ def test_read_inclusive_end_line_becomes_a_count() -> None:
 # ---- Bash timeout units --------------------------------------------------------------
 
 
-def test_bash_timeout_units() -> None:
-    """Other agents name the same parameter in milliseconds. No value in
-    seconds is above the maximum, so a larger one is read as milliseconds."""
-    over = MAX_BASH_TIMEOUT_SECONDS + 1
+@pytest.mark.parametrize("over", [MAX_BASH_TIMEOUT_SECONDS + 1, 900, 9999])
+def test_bash_timeout_caps_excess_seconds(over: int) -> None:
     params, notes = canonical_arguments("Bash", {"command": "ls", "timeout": over})
-    assert params == {"command": "ls", "timeout": 1}
+    assert params == {"command": "ls", "timeout": MAX_BASH_TIMEOUT_SECONDS}
     assert notes == (
-        f"Parameter 'timeout' is in seconds (at most {MAX_BASH_TIMEOUT_SECONDS});"
-        f" {over} was read as milliseconds and applied as 1.",
+        f"Parameter 'timeout' of {over} seconds exceeded the foreground"
+        f" limit and was capped at {MAX_BASH_TIMEOUT_SECONDS} seconds.",
     )
+
+
+def test_bash_timeout_units() -> None:
+    for millis, seconds in [(10_000, 10), (120_000, 120)]:
+        params, notes = canonical_arguments("Bash", {"command": "ls", "timeout": millis})
+        assert params == {"command": "ls", "timeout": seconds}
+        assert notes == (
+            f"Parameter 'timeout' is in seconds (at most {MAX_BASH_TIMEOUT_SECONDS});"
+            f" {millis} was read as milliseconds and applied as {seconds}.",
+        )
     # a value inside the range is seconds, and ``timeout`` sent too wins
     params, notes = canonical_arguments(
         "Bash", {"command": "ls", "timeout": 600, "timeout_ms": 5000}

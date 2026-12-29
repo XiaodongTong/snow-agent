@@ -321,6 +321,13 @@ def test_bash_timeout_given_in_milliseconds(workspace: Path) -> None:
     read in that unit and the result says so."""
     tools = make_tools(workspace)
     try:
+        over = MAX_BASH_TIMEOUT_SECONDS + 1
+        result = tools.execute("Bash", {"command": "echo hi", "timeout": over})
+        assert ok(result)["stdout"] == "hi\n"
+        assert f"{over} seconds" in result["note"] and "capped at 600 seconds" in result["note"]
+        result = tools.execute("Bash", {"command": "echo hi", "timeout": over * 1000})
+        assert result["error"]["code"] == "invalid_params"
+
         started = time.monotonic()
         result = tools.execute("Bash", {"command": "sleep 4; echo late", "timeout_ms": 1000})
         assert time.monotonic() - started < 3
@@ -330,12 +337,19 @@ def test_bash_timeout_given_in_milliseconds(workspace: Path) -> None:
         )
     finally:
         tools.close()
-    result = tools.execute("Bash", {"command": "echo hi", "timeout": MAX_BASH_TIMEOUT_SECONDS + 1})
-    assert ok(result)["stdout"] == "hi\n"
-    assert result["note"] == (
-        f"Parameter 'timeout' is in seconds (at most {MAX_BASH_TIMEOUT_SECONDS});"
-        f" {MAX_BASH_TIMEOUT_SECONDS + 1} was read as milliseconds and applied as 1."
-    )
+
+
+def test_bash_excess_seconds_keep_command_in_foreground(workspace: Path) -> None:
+    tools = make_tools(workspace)
+    tools.set_run_limits(RunBashLimits.from_env())
+    try:
+        result = tools.execute("Bash", {"command": "sleep 4; echo late", "timeout": 900})
+        data = ok(result)
+        assert data["exit_code"] == 0 and data["stdout"] == "late\n"
+        assert "backgrounded" not in data and tools.background.running_count == 0
+        assert "900 seconds" in result["note"] and "capped at 600 seconds" in result["note"]
+    finally:
+        tools.close()
 
 
 @pytest.mark.parametrize(
@@ -357,6 +371,8 @@ def test_run_background_limits_match_schema_and_validation(
     tools = make_tools(workspace)
     tools.set_run_limits(limits)
     schema = next(s for s in tools.schemas() if s["name"] == "Bash")
+    wait = schema["parameters"]["properties"]["timeout"]["description"]
+    assert "seconds" in wait and "range 1-600" in wait
     assert schema["parameters"]["properties"]["background_timeout"]["maximum"] == expected[1]
     assert "24-hour" not in str(schema)
     for invalid in (0, True, expected[1] + 1):

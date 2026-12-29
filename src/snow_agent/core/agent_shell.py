@@ -231,7 +231,8 @@ class RunBashLimits:
         )
         properties = schema["parameters"]["properties"]
         properties["timeout"]["description"] = (
-            f"Foreground wait in seconds (default {DEFAULT_BASH_TIMEOUT_SECONDS})."
+            f"Foreground wait in seconds (default {DEFAULT_BASH_TIMEOUT_SECONDS},"
+            f" range {MIN_BASH_TIMEOUT_SECONDS}-{MAX_BASH_TIMEOUT_SECONDS})."
             " Use background_timeout for long tests and builds."
         )
         properties["background_timeout"] = {
