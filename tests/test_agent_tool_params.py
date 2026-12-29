@@ -307,6 +307,10 @@ def test_bash_timeout_units() -> None:
     params, notes = canonical_arguments("Bash", {"command": "ls", "timeout_ms": 300})
     assert params == {"command": "ls", "timeout": 1}
     assert notes == ("Parameter 'timeout' was sent as {\"timeout_ms\": 300} and applied as 1.",)
+    for milliseconds, seconds in [(600000, 600), (601000, 601), (900000, 900)]:
+        params, notes = canonical_arguments("Bash", {"command": "ls", "timeout_ms": milliseconds})
+        assert params["timeout"] == seconds
+        assert len(notes) == 1
 
 
 # ---- input that is not a call --------------------------------------------------------

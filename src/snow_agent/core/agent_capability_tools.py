@@ -49,6 +49,7 @@ from .agent_plan import (
     parse_questions,
 )
 from .agent_project_instructions import ProjectInstructions
+from .agent_shell import fit_bash_notes
 from .agent_skills import (
     SUBAGENT_EXCLUDED_SKILLS,
     SkillCatalog,
@@ -364,6 +365,7 @@ class AgentTools:
                 " Otherwise end your turn when ready and Snow will wait for the result."
             )
             result["note"] = " ".join(filter(None, (result.get("note"), hint)))
+            fit_bash_notes(result)
         return result
 
     def _stop_task(self, params: dict) -> dict:

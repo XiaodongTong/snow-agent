@@ -327,6 +327,9 @@ def test_bash_timeout_given_in_milliseconds(workspace: Path) -> None:
         assert f"{over} seconds" in result["note"] and "capped at 600 seconds" in result["note"]
         result = tools.execute("Bash", {"command": "echo hi", "timeout": over * 1000})
         assert result["error"]["code"] == "invalid_params"
+        result = tools.execute("Bash", {"command": "echo hi", "timeout_ms": 900000})
+        assert result["error"]["code"] == "invalid_params"
+        assert "timeout" in result["error"]["message"] and "600" in result["error"]["message"]
 
         started = time.monotonic()
         result = tools.execute("Bash", {"command": "sleep 4; echo late", "timeout_ms": 1000})
@@ -643,6 +646,43 @@ def test_fit_envelope_protects_exact_half_of_usable_budget() -> None:
     assert data["stdout"] == summary
     assert _BUDGET_MARK in data["stderr"]
     assert serialized_bytes({"ok": True, "data": data}) <= MAX_BASH_ENVELOPE_BYTES
+
+
+@pytest.mark.parametrize(
+    ("head", "tail"),
+    [
+        ("a" * MAX_BASH_HEAD_BYTES, "雪" * 40000),
+        ("雪" * (MAX_BASH_HEAD_BYTES // 3), "x" * 190000),
+        ("x" * MAX_BASH_HEAD_BYTES, "\x00" * 90000),
+        ("x" * (MAX_BASH_HEAD_BYTES - 2) + "EN", "D"),
+    ],
+)
+def test_bash_clipping_preserves_mixed_width_ends_and_short_spills(head: str, tail: str) -> None:
+    summary = "summary\n" * 3000
+    data: dict[str, Any] = {"exit_code": 1}
+    assert _fit_envelope(data, _StreamText(head, tail, 0), _StreamText(summary, "", 0))
+    start, end = data["stdout"].split(_BUDGET_MARK)
+    assert start.startswith(head[:20]) and end.endswith((head + tail)[-20:])
+    assert data["stderr"] == summary
+    assert serialized_bytes({"ok": True, "data": data}) <= MAX_BASH_ENVELOPE_BYTES
+
+
+def test_bash_budget_includes_corrections_and_handoff_guidance(workspace: Path) -> None:
+    command = _command("printf '%61320s' x", "[Console]::Write(' ' * 61319 + 'x')")
+    tools = make_tools(workspace)
+    result = tools.execute("Bash", {"command": command, "timeout": 900})
+    data = ok(result)
+    assert "capped at 600 seconds" in result["note"]
+    assert data["truncated"] and data["stdout"].endswith("x")
+    assert data["stdout"].count(_BUDGET_MARK) == 1
+    assert serialized_bytes(result) <= MAX_BASH_ENVELOPE_BYTES
+
+    result = tools.execute("Bash", {"command": command, "雪" * 2000: True})
+    result["note"] += " Use TaskStop with task_id bg-1."
+    agent_shell.fit_bash_notes(result)
+    assert "Ignored unexpected" in result["note"] and "TaskStop" in result["note"]
+    assert ok(result)["stdout"].count(_BUDGET_MARK) == 1
+    assert serialized_bytes(result) <= MAX_BASH_ENVELOPE_BYTES
 
 
 def test_bash_both_streams_flood_without_deadlock(workspace: Path) -> None:

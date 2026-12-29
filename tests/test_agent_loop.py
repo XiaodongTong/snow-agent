@@ -2199,6 +2199,30 @@ def test_third_limit_stops_even_with_text_and_complete_tool_calls(tmp_path, monk
     assert not session.conversation_history and "partial" not in repr(failed)
 
 
+@pytest.mark.parametrize("after_tool", [False, True])
+def test_empty_limit_recovers_without_a_saved_response_marker(tmp_path, monkeypatch, after_tool):
+    script = []
+    if after_tool:
+        call = AdapterToolCall("one", "Glob", {"pattern": "*.md"})
+        script.append([*_tool_request(call), StreamDone(stop_reason="tool_calls")])
+    thought = NeutralMessage("assistant", (ThinkingPart("private"),))
+    script.extend([
+        [AssistantDone(thought), StreamDone(stop_reason="max_tokens")],
+        _limited("budget"), _final("answer"),
+    ])
+    session, fake, _ = _make_session(tmp_path, monkeypatch, script)
+    saved = []
+    paused = _collect_visible(session.run_turn("task", "k", save_recovery=saved.append))
+    assert paused[-1].code == "model_quota_exhausted"
+    payload = json.loads(agent_recovery.encode_pending(saved[-1]))
+    del payload["empty_limited_response"]
+    pending = agent_recovery.decode_pending(json.dumps(payload))
+    events = _collect_visible(session.run_turn("task", "k", pending=pending))
+    assert events[-1].reply == "answer"
+    assert fake.requests[-1]["history"] == fake.requests[-2]["history"]
+    _assert_empty_response_prompt(fake.requests[-1]["history"][-1]["content"])
+
+
 def test_empty_limit_after_partial_answer_survives_quota_recovery(tmp_path, monkeypatch):
     thought = NeutralMessage("assistant", (ThinkingPart("private"),))
     session, fake, _ = _make_session(tmp_path, monkeypatch, [

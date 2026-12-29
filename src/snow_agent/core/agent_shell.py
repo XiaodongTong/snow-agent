@@ -48,9 +48,9 @@ that a timed-out foreground wait performs.
 Truncation keeps the head and the true tail of each stream (the tail ring
 holds 3/4 of the stream buffer) and marks the skipped middle inline;
 envelope-budget clipping preserves streams within half the usable budget
-and shrinks the head and tail of larger streams proportionally. An output that stayed
-whole inside the head is halved before it is clipped, so its end survives
-the budget as it does for a longer output.
+and shares the remaining serialized bytes between larger streams' heads
+and tails. Contiguous output with little or no spill past the head buffer
+is split in half before clipping so its final lines survive.
 
 Caps (module constants):
 
@@ -391,35 +391,29 @@ def _drain(fd: int, buffer: _StreamBuffer, stop: threading.Event) -> None:
             os.close(fd)
 
 
-def _serialized_size(envelope: dict[str, Any]) -> int:
-    """Envelope size in bytes exactly as it will be shipped."""
-    return serialized_bytes(envelope)
+def _text_cost(text: str) -> int:
+    """JSON bytes contributed by text inside an already quoted string."""
+    return serialized_bytes(text) - 2
 
 
-def _shrink_segments(stream: _StreamText, cut_chars: int) -> None:
-    """Cut ``cut_chars`` from the head's end and the tail's start proportionally.
-
-    The head keeps the start of the output and the tail keeps its end; the
-    split between the two follows their serialized cost. Only non-empty
-    segments shrink, and ``clipped`` is set only when something was cut.
-    """
-    head_cost = max(serialized_bytes(stream.head), 1)
-    tail_cost = max(serialized_bytes(stream.tail), 1)
-    share = head_cost + tail_cost
-    head_cut = cut_chars * head_cost // share + 1
-    tail_cut = cut_chars * tail_cost // share + 1
-    if stream.head:
-        stream.head = stream.head[: max(len(stream.head) - head_cut, 0)]
-        stream.clipped = True
-    if stream.tail:
-        # Start at a complete line when nearby. Keep at least half the
-        # remaining tail even for very long or unterminated final lines.
-        if tail_cut < len(stream.tail) and stream.tail[tail_cut - 1] != "\n":
-            newline = stream.tail.find("\n", tail_cut, (tail_cut + len(stream.tail)) // 2)
-            if newline >= 0:
-                tail_cut = newline + 1
-        stream.tail = stream.tail[tail_cut:]
-        stream.clipped = True
+def _fit_segment(text: str, budget: int, *, tail: bool) -> str:
+    """Fit a prefix or suffix in serialized bytes, preferring whole tail lines."""
+    low, high = 0, min(len(text), budget)
+    while low < high:
+        count = (low + high + 1) // 2
+        if _text_cost(text[-count:] if tail else text[:count]) <= budget:
+            low = count
+        else:
+            high = count - 1
+    if not tail:
+        return text[:low]
+    start = len(text) - low
+    # Prefer a complete first line without losing the last line of output.
+    if start and text[start - 1] != "\n":
+        newline = text.find("\n", start, start + low // 2)
+        if newline >= 0:
+            start = newline + 1
+    return text[start:]
 
 
 def _halve_head(stream: _StreamText) -> None:
@@ -434,7 +428,9 @@ def _halve_head(stream: _StreamText) -> None:
         stream.head, stream.tail = stream.head[:half], stream.head[half:]
 
 
-def _fit_envelope(data: dict[str, Any], out: _StreamText, err: _StreamText) -> bool:
+def _fit_envelope(
+    data: dict[str, Any], out: _StreamText, err: _StreamText, *, note: str = ""
+) -> bool:
     """Shrink the head/tail segments until the envelope fits the budget.
 
     The budget applies to the serialized envelope, which is also how every
@@ -443,36 +439,75 @@ def _fit_envelope(data: dict[str, Any], out: _StreamText, err: _StreamText) -> b
     ``True`` means something was cut.
     """
     envelope = {"ok": True, "data": data}
+    if note:
+        envelope["note"] = note
     data["stdout"], data["stderr"] = out.text(), err.text()
-    if _serialized_size(envelope) <= MAX_BASH_ENVELOPE_BYTES:
+    size = serialized_bytes(envelope)
+    if size <= MAX_BASH_ENVELOPE_BYTES:
         return False
     limit = MAX_BASH_ENVELOPE_BYTES - _ENVELOPE_MARGIN
     streams = [stream for stream in (out, err) if serialized_bytes(stream.text()) > limit // 2]
     if not streams:  # Metadata alone exceeded the reserved margin.
         streams = [out, err]
+
+    # Account for metadata, protected output and markers before sharing the
+    # remaining bytes. A character can cost different amounts at either end.
+    costs = []
     for stream in streams:
-        _halve_head(stream)
-    for _round in range(64):
-        size = _serialized_size(envelope)
-        if size <= limit:
-            break
-        excess = size - limit
-        texts = [stream.text() for stream in streams]
-        share = sum(serialized_bytes(text) for text in texts)
-        for stream, text in zip(streams, texts, strict=True):
-            cut_chars = excess * len(text) // share + 1
-            _shrink_segments(stream, cut_chars)
-        # Write the shrunk text back so the next size measurement (and the
-        # shipped envelope) reflects the cut.
-        data["stdout"], data["stderr"] = out.text(), err.text()
-    else:  # pragma: no cover - empty streams are far below the budget
-        for stream in streams:
-            if stream.head or stream.tail:
-                stream.head = ""
-                stream.tail = ""
-                stream.clipped = True
+        if not stream.skipped and not stream.clipped:
+            size += _text_cost(_BUDGET_MARK)
+            # A short spill past the head buffer can split the final line.
+            if len(stream.tail) < len(stream.head):
+                stream.head, stream.tail = stream.text(), ""
+            _halve_head(stream)
+        costs.append((_text_cost(stream.head), _text_cost(stream.tail)))
+    total = sum(head + tail for head, tail in costs)
+    if not total:
+        return False
+    available = max(0, total - (size - limit))
+    for stream, (head, tail) in zip(streams, costs, strict=True):
+        stream.head = _fit_segment(stream.head, available * head // total, tail=False)
+        stream.tail = _fit_segment(stream.tail, available * tail // total, tail=True)
+        stream.clipped = True
     data["stdout"], data["stderr"] = out.text(), err.text()
-    return out.clipped or err.clipped
+    return True
+
+
+def _finish_output(
+    data: dict[str, Any], out: _StreamText, err: _StreamText, *, note: str = ""
+) -> None:
+    if _fit_envelope(data, out, err, note=note):
+        data["truncated"] = True
+        message = (
+            f"Output exceeded the {MAX_BASH_ENVELOPE_BYTES}-byte result-envelope budget"
+            " and was clipped."
+        )
+        data["note"] = " ".join(filter(None, (data.get("note"), message)))
+
+
+def fit_bash_notes(result: dict[str, Any]) -> None:
+    """Include parameter corrections and optional TaskStop guidance in the budget."""
+    excess = serialized_bytes(result) - MAX_BASH_ENVELOPE_BYTES
+    if excess <= 0 or not result["ok"]:
+        return
+    data, note = result["data"], result["note"]
+    # Unknown parameter names can be arbitrarily long. Keep both the initial
+    # correction and the final handoff hint, leaving room for the clipping notice.
+    cost = _text_cost(note)
+    room = max(_ENVELOPE_MARGIN - 128, cost - excess)
+    if cost > room:
+        marker = " ... "
+        tail_room = room * 2 // 3
+        prefix = _fit_segment(note, room - tail_room - len(marker), tail=False)
+        suffix = _fit_segment(note, tail_room, tail=True)
+        result["note"] = note = prefix + marker + suffix
+        if serialized_bytes(result) <= MAX_BASH_ENVELOPE_BYTES:
+            return
+    # Previously clipped streams already reserved the margin for these
+    # notes. Only intact streams can need their first cut here.
+    out = _StreamText(data["stdout"], "", 0)
+    err = _StreamText(data["stderr"], "", 0)
+    _finish_output(data, out, err, note=note)
 
 
 def _format_hard_cap(seconds: int) -> str:
@@ -900,16 +935,7 @@ class BashTool:
             "truncated": bool(out.skipped or err.skipped),
             "note": " ".join(notes),
         }
-        clipped = _fit_envelope(data, out, err)
-        if clipped:
-            data["truncated"] = True
-            notes.append(
-                "Output exceeded the"
-                f" {MAX_BASH_ENVELOPE_BYTES}-byte result-envelope budget and"
-                " was clipped."
-            )
-            data["note"] = " ".join(notes)
-            _fit_envelope(data, out, err)
+        _finish_output(data, out, err)
         return data
 
     def _wait_foreground(self, proc: subprocess.Popen[bytes], wait_seconds: float) -> bool:
@@ -1012,12 +1038,5 @@ class BashTool:
             )
         if notes:
             data["note"] = " ".join(notes)
-        if _fit_envelope(data, out, err):
-            data["truncated"] = True
-            notes.append(
-                "Output exceeded the"
-                f" {MAX_BASH_ENVELOPE_BYTES}-byte result-envelope budget and"
-                " was clipped."
-            )
-            data["note"] = " ".join(notes)
+        _finish_output(data, out, err)
         return data

@@ -227,12 +227,19 @@ def decode_pending(payload: str) -> PendingRequest:
         if not messages or data["mode"] not in {"auto", "plan"}:
             raise ValueError
         files = tuple(FileChange(**item) for item in data["files"])
+        continuation = ResponseContinuation(
+            **data.get("continuation", {}),
+            empty_response=data.get("empty_limited_response", False),
+        )
+        if continuation.needs_prompt and "empty_limited_response" not in data:
+            # Older pauses have no marker. A retained answer would have to
+            # follow the last tool result, possibly before a steer or notice.
+            last = next((m for m in reversed(messages) if m.role != "user"), None)
+            if last is None or last.role != "assistant" or not last.display_text().strip():
+                continuation = replace(continuation, empty_response=True)
         return PendingRequest(
             recovery, messages, files, data["user_text"], data["mode"], data["owner"],
-            ResponseContinuation(
-                **data.get("continuation", {}),
-                empty_response=data.get("empty_limited_response", False),
-            ),
+            continuation,
         )
     except (AttributeError, KeyError, TypeError, ValueError) as err:
         raise SnowError("session_corrupt", "The saved model request could not be read.") from err

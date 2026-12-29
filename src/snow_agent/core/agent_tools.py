@@ -72,7 +72,7 @@ from .agent_images import (
     read_png_bytes,
 )
 from .agent_project_instructions import note_access
-from .agent_shell import BashTool, RunBashLimits
+from .agent_shell import BashTool, RunBashLimits, fit_bash_notes
 from .agent_tool_cancel import tool_cancelled
 from .agent_tool_params import canonical_arguments
 from .agent_tool_results import TOOL_RESULT_PAGE_BYTES
@@ -564,6 +564,8 @@ class WorkspaceTools:
             notes.append(ignored_note)
         if notes:
             result["note"] = " ".join(notes)
+            if name == "Bash":
+                fit_bash_notes(result)
         return result
 
     def _run(self, name: str, args: dict) -> dict[str, Any]:
