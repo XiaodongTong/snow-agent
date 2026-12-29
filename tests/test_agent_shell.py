@@ -592,6 +592,43 @@ def test_fit_envelope_shrinks_to_budget_and_keeps_both_ends() -> None:
     assert out_small.text() == "hi\n"
 
 
+@pytest.mark.parametrize(("small", "large"), [("stdout", "stderr"), ("stderr", "stdout")])
+def test_bash_keeps_summary_when_other_stream_floods(
+    workspace: Path, small: str, large: str
+) -> None:
+    summary = "START\n" + "result line 001\n" * 120 + "END\n"
+    warning = "repeated warning 01\n"
+
+    def emit(stream: str, text: str, count: int) -> str:
+        redirect = " >&2" if stream == "stderr" else ""
+        writer = "Error" if stream == "stderr" else "Out"
+        return _command(
+            f"printf '{text}%.0s' {{1..{count}}}{redirect}",
+            f"[Console]::{writer}.Write('{text}' * {count})",
+        )
+
+    command = emit(small, summary, 1) + "; " + emit(large, warning, 10000)
+    result = make_tools(workspace).execute("Bash", {"command": command})
+    data = ok(result)
+    assert data["exit_code"] == 0 and data["truncated"] is True
+    assert data[small] == summary
+    head, tail = data[large].split(_BUDGET_MARK)
+    assert head.startswith(warning) and tail.startswith(warning) and tail.endswith(warning)
+    assert "result-envelope budget" in data["note"]
+    assert serialized_bytes(result) <= MAX_BASH_ENVELOPE_BYTES
+
+
+def test_fit_envelope_protects_exact_half_of_usable_budget() -> None:
+    half = (MAX_BASH_ENVELOPE_BYTES - agent_shell._ENVELOPE_MARGIN) // 2
+    summary = "雪" * ((half - 2) // 3) + "x" * ((half - 2) % 3)
+    assert serialized_bytes(summary) == half
+    data: dict[str, Any] = {"exit_code": 0}
+    assert _fit_envelope(data, _StreamText(summary, "", 0), _StreamText("w" * 60000, "", 0))
+    assert data["stdout"] == summary
+    assert _BUDGET_MARK in data["stderr"]
+    assert serialized_bytes({"ok": True, "data": data}) <= MAX_BASH_ENVELOPE_BYTES
+
+
 def test_bash_both_streams_flood_without_deadlock(workspace: Path) -> None:
     tools = make_tools(workspace)
     command = _command(

@@ -47,8 +47,8 @@ that a timed-out foreground wait performs.
 
 Truncation keeps the head and the true tail of each stream (the tail ring
 holds 3/4 of the stream buffer) and marks the skipped middle inline;
-envelope-budget clipping shrinks both segments proportionally, so failure
-summaries at the end of a long output stay visible. An output that stayed
+envelope-budget clipping preserves streams within half the usable budget
+and shrinks the head and tail of larger streams proportionally. An output that stayed
 whole inside the head is halved before it is clipped, so its end survives
 the budget as it does for a longer output.
 
@@ -406,7 +406,13 @@ def _shrink_segments(stream: _StreamText, cut_chars: int) -> None:
         stream.head = stream.head[: max(len(stream.head) - head_cut, 0)]
         stream.clipped = True
     if stream.tail:
-        stream.tail = stream.tail[min(tail_cut, len(stream.tail)) :]
+        # Start at a complete line when nearby. Keep at least half the
+        # remaining tail even for very long or unterminated final lines.
+        if tail_cut < len(stream.tail) and stream.tail[tail_cut - 1] != "\n":
+            newline = stream.tail.find("\n", tail_cut, (tail_cut + len(stream.tail)) // 2)
+            if newline >= 0:
+                tail_cut = newline + 1
+        stream.tail = stream.tail[tail_cut:]
         stream.clipped = True
 
 
@@ -426,18 +432,18 @@ def _fit_envelope(data: dict[str, Any], out: _StreamText, err: _StreamText) -> b
     """Shrink the head/tail segments until the envelope fits the budget.
 
     The budget applies to the serialized envelope, which is also how every
-    size limit counts a result. Each stream loses a proportional share of
-    its serialized size, cut from the head's end and the tail's start so
-    the marker line between the segments always survives. Every iteration
-    shrinks non-empty segments, so the loop terminates; ``True`` means
-    something was cut.
+    size limit counts a result. Protect a stream within half the usable
+    budget. If both exceed that share, shrink both proportionally.
+    ``True`` means something was cut.
     """
     envelope = {"ok": True, "data": data}
     data["stdout"], data["stderr"] = out.text(), err.text()
     if _serialized_size(envelope) <= MAX_BASH_ENVELOPE_BYTES:
         return False
     limit = MAX_BASH_ENVELOPE_BYTES - _ENVELOPE_MARGIN
-    streams = (out, err)
+    streams = [stream for stream in (out, err) if serialized_bytes(stream.text()) > limit // 2]
+    if not streams:  # Metadata alone exceeded the reserved margin.
+        streams = [out, err]
     for stream in streams:
         _halve_head(stream)
     for _round in range(64):
@@ -446,8 +452,7 @@ def _fit_envelope(data: dict[str, Any], out: _StreamText, err: _StreamText) -> b
             break
         excess = size - limit
         texts = [stream.text() for stream in streams]
-        costs = [max(serialized_bytes(text), 1) for text in texts]
-        share = costs[0] + costs[1]
+        share = sum(serialized_bytes(text) for text in texts)
         for stream, text in zip(streams, texts, strict=True):
             cut_chars = excess * len(text) // share + 1
             _shrink_segments(stream, cut_chars)
