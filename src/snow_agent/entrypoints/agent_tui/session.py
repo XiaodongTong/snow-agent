@@ -32,6 +32,7 @@ from ...core.agent_runtime import (
     INTERACTIVE_CAPABILITIES,
     AgentRuntime,
     BackgroundCompleted,
+    ForkTurnItem,
     GoalEventObserved,
     InteractionRequested,
     ModelSwitchResult,
@@ -477,6 +478,12 @@ class ChatSession:
         return self.runtime.request_switch_to_resumed(
             target_session_id, config=config, on_done=on_done
         )
+
+    def list_fork_turns(self) -> tuple[ForkTurnItem, ...]:
+        return self.runtime.list_fork_turns()
+
+    def fork_session(self, turn_no: int) -> str:
+        return self.runtime.fork_session(turn_no)
 
     def enter_worktree(
         self, name: str | None = None, *, base_ref: str | None = None

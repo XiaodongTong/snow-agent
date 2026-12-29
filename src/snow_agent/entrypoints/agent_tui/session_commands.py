@@ -1,4 +1,4 @@
-"""The saved-session commands: ``/sessions``, ``/resume``, ``/new``, ``/clear``, ``/compact``.
+"""Session commands: ``/sessions``, ``/resume``, ``/fork``, ``/new``, ``/clear``, ``/compact``.
 
 The chat binding owns connection changes. This module parses commands, opens
 pickers and triggers viewport resets and replay.
@@ -7,6 +7,7 @@ pickers and triggers viewport resets and replay.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 from ...core.agent_buddy_store import BuddyPreview
@@ -14,12 +15,34 @@ from ...core.agent_runtime import SessionInfo
 from ...core.agent_session_store import ReplayTurn
 from ...core.errors import SnowError
 from .background_ui import post_orphaned_bg_note
+from .fork_picker import ForkPickerScreen
 from .history_replay import build_history_blocks
 from .session_picker import (
     BuddyForkScreen,
     SessionPickerScreen,
 )
 from .transcript import TranscriptWriter
+
+
+@dataclass(frozen=True)
+class _ForkContext:
+    """Metadata carried across a ``/fork`` session switch for replay presentation."""
+
+    source_id: str
+    turn_no: int
+    total_turns: int
+
+    def divider(self, new_id: str, model_id: str) -> str:
+        return (
+            f"forked {new_id} from {self.source_id}"
+            f" · turns 1–{self.turn_no} of {self.total_turns} · {model_id}"
+        )
+
+    def note(self) -> str:
+        return (
+            f"Forked at turn #{self.turn_no}. Original session {self.source_id} kept on disk "
+            f"(/resume {self.source_id} to return). Workspace files on disk were not modified."
+        )
 
 
 class SessionCommands:
@@ -151,7 +174,102 @@ class SessionCommands:
                 app._writer.post_line(self.command_error_text(err, "/resume"), "error")
         app._writer.divider(f"Back to chat · {self.current_session_id()}")
 
-    def _on_resumed_switched(self, info: SessionInfo, *, previewed: bool = False) -> None:
+    def fork(self, argument: str) -> None:
+        """/fork [TURN]: branch the current session up to a chosen turn into a new chat."""
+        if self._fork_blocked():
+            return
+        arg = argument.strip()
+        self._app._input.set_draft("")
+        target_turn: int | None = None
+        if arg:
+            raw = arg[1:] if arg.startswith("#") and len(arg) > 1 else arg
+            try:
+                target_turn = int(raw)
+            except ValueError:
+                self._app._writer.post_line("Usage: /fork [TURN]", "error")
+                return
+        try:
+            turns = self._app._chat.list_fork_turns()
+        except SnowError as err:
+            if err.code == "session_unavailable":
+                self._app._writer.post_line("Saved sessions are not available here.", "note")
+                return
+            self._app._writer.post_line(self.command_error_text(err, "/fork"), "error")
+            return
+        if not turns:
+            self._app._writer.post_line("No completed turns to fork yet.", "note")
+            return
+        total_turns = len(turns)
+        if target_turn is not None:
+            if not (1 <= target_turn <= total_turns):
+                self._app._writer.post_line(
+                    f"Turn {target_turn} out of range (1–{total_turns}).", "error"
+                )
+                return
+            self._fork_to_turn(target_turn, total_turns=total_turns)
+            return
+        self._app.push_screen(
+            ForkPickerScreen(
+                turns,
+                self.current_session_id(),
+                self._app.cancel_exit_window,
+                running_bg_count=self._app._chat.background_running_count,
+            ),
+            lambda picked: self._fork_picked(picked, total_turns=total_turns),
+        )
+
+    def _fork_blocked(self) -> bool:
+        if self.switch_blocked("fork sessions"):
+            return True
+        chat = self._app._chat
+        if chat.hosted and (chat.turn_running or chat.pending_items):
+            self._app._writer.post_line(
+                "Stop the turn (ctrl+c) and recall pending messages (↑)"
+                " before you fork sessions.",
+                "note",
+            )
+            return True
+        return False
+
+    def _fork_picked(self, turn_no: int | None, *, total_turns: int) -> None:
+        self._app._input.focus()
+        if turn_no is None:
+            return
+        if not self._fork_blocked():
+            self._fork_to_turn(turn_no, total_turns=total_turns)
+
+    def _fork_to_turn(self, turn_no: int, *, total_turns: int) -> None:
+        source_id = self.current_session_id() or ""
+        try:
+            new_session_id = self._app._chat.fork_session(turn_no)
+            fork_context = _ForkContext(
+                source_id=source_id,
+                turn_no=turn_no,
+                total_turns=total_turns,
+            )
+            self._app._chat.request_switch_to_resumed(
+                new_session_id,
+                config=self.models_config(),
+                on_done=lambda info: self._on_resumed_switched(
+                    info, fork_context=fork_context
+                ),
+            )
+        except SnowError as err:
+            if err.code == "session_unavailable":
+                self._app._writer.post_line("Saved sessions are not available here.", "note")
+                return
+            if err.code in ("session_switch_blocked", "session_empty"):
+                self._app._writer.post_line(err.message, "note")
+                return
+            self._app._writer.post_line(self.command_error_text(err, "/fork"), "error")
+
+    def _on_resumed_switched(
+        self,
+        info: SessionInfo,
+        *,
+        previewed: bool = False,
+        fork_context: _ForkContext | None = None,
+    ) -> None:
         app = self._app
         app._turn_tail.clear_history()
         app._writer.tool_detail = False
@@ -167,17 +285,30 @@ class SessionCommands:
             app._writer.divider(f"Independent chat · {info.session_id} · {info.entry.id}")
             self._resume_notes(info)
             return
-        app._screen_reset.start(after=lambda: self._replay_session(info))
+        app._screen_reset.start(
+            after=lambda: self._replay_session(info, fork_context=fork_context)
+        )
 
-    def _replay_session(self, info: SessionInfo) -> None:
+    def _replay_session(
+        self, info: SessionInfo, *, fork_context: _ForkContext | None = None
+    ) -> None:
         self._app._writer.reset_screen()
+        session_id = info.session_id or ""
+        divider = (
+            fork_context.divider(session_id, info.entry.id)
+            if fork_context is not None
+            else None
+        )
         self.replay(
-            info.session_id or "",
+            session_id,
             info.turns,
             total_turns=info.total_turns,
             model_id=info.entry.id,
+            divider=divider,
         )
         self._resume_notes(info)
+        if fork_context is not None:
+            self._app._writer.post_line(fork_context.note(), "note")
 
     def _resume_notes(self, info: SessionInfo) -> None:
         self._app._chat.attach_loop()
@@ -187,12 +318,19 @@ class SessionCommands:
         self._app._chat.retry_model_request(automatic=True)
 
     def replay(
-        self, session_id: str, turns: Iterable[ReplayTurn], *, total_turns: int, model_id: str
+        self,
+        session_id: str,
+        turns: Iterable[ReplayTurn],
+        *,
+        total_turns: int,
+        model_id: str,
+        divider: str | None = None,
     ) -> None:
         """Append the saved transcript as committed terminal rows."""
         app = self._app
         writer = app._writer
         turn_list = tuple(turns)
+        header = divider or f"resumed {session_id} · {total_turns} turns · {model_id}"
         has_prior = bool(app._turn_tail.history_blocks)
         app._turn_tail.flush()
         holding = writer.visual_thinking
@@ -200,14 +338,18 @@ class SessionCommands:
         try:
             with app._turn_tail.pause_history_recording():
                 writer.replay_session(
-                    session_id, turn_list, total_turns=total_turns, model_id=model_id
+                    session_id,
+                    turn_list,
+                    total_turns=total_turns,
+                    model_id=model_id,
+                    divider=header,
                 )
         finally:
             writer.visual_thinking = holding
         app._turn_tail.append_history(
             build_history_blocks(
                 turn_list,
-                divider=f"resumed {session_id} · {total_turns} turns · {model_id}",
+                divider=header,
                 has_prior_output=has_prior,
                 width=writer.width,
                 palette=writer._palette,

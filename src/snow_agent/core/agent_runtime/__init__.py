@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..agent_session_fork import ForkTurnItem
 from .events import (
     BackgroundCompleted,
     GoalEventObserved,
@@ -41,6 +42,7 @@ __all__ = [
     "ActivityPhase",
     "AgentRuntime",
     "BackgroundCompleted",
+    "ForkTurnItem",
     "GoalEventObserved",
     "INTERACTIVE_CAPABILITIES",
     "InteractionRequested",

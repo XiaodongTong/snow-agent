@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from .. import agent_buddy_store
+from .. import agent_buddy_store, agent_session_fork
 from ..agent_background import BackgroundCommandInfo
 from ..agent_buddies import BuddyConfig
 from ..agent_buddy_context import BuddyHistoryView, BuddyTurn, buddy_history, main_references
@@ -523,6 +523,21 @@ class AgentRuntime:
         if store is None:
             raise SnowError("session_unavailable", "Buddy history is unavailable here.")
         return agent_buddy_store.fork_buddy(store, self.cwd, preview)
+
+    def list_fork_turns(self) -> tuple[agent_session_fork.ForkTurnItem, ...]:
+        return agent_session_fork.list_fork_turns_for(
+            self._state.binding.persistence, self.session_id
+        )
+
+    def fork_session(self, turn_no: int) -> str:
+        self.check_switch_allowed("fork sessions")
+        return agent_session_fork.fork_session_for(
+            self._state.binding.persistence,
+            self.session_id,
+            turn_no,
+            model_id=self.entry.id,
+            thinking=self.thinking,
+        )
 
     def _record_buddy_turn(
         self, buddy: BuddyConfig, turn: BuddyTurn, *, automatic: bool, question: str,

@@ -31,6 +31,7 @@ COMMANDS = frozenset(
     clear_goal enqueue_goal_steering recall_goal_steering retry_request cancel_request
     start_compaction background_commands running_background_commands get_background_command
     stop_background_command stop_all_background_commands enter_worktree exit_worktree
+    list_fork_turns fork_session
     stop stop_for_exit clear_outcome
 """.split()
 )
@@ -46,6 +47,7 @@ _RECORDS = {
         rt.SessionInfo,
         rt.ModelSwitchResult,
         rt.SubmitResult,
+        rt.ForkTurnItem,
         goal.GoalCriteria,
         goal.GoalBudget,
         goal.CheckOutcome,

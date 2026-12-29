@@ -127,6 +127,13 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "description": "browse or resume live and saved sessions (all: every workspace)",
     },
     {
+        "name": "/fork",
+        "action": "_command_fork",
+        "usage": "/fork [TURN]",
+        "completion": "/fork ",
+        "description": "branch this session up to a chosen turn into a new chat",
+    },
+    {
         "name": "/new",
         "action": "_command_new",
         "usage": "/new",

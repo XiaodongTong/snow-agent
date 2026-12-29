@@ -1100,6 +1100,9 @@ class AgentTuiApp(App[None]):
     def _command_resume(self, argument: str) -> None:
         self._session_commands.resume(argument)
 
+    def _command_fork(self, argument: str) -> None:
+        self._session_commands.fork(argument)
+
     def _command_compact(self, argument: str) -> None:
         self._session_commands.compact(argument)
 
