@@ -488,6 +488,18 @@ def test_write_create_and_overwrite_changes(workspace: Path) -> None:
     assert tools.changed_files()[-1] == FileChange("out_new.md", "created")
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file creation masks")
+@pytest.mark.parametrize(("mask", "mode"), [(0o022, 0o644), (0o027, 0o640), (0o077, 0o600)])
+def test_write_new_file_respects_umask(workspace: Path, mask: int, mode: int) -> None:
+    tools = make_tools(workspace)
+    previous = os.umask(mask)
+    try:
+        ok(tools.execute("Write", {"file_path": "new.sh", "content": "echo hi\n"}))
+    finally:
+        os.umask(previous)
+    assert stat_module.S_IMODE((workspace / "new.sh").stat().st_mode) == mode
+
+
 def test_write_overwrite_preserves_permissions(workspace: Path) -> None:
     target = workspace / "notes" / "a.md"
     target.chmod(0o640)

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import errno
 import os
+import secrets
 import stat
+import tempfile
 import time
 from pathlib import Path
 
@@ -30,6 +32,17 @@ def open_regular(path: Path | str, flags: int, mode: int = 0o600) -> int:
     if os.name == "nt" and is_symlink_or_junction(Path(path)):
         raise OSError(errno.ELOOP, "Unexpected reparse point", path)
     return os.open(path, open_binary_flags(flags, nofollow=True, nonblock=True), mode)
+
+
+def stage_workspace_write(directory: Path, *, creating: bool) -> tuple[int, Path]:
+    """Stage a new POSIX file with the directory's defaults and process umask."""
+    prefix = ".snow-write-"
+    if os.name == "nt" or not creating:
+        fd, name = tempfile.mkstemp(dir=directory, prefix=prefix)
+        return fd, Path(name)
+    path = directory / (prefix + secrets.token_hex(16))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    return fd, path
 
 
 def sync_directory(directory: Path) -> None:

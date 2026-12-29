@@ -51,7 +51,6 @@ import os
 import posixpath
 import re
 import stat
-import tempfile
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -1202,10 +1201,9 @@ class WorkspaceTools:
         temporary file is removed and the target stays untouched.
         """
         try:
-            fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".snow-write-")
+            fd, tmp_path = fs.stage_workspace_write(target.parent, creating=mode is None)
         except OSError as err:
             raise ToolFailure("io_error", f"Cannot stage a temporary file for {rel!r}.") from err
-        tmp_path = Path(tmp_name)
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(payload)
