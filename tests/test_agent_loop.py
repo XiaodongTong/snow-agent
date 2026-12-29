@@ -2015,6 +2015,13 @@ def _anthropic_empty(reason="max_tokens") -> list[bytes]:
     ]
 
 
+def _assert_empty_response_prompt(prompt: str) -> None:
+    assert "output limit before producing any answer text or tool call" in prompt
+    assert "reasoning is not in this context" in prompt
+    assert "next concrete step immediately with a tool call or a brief answer" in prompt
+    assert "Continue from where you stopped" not in prompt
+
+
 def test_anthropic_continue_after_tool_without_replaying_or_saving_empty_step(
     tmp_path, monkeypatch,
 ):
@@ -2052,7 +2059,8 @@ def test_anthropic_continue_after_tool_without_replaying_or_saving_empty_step(
     for req in fake.requests[2:]:
         result, prompt = json.loads(req.content)["messages"][-1]["content"]
         assert result["type"] == "tool_result" and result["tool_use_id"] == "toolu_1"
-        assert prompt["type"] == "text" and "output limit" in prompt["text"]
+        assert prompt["type"] == "text"
+        _assert_empty_response_prompt(prompt["text"])
 
 
 @pytest.mark.parametrize("reason", ["end_turn", "refusal", "https://private/key"])
@@ -2085,8 +2093,16 @@ def test_truncated_thinking_then_normal_tool_resets_continuations(tmp_path, monk
     assert isinstance(events[-1], TurnFinished) and events[-1].reply == "done"
     assert sum(isinstance(e, ToolCallFinished) for e in events) == 1
     assert len(fake.requests) == 6
+    assert events[-1].usage.session_requests == 6
+    for index in (1, 2, 4, 5):
+        history = fake.requests[index]["history"]
+        assert "private" not in repr(history)
+        assert history[-1]["role"] == "user"
+        _assert_empty_response_prompt(history[-1]["content"])
+        assert ("last continuation" in history[-1]["content"]) == (index in (2, 5))
     assert fake.requests[3]["history"][-1]["role"] == "tool"
     assert "private" not in repr(session.conversation_history)
+    assert "output limit" not in repr(session.conversation_history)
 
 
 def _cut_text(text):
@@ -2108,6 +2124,7 @@ def test_partial_answers_continue_in_context_and_join_without_internal_prompts(
         messages = fake.requests[index]["history"]
         assert messages[-2]["content"] == prefix
         assert messages[-1]["role"] == "user"
+        assert "Continue from where you stopped" in messages[-1]["content"]
         assert "smaller tasks" in messages[-1]["content"]
         assert ("last continuation" in messages[-1]["content"]) == (index == 2)
         assert sum("output limit" in (m["content"] or "") for m in messages) == 1
@@ -2133,6 +2150,26 @@ def test_third_limit_stops_even_with_text_and_complete_tool_calls(tmp_path, monk
     assert failed.files == (FileChange("one", "created"),)
     assert not (tmp_path / "two").exists()
     assert not session.conversation_history and "partial" not in repr(failed)
+
+
+def test_empty_limit_after_partial_answer_survives_quota_recovery(tmp_path, monkeypatch):
+    thought = NeutralMessage("assistant", (ThinkingPart("private"),))
+    session, fake, _ = _make_session(tmp_path, monkeypatch, [
+        _cut_text("one "), [AssistantDone(thought), StreamDone(stop_reason="max_tokens")],
+        _limited("budget"), _final("answer"),
+    ])
+    saved = []
+    paused = _collect_visible(session.run_turn("task", "k", save_recovery=saved.append))
+    assert paused[-1].code == "model_quota_exhausted"
+    payload = agent_recovery.encode_pending(saved[-1])
+    assert "private" not in payload and "output limit" not in payload
+    pending = agent_recovery.decode_pending(payload)
+    events = _collect_visible(session.run_turn("task", "k", pending=pending))
+    messages = fake.requests[2]["history"]
+    assert messages == fake.requests[3]["history"]
+    assert messages[-2]["content"] == "one "
+    _assert_empty_response_prompt(messages[-1]["content"])
+    assert events[-1].reply == "one answer"
 
 
 @pytest.mark.parametrize("last_cut", [True, False])

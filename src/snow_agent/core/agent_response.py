@@ -70,6 +70,11 @@ _CONTINUE = (
     "Do not apologize, recap, or repeat completed work. Keep reasoning brief. "
     "Split the remaining work into smaller tasks and use smaller tool calls."
 )
+_EMPTY_RESPONSE = (
+    "The previous response reached the output limit before producing any answer text "
+    "or tool call. Its reasoning is not in this context. Take the next concrete step "
+    "immediately with a tool call or a brief answer."
+)
 _MAX_CONTINUATIONS = 2
 
 
@@ -113,19 +118,24 @@ class ResponseContinuation:
 
     consecutive: int = 0
     needs_prompt: bool = False
+    empty_response: bool = False
 
     def __post_init__(self) -> None:
         if type(self.consecutive) is not int or not 0 <= self.consecutive <= _MAX_CONTINUATIONS:
             raise ValueError("Invalid output limit count")
         if type(self.needs_prompt) is not bool or (self.needs_prompt and not self.consecutive):
             raise ValueError("Invalid continuation prompt state")
+        if type(self.empty_response) is not bool or (self.empty_response and not self.needs_prompt):
+            raise ValueError("Invalid empty response state")
 
     def history(self, history: list[NeutralMessage]) -> list[NeutralMessage]:
         if not self.needs_prompt:
             return history
-        prompt = _CONTINUE
+        prompt = _EMPTY_RESPONSE if self.empty_response else _CONTINUE
         if self.consecutive == _MAX_CONTINUATIONS:
-            prompt += " This is the last continuation. Give the next concrete step immediately."
+            prompt += " This is the last continuation."
+            if not self.empty_response:
+                prompt += " Give the next concrete step immediately."
         return [*history, neutral_user_message(prompt)]
 
     def finish(
@@ -156,7 +166,10 @@ class ResponseContinuation:
             response[-1], calls = _limited_calls(response[-1], calls)
             if not calls and not text.strip():
                 response = []
-            return ResponseContinuation(self.consecutive + 1, not calls), response, text, calls
+            state = ResponseContinuation(
+                self.consecutive + 1, needs_prompt=not calls, empty_response=not response,
+            )
+            return state, response, text, calls
         if calls or text.strip():
             return ResponseContinuation(), response, text, calls
         raise SnowError(

@@ -193,6 +193,10 @@ SaveRecovery = Callable[[PendingRequest | None], None]
 
 
 def encode_pending(request: PendingRequest) -> str:
+    # Older readers pass the nested continuation straight to its constructor.
+    # They ignore optional fields on the outer request.
+    continuation = asdict(request.continuation)
+    empty = continuation.pop("empty_response")
     return json.dumps(
         {
             "recovery": asdict(request.recovery),
@@ -201,7 +205,8 @@ def encode_pending(request: PendingRequest) -> str:
             "user_text": request.user_text,
             "mode": request.mode,
             "owner": request.owner,
-            "continuation": asdict(request.continuation),
+            "continuation": continuation,
+            **({"empty_limited_response": True} if empty else {}),
         },
         ensure_ascii=False,
     )
@@ -224,7 +229,10 @@ def decode_pending(payload: str) -> PendingRequest:
         files = tuple(FileChange(**item) for item in data["files"])
         return PendingRequest(
             recovery, messages, files, data["user_text"], data["mode"], data["owner"],
-            ResponseContinuation(**data.get("continuation", {})),
+            ResponseContinuation(
+                **data.get("continuation", {}),
+                empty_response=data.get("empty_limited_response", False),
+            ),
         )
     except (AttributeError, KeyError, TypeError, ValueError) as err:
         raise SnowError("session_corrupt", "The saved model request could not be read.") from err
