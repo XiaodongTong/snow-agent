@@ -203,7 +203,7 @@ def test_request_targets_responses_with_store_false_and_flat_tools(
 ) -> None:
     fake = FakeHttp().install(monkeypatch)
     fake.responses.append(_sse([_text("pong"), _completed()]))
-    _stream(build_adapter(OPENAI_ENTRY), thinking=_max_effort())
+    _stream(build_adapter(replace(OPENAI_ENTRY, max_tokens=65536)), thinking=_max_effort())
     request = fake.requests[0]
     assert str(request.url) == "https://api.openai.com/v1/responses"
     assert request.headers["authorization"] == "Bearer key-1"
@@ -211,6 +211,7 @@ def test_request_targets_responses_with_store_false_and_flat_tools(
     assert body["model"] == "gpt-6.2-astra"
     assert body["stream"] is True
     assert body["store"] is False
+    assert "max_tokens" not in body and "max_output_tokens" not in body
     assert body["reasoning"] == {"effort": "max"}
     assert body["tools"] == [
         {

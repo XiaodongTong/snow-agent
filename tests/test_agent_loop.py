@@ -1561,10 +1561,11 @@ def _openai_json(request: httpx2.Request) -> dict[str, Any]:
 def test_openai_request_kwargs(tmp_path, monkeypatch):
     fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
     fake.responses.append(_openai_sse(_openai_chunks()))
-    adapter = model_adapter.build_adapter(OPENAI_ENTRY)
+    adapter = model_adapter.build_adapter(replace(OPENAI_ENTRY, max_tokens=65536))
     events = _collect_adapter(adapter, _tools_schemas(tmp_path), "key-1")
     request = fake.requests[0]
     body = _openai_json(request)
+    assert "max_tokens" not in body and "max_completion_tokens" not in body
     assert str(request.url) == "https://api.example.com/v1/chat/completions"
     assert body["model"] == "gpt-6-luna"
     assert request.headers["authorization"] == "Bearer key-1"
@@ -1859,6 +1860,52 @@ def test_anthropic_request_shape(tmp_path, monkeypatch):
     assert tool["name"] == "Glob"
     assert tool["input_schema"] == schemas[0]["parameters"]
     assert fake.closed
+
+
+def test_anthropic_max_tokens_from_models_yaml(tmp_path, monkeypatch):
+    path = tmp_path / "models.yaml"
+    path.write_text("""\
+models:
+  - id: standalone
+    provider: relay
+    protocol: anthropic
+    base_url: https://example.com
+    model: standalone
+    api_key_file: k.env
+    max_tokens: 65536
+providers:
+  - id: nested
+    protocol: anthropic
+    base_url: https://example.com
+    api_key_file: k.env
+    thinking_params:
+      budget:
+        max: 4095
+        template: {thinking: {type: enabled, budget_tokens: "$value"}}
+    models:
+      - id: limited
+        max_tokens: 4096
+        reasoning_options: [{type: budget_tokens}]
+      - id: original
+""", encoding="utf-8")
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    for entry in load_models_config(path).entries:
+        adapter = model_adapter.build_adapter(entry)
+        choices = thinking_choices(entry)
+        fake.responses.append(_anthropic_text_frames())
+        _run_all(adapter.stream([], [], "key", thinking=choices[-1] if choices else None))
+    bodies = [json.loads(request.content) for request in fake.requests]
+    assert [body["max_tokens"] for body in bodies] == [65536, 4096, 32768]
+    assert bodies[1]["thinking"] == {"type": "enabled", "budget_tokens": 4095}
+
+
+def test_anthropic_checks_runtime_thinking_before_sending(monkeypatch):
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    adapter = model_adapter.build_adapter(replace(ANTHROPIC_ENTRY, max_tokens=4096))
+    choice = ThinkingChoice(label="thinking: on", kind="toggle", enabled=True)
+    with pytest.raises(SnowError, match="thinking.budget_tokens") as exc:
+        _run_all(adapter.stream([], [], "key", thinking=choice))
+    assert exc.value.code == "model_config_invalid" and not fake.requests
 
 
 def test_anthropic_sends_subagent_role_in_the_system_field(monkeypatch):

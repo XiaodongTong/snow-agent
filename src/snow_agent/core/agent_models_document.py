@@ -58,6 +58,7 @@ class ModelEntry:
     #: Context window in tokens from models.yaml (or the guided setup);
     #: ``None`` falls back to the local catalog cache at request time.
     context_window: int | None = None
+    max_tokens: int | None = None
 
     @property
     def display_provider(self) -> str:
@@ -204,7 +205,7 @@ def _parse_entry(
     headers = _parse_headers(
         raw, config_path, where, entry_index=index, entry_id=entry_id
     )
-    context_window = _parse_context_window(
+    limits = _parse_token_limits(
         raw, config_path, where, entry_index=index, entry_id=entry_id
     )
     return ModelEntry(
@@ -218,7 +219,7 @@ def _parse_entry(
         reasoning_options=options,
         thinking_params=thinking_params,
         headers=headers,
-        context_window=context_window,
+        **limits,
     )
 
 
@@ -395,6 +396,7 @@ def _parse_provider(
                 ),
                 headers=_merge_headers(provider_headers, model_values["headers"]),
                 context_window=model_values["context_window"],
+                max_tokens=model_values["max_tokens"],
             )
         )
     return entries
@@ -462,7 +464,7 @@ def _parse_provider_model(
         provider_index=provider_index,
         model_index=model_index,
     )
-    context_window = _parse_context_window(
+    limits = _parse_token_limits(
         raw,
         config_path,
         where,
@@ -475,31 +477,33 @@ def _parse_provider_model(
         "reasoning_options": options,
         "thinking_params": thinking_params,
         "headers": headers,
-        "context_window": context_window,
+        **limits,
     }
 
 
-def _parse_context_window(
+def _parse_token_limits(
     raw: Mapping[str, Any],
     config_path: Path,
     where: str,
     **details: Any,
-) -> int | None:
-    """Validate an optional positive-integer ``context_window`` field."""
-    if "context_window" not in raw or raw.get("context_window") is None:
-        return None
-    value = raw.get("context_window")
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise _invalid(
-            config_path,
-            f"The 'context_window' of {where} in {config_path} must be a positive"
-            " integer (tokens).",
-            "Set 'context_window' to the model's context window size,"
-            " or remove the field.",
-            field="context_window",
-            **details,
-        )
-    return value
+) -> dict[str, int | None]:
+    limits = {}
+    for field in ("context_window", "max_tokens"):
+        value = raw.get(field)
+        if field not in raw or (field == "context_window" and value is None):
+            limits[field] = None
+        elif type(value) is int and value > 0:
+            limits[field] = value
+        else:
+            raise _invalid(
+                config_path,
+                f"The {field!r} of {where} in {config_path} must be a positive integer"
+                f" (tokens), got {type(value).__name__}.",
+                f"Set {field!r} to a positive token count or remove the field.",
+                field=field,
+                **details,
+            )
+    return limits
 
 
 def _parse_reasoning_fields(

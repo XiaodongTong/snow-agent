@@ -834,6 +834,57 @@ def test_save_provider_drops_dangling_default_without_suggestion(tmp_path: Path)
     assert select_model(config).id == "zhipu/glm-5"
 
 
+@pytest.mark.parametrize("value", [0, -1, True, 4096.0, None, "not-a-key", [1]])
+def test_max_tokens_requires_positive_integer(tmp_path: Path, value: Any) -> None:
+    model = _valid_entry(protocol="anthropic", max_tokens=value)
+    path = _write_yaml(tmp_path, yaml.safe_dump({"models": [model]}))
+    with pytest.raises(SnowError) as exc:
+        load_models_config(path)
+    assert exc.value.code == "model_config_invalid"
+    assert exc.value.details["field"] == "max_tokens"
+    assert "max_tokens" in exc.value.message
+    assert "not-a-key" not in json.dumps(exc.value.to_dict())
+
+
+@pytest.mark.parametrize("kind", ["budget_tokens", "toggle"])
+def test_max_tokens_checks_all_thinking_levels_before_save(tmp_path: Path, kind: str) -> None:
+    provider = {
+        "id": "relay", "protocol": "anthropic", "base_url": "https://example.com",
+        "api_key": "not-a-key",
+        "models": [{"id": "a", "reasoning_options": [{"type": kind}], "max_tokens": 16384}],
+    }
+    path = tmp_path / "models.yaml"
+    with pytest.raises(SnowError) as exc:
+        save_provider(path, provider)
+    assert not path.exists()
+    assert exc.value.code == "model_config_invalid"
+    assert exc.value.details["entry_id"] == "relay/a"
+    assert "thinking.budget_tokens" in exc.value.message and "max_tokens" in exc.value.message
+    assert "not-a-key" not in json.dumps(exc.value.to_dict())
+    provider["models"][0]["max_tokens"] = 16385
+    save_provider(path, provider)
+    remember_model_selection(path, "relay/a", None)
+    assert select_model(load_models_config(path)).max_tokens == 16385
+
+
+def test_max_tokens_checks_inherited_and_model_thinking_templates(tmp_path: Path) -> None:
+    provider = {
+        "id": "relay", "protocol": "anthropic", "base_url": "https://example.com",
+        "api_key": "not-a-key",
+        "thinking_params": {"toggle": {"on": {"thinking": {"budget_tokens": 65536}}}},
+        "models": [{"id": "a", "reasoning_options": [{"type": "toggle"}], "max_tokens": 65536}],
+    }
+    path = _write_yaml(tmp_path, yaml.safe_dump({"providers": [provider]}))
+    with pytest.raises(SnowError, match="thinking.budget_tokens"):
+        load_models_config(path)
+    provider["models"][0]["thinking_params"] = {"toggle": {"on": {"max_tokens": 50000}}}
+    with pytest.raises(SnowError, match="max_tokens"):
+        save_provider(path, provider)
+    provider["models"][0]["thinking_params"] = {"toggle": None}
+    save_provider(path, provider)
+    assert select_model(load_models_config(path)).max_tokens == 65536
+
+
 def test_thinking_params_and_headers_parsed_and_merged(tmp_path: Path) -> None:
     yaml_text = """\
 models:

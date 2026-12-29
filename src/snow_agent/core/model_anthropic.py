@@ -32,7 +32,8 @@ from .model_messages import (
     history_has_tool_images,
     normalize_neutral_message,
 )
-from .model_thinking import translate_thinking_params
+from .model_thinking import ANTHROPIC_MAX_TOKENS as ANTHROPIC_MAX_TOKENS
+from .model_thinking import anthropic_output_limit, translate_thinking_params
 from .model_transport import (
     _aclose_quietly,
     _anthropic_sdk_client,
@@ -40,10 +41,6 @@ from .model_transport import (
     _resolve_headers,
     _stream_ended,
 )
-
-#: ``max_tokens`` sent with every Anthropic Messages request; the parameter
-#: is required by the API and no per-entry override exists in models.yaml.
-ANTHROPIC_MAX_TOKENS = 32768
 
 
 class AnthropicModelAdapter(ModelAdapter):
@@ -204,7 +201,6 @@ class AnthropicModelAdapter(ModelAdapter):
         request_kwargs: dict[str, Any] = {
             "model": self._entry.model,
             "messages": self.encode_history(history),
-            "max_tokens": ANTHROPIC_MAX_TOKENS,
             "stream": True,
         }
         system = [
@@ -221,6 +217,7 @@ class AnthropicModelAdapter(ModelAdapter):
         if tool_schemas:
             request_kwargs["tools"] = tool_schemas
         translated = translate_thinking_params(self._entry, tool_schemas or (), thinking)
+        request_kwargs["max_tokens"] = anthropic_output_limit(self._entry, translated)
         extra_body = dict(translated)
         thinking_body = extra_body.pop("thinking", None)
         if thinking_body is not None:

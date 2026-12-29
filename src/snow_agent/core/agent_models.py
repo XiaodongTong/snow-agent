@@ -40,16 +40,18 @@ from .agent_models_document import (
     ModelEntry,
     _invalid,
     _key_error,
-    _parse_document,
 )
 from .agent_models_document import _PROVIDER_ID_RE as _PROVIDER_ID_RE
 from .agent_models_document import ALLOWED_PROTOCOLS as ALLOWED_PROTOCOLS
 from .agent_models_document import _base_url_problem as _base_url_problem
+from .agent_models_document import _parse_document as _read_document
 from .agent_models_document import _resolve_key_path as _resolve_key_path
 from .config import ConfigStore
 from .config_yaml import atomic_write_yaml, locked_yaml
 from .errors import SnowError
 from .logutil import log_event
+from .model_thinking import ThinkingChoice as ThinkingChoice
+from .model_thinking import anthropic_output_limit, translate_thinking_params
 
 MODELS_FILENAME = "models.yaml"
 
@@ -65,29 +67,6 @@ class ModelsConfig:
     default_id: str | None
     config_path: Path
     saved_thinking: ThinkingChoice | None = None
-
-
-@dataclass(frozen=True)
-class ThinkingChoice:
-    """One selectable thinking intensity for a model request.
-
-    Built from a model's ``reasoning_options`` metadata: ``effort``
-    choices carry a provider-defined level string, ``toggle`` choices
-    switch thinking on or off, ``budget`` choices fix a token budget.
-    """
-
-    label: str
-    kind: str
-    effort: str | None = None
-    enabled: bool | None = None
-    budget_tokens: int | None = None
-
-    @property
-    def value(self) -> str:
-        """Stable CLI value independent of the display label."""
-        if self.kind == "toggle":
-            return "on" if self.enabled else "off"
-        return self.effort or str(self.budget_tokens)
 
 
 _BUDGET_LEVELS = (2048, 4096, 8192, 16384)
@@ -221,6 +200,20 @@ def _saved_thinking(entry: ModelEntry, raw: object) -> ThinkingChoice | None:
         if kind == "budget" and choice.budget_tokens == raw.get("budget_tokens"):
             return choice
     return None
+
+
+def _parse_document(text: str, config_path: Path) -> tuple[list[ModelEntry], str | None, object]:
+    entries, default_id, saved = _read_document(text, config_path)
+    # Validate every selectable level after applying provider and model overrides.
+    for entry in entries:
+        if entry.protocol != "anthropic" or (
+            entry.max_tokens is None and not entry.thinking_params
+        ):
+            continue
+        for choice in thinking_choices(entry):
+            translated = translate_thinking_params(entry, (), choice)
+            anthropic_output_limit(entry, translated, config_path)
+    return entries, default_id, saved
 
 
 def load_models_config(path: str | Path | None = None) -> ModelsConfig:

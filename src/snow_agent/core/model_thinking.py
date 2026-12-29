@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from .agent_models import ModelEntry, ThinkingChoice
+from .agent_models_document import ModelEntry
+from .errors import SnowError
+
+ANTHROPIC_MAX_TOKENS = 32768
 
 #: OpenAI model id that needs ``reasoning_effort="none"`` on tool calls.
 _REASONING_NONE_MODEL = "gpt-6-luna"
@@ -17,6 +21,56 @@ _REASONING_NONE_MODEL = "gpt-6-luna"
 
 _THINKING_MAPPINGS_PATH = Path(__file__).with_name("thinking_mappings.yaml")
 _CACHED_THINKING_MAPPINGS: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class ThinkingChoice:
+    """One selectable thinking intensity for a model request.
+
+    Built from a model's ``reasoning_options`` metadata: ``effort``
+    choices carry a provider-defined level string, ``toggle`` choices
+    switch thinking on or off, ``budget`` choices fix a token budget.
+    """
+
+    label: str
+    kind: str
+    effort: str | None = None
+    enabled: bool | None = None
+    budget_tokens: int | None = None
+
+    @property
+    def value(self) -> str:
+        """Stable CLI value independent of the display label."""
+        if self.kind == "toggle":
+            return "on" if self.enabled else "off"
+        return self.effort or str(self.budget_tokens)
+
+
+def anthropic_output_limit(
+    entry: ModelEntry, translated: Mapping[str, Any], config_path: Path | None = None,
+) -> int:
+    """Validate the actual Messages body, including custom parameter templates."""
+    limit = entry.max_tokens if entry.max_tokens is not None else ANTHROPIC_MAX_TOKENS
+    thinking = translated.get("thinking")
+    if "max_tokens" in translated:
+        problem = "'thinking_params' cannot override the model's 'max_tokens'"
+    elif isinstance(thinking, Mapping) and "budget_tokens" in thinking:
+        budget = thinking["budget_tokens"]
+        if type(budget) is int and 0 < budget < limit:
+            return limit
+        problem = "'thinking.budget_tokens' must be a positive integer below 'max_tokens'"
+    else:
+        return limit
+    raise SnowError(
+        "model_config_invalid",
+        f"Model {entry.id!r}: {problem}.",
+        next_steps=("Check the model's 'max_tokens' and the effective 'thinking_params'.",),
+        details={
+            "entry_id": entry.id,
+            "field": "max_tokens",
+            **({"config_path": str(config_path)} if config_path is not None else {}),
+        },
+    )
 
 
 def load_thinking_mappings(path: Path | None = None) -> dict[str, Any]:
