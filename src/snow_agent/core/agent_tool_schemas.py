@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Any
 
 from .agent_edit import MAX_EDIT_TEXT_BYTES
+from .agent_images import MAX_IMAGE_BYTES
 from .agent_shell import BASH_SCHEMA
 
 #: Maximum number of lines returned by one Read call; also the schema max
@@ -181,7 +182,10 @@ def _build_schemas() -> list[dict[str, Any]]:
             "type": "function",
             "name": "Read",
             "description": (
-                "Read UTF-8 text. The 1-based line numbers in the result are display prefixes."
+                "Read UTF-8 text or a PNG image. For text, the 1-based line numbers"
+                " are display prefixes. PNG files (.png or PNG signature) up to"
+                f" {MAX_IMAGE_BYTES // (1024 * 1024)} MiB are attached as whole images."
+                " The offset and limit apply only to text."
             ),
             "parameters": {
                 "type": "object",

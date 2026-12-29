@@ -111,6 +111,22 @@ def _image_read_envelope(
 # ---- 1. Read tool on PNG files ----------------------------------------------
 
 
+def test_read_schema_matches_whole_png_attachment(tmp_path: Path) -> None:
+    tools = WorkspaceTools(tmp_path)
+    read = next(schema for schema in tools.schemas() if schema["name"] == "Read")
+    description = read["description"]
+    assert "UTF-8" in description and "PNG" in description
+    assert "5 MiB" in description and MAX_IMAGE_BYTES == 5 * 1024 * 1024
+    assert "offset and limit apply only to text" in description
+
+    raw = _make_png()
+    (tmp_path / "plot.png").write_bytes(raw)
+    result = tools.execute("Read", {"file_path": "plot.png", "offset": 2, "limit": 1})
+    assert result["ok"] and result["data"]["media_type"] == "image/png"
+    (image,) = tools.take_last_images()
+    assert base64.b64decode(image.data) == raw
+
+
 def test_read_png_in_workspace_and_outside_browser_dir(tmp_path: Path) -> None:
     ws = tmp_path / "workspace"
     ws.mkdir()
@@ -917,12 +933,13 @@ def test_agent_session_auto_compaction_strips_old_screenshots(
             self.reply(200, "text/event-stream", response_bytes("messages", "All clear."))
 
     with _loopback(Handler) as url:
-        # 4 screenshots * 920 tokens = 3680 tokens > 80% of 4200 window.
+        # Four screenshots (3680 tokens) plus tools (~2000) exceed 80% of
+        # the window. Without the images, leave room below the 60% target.
         entry = replace(
             ENTRY,
             base_url=url + "/v1",
             protocol="anthropic",
-            context_window=4200,
+            context_window=6000,
         )
         session = AgentSession(entry, AgentTools(tmp_path), initial_history=tuple(initial))
         session._adapter = AnthropicModelAdapter(entry)
