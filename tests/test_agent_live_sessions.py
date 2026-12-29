@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -333,6 +334,76 @@ def test_created_session_full_chat_and_plan_card_reattach(tmp_path, provider):
         cli.close()
     until(lambda: not live.endpoint(sid).exists())
     assert SessionStore().load_session(sid).turn_count == 2
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_buddy_stream_and_final_render_leave_main_chat_interactive(
+    tmp_path, provider, monkeypatch, automatic,
+):
+    from tests._agent_tui_harness import transcript, wait_until
+
+    from snow_agent.core.agent_runtime import RuntimeSpec
+    from snow_agent.core.chat_connection import ChatConnection
+    from snow_agent.entrypoints.agent_tui.transcript import TranscriptWriter
+    from snow_agent.entrypoints.tui import AgentTuiApp
+
+    rendering, finish = threading.Event(), threading.Event()
+    render = TranscriptWriter._render_markdown
+
+    def slow_render(writer, source):
+        if source == "buddy-end":
+            rendering.set()
+            assert finish.wait(10)
+        return render(writer, source)
+
+    def chunks(body):
+        user = next(m["content"] for m in reversed(body["messages"]) if m["role"] == "user")
+        if user.startswith("{"):
+            yield _sse_delta({"content": "1" if json.loads(user)["user"] == "first" else "0"})
+        elif user == "explain" or user.startswith("Buddy automatic follow-up"):
+            for _ in range(100):
+                yield _sse_delta({"content": "long answer\n"})
+            provider.release.wait(15)
+            yield _sse_delta({"content": "buddy-end"})
+        else:
+            yield _sse_delta({"content": "reply " + user})
+        yield _sse_delta({}, finish_reason="stop")
+        yield "data: [DONE]\n\n"
+
+    provider.chunk_pause = 0
+    provider.chat_stream_chunks = chunks
+    monkeypatch.setattr(TranscriptWriter, "_render_markdown", slow_render)
+
+    async def scenario():
+        connection = ChatConnection(RuntimeSpec(cwd=tmp_path))
+        app = AgentTuiApp(runtime=connection)
+        async with app.run_test(size=(96, 30)) as pilot:
+            try:
+                app.execute_command("/buddy")
+                app._input.set_draft("first" if automatic else "/ask explain")
+                await pilot.press("enter")
+                await wait_until(lambda: "answering" in str(app._side.view.content), pilot, 10)
+                await pilot.press("n", "x", "backspace", "o", "w", "enter")
+                await wait_until(lambda: "reply now" in transcript(app), pilot)
+                assert "long answer" not in transcript(app)
+                provider.release.set()
+                await wait_until(rendering.is_set, pilot)
+                # A slow final layout must stall neither the keyboard nor the host event reader.
+                await pilot.press("n", "e", "x", "t", "enter")
+                await wait_until(lambda: "reply next" in transcript(app), pilot)
+                await pilot.press("a", "c", "left")
+                finish.set()
+                await wait_until(lambda: not app._side.active, pilot)
+                assert app._input.has_focus and app._input.cursor_location == (0, 1)
+                assert app._input.text == "ac"
+                text = transcript(app)
+                assert text.count("buddy-end") == 1 and text.count("long answer") == 100
+                assert ("/ask mentor explain" in text) is not automatic
+            finally:
+                provider.release.set()
+                finish.set()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")

@@ -145,6 +145,7 @@ class SideBlock:
         self.expanded = main.tool_detail
         self.omitted = 0
         self.height = 0
+        self.prepared: tuple[int, list[Text], str] | None = None
 
     @property
     def expandable(self) -> bool:
@@ -158,6 +159,10 @@ class SideBlock:
             block.set_expanded(expanded, max(1, width - 2))
 
     def rich_lines(self, width: int) -> list[Text]:
+        if self.prepared is not None:
+            if self.prepared[0] == width:
+                return self.prepared[1][self.omitted :]
+            self.prepared = None  # Reflow also changes the height used for scrollback.
         inner = max(1, width - 2)
         rows = []
         if self.title:
@@ -182,6 +187,10 @@ class SideBlock:
         return [line.plain for line in self.rich_lines(width)]
 
     def commit(self, width: int) -> str:
+        if not self.omitted and self.prepared is not None and self.prepared[0] == width:
+            text = self.prepared[2]
+            self.prepared = None
+            return text
         return _rows_text(self.rich_lines(width), width)
 
     def omit_leading_lines(self, count: int) -> bool:
@@ -190,6 +199,24 @@ class SideBlock:
 
     def restore_full(self) -> None:
         self.omitted = 0
+
+
+def _render_buddy_reply(
+    width: int, title: str, color: str | None, prompt: str, reply: str,
+) -> SideBlock:
+    """Prepare immutable answer content without touching live widgets or the draft."""
+    palette = default_transcript_palette()
+    collector = BlockCollector(palette)
+    writer = TranscriptWriter(collector.emit, width=max(1, width - 2), palette=palette)
+    collector.attach(writer)
+    if prompt:
+        writer.begin_turn(prompt)
+    writer._show_event(TurnFinished(reply, ()))
+    writer.finish_turn()
+    answer = SideBlock(collector.blocks, writer, color=color, title=title)
+    rows = answer.rich_lines(width)
+    answer.prepared = width, rows, _rows_text(rows, width)
+    return answer
 
 
 class SideQuestions:
@@ -237,6 +264,14 @@ class SideQuestions:
             host._turn_tail.show_independent(block)
             return
 
+        async def answer(prompt: str, reply: str) -> None:
+            rendered = await asyncio.to_thread(
+                _render_buddy_reply, host._writer.width, block.title, block.color, prompt, reply,
+            )
+            block.blocks = rendered.blocks
+            block.height = rendered.height
+            block.prepared = rendered.prepared
+
         def observe(event: RuntimeEvent) -> Any:
             if buddy is not None:
                 # A Bash delivery can start another turn after TurnFinished.
@@ -245,9 +280,8 @@ class SideQuestions:
                     outcome = event.outcome
                     error = outcome.error
                     if outcome.ok:
-                        if not automatic:
-                            writer.begin_turn(f"/ask {buddy.name} {question}")
-                        return writer.show_event(TurnFinished(outcome.reply, ()))
+                        prompt = "" if automatic else f"/ask {buddy.name} {question}"
+                        return answer(prompt, outcome.reply)
                     if error is not None and error.code != "turn_cancelled":
                         return writer.show_event(
                             TurnFailed(error.code, error.message, error.next_steps, ())
@@ -315,7 +349,10 @@ class SideQuestions:
         self.refresh()
 
     def _finish(self, task: asyncio.Task[RuntimeOutcome]) -> None:
-        block, writer = self.active.pop(task)
+        pair = self.active.pop(task, None)
+        if pair is None:  # Detached while the completion callback was queued.
+            return
+        block, writer = pair
         if not self.active and self._timer is not None:
             self._timer.stop()
             self._timer = None

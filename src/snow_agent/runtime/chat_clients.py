@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections import deque
+from dataclasses import replace
 from typing import Any
 
+from ..core import agent_events as events
 from ..core import agent_live as live
 from ..core import agent_runtime as rt
 from ..core.agent_buddies import buddy_by_name, load_active_buddies, load_buddies
@@ -14,6 +16,26 @@ from ..core.agent_models import load_models_config, select_model
 from ..core.agent_notify import ChatNotifications
 from ..core.chat_wire import COMMANDS, pack, unpack
 from ..core.errors import SnowError
+
+
+def _buddy_progress(event):
+    """Only phase transitions and the final outcome belong on the chat stream."""
+    if isinstance(event, rt.TaskCompleted):
+        return event
+    if isinstance(event, rt.TurnStarted):
+        return replace(event, user_text="", background_delivery=None)
+    if not isinstance(event, rt.TurnEventObserved):
+        return None
+    inner = event.event
+    if isinstance(inner, (events.ThinkingDelta, events.TextDelta)):
+        inner = type(inner)("")
+    elif isinstance(inner, events.ToolCallStarted):
+        inner = events.ToolCallStarted(inner.name, inner.call_id)
+    elif isinstance(inner, events.ToolCallFinished):
+        inner = events.ToolCallFinished(inner.name, inner.call_id, inner.ok)
+    elif not isinstance(inner, (events.ModelRecoveryWait, events.TransportRetry)):
+        return None
+    return replace(event, event=inner)
 
 
 class ChatClients:
@@ -26,6 +48,7 @@ class ChatClients:
         self.tasks: set[asyncio.Task] = set()
         self.sides: dict[str, asyncio.Task] = {}
         self.side_starts: dict[str, dict] = {}
+        self.side_progress: dict[str, rt.TurnEventObserved] = {}
         self.seq = self.size = 0
         self.truncated = False
         self.last_snapshot = None
@@ -111,6 +134,16 @@ class ChatClients:
 
     def start_side(self, key, buddy, question, automatic=False):
         def observe(event):
+            if buddy:
+                event = _buddy_progress(event)
+                if event is None:
+                    return
+                if isinstance(event, rt.TurnEventObserved):
+                    if self.side_progress.get(key) == event:
+                        return
+                    self.side_progress[key] = event
+                else:
+                    self.side_progress.pop(key, None)
             self.publish({"side": key, "event": pack(event)})
 
         task = (
@@ -131,6 +164,7 @@ class ChatClients:
         def finish(completed):
             self.sides.pop(key, None)
             self.side_starts.pop(key, None)
+            self.side_progress.pop(key, None)
             self.publish(
                 {
                     "side": key,
@@ -159,8 +193,10 @@ class ChatClients:
             )
         )
         writer.writelines(self.replay)
-        for start in self.side_starts.values():
+        for key, start in self.side_starts.items():
             writer.write(live.encode(start))
+            if progress := self.side_progress.get(key):
+                writer.write(live.encode({"side": key, "event": pack(progress)}))
         writer.write(live.encode({"ready": True}))
         self.writers[writer] = notify
         self.changed.set()

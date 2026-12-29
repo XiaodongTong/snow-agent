@@ -368,10 +368,25 @@ class ChatConnection:
     def join_side(self, key, observer):
         binding = self.binding
         future = asyncio.get_running_loop().create_future()
+        completed = None
+
+        def observe(event):
+            # Deliver the final answer on the side task. The shared reader
+            # must keep draining main turns even if presentation stalls or fails.
+            nonlocal completed
+            if isinstance(event, rt.TaskCompleted):
+                completed = event
+                return None
+            return observer(event)
 
         async def wait():
             try:
-                return await future
+                await future
+                if completed is not None:
+                    work = observer(completed)
+                    if inspect.isawaitable(work):
+                        await work
+                    return completed.outcome
             except asyncio.CancelledError:
                 if self.binding is binding and key in self.sides:
                     self.command("cancel_side", key)
@@ -379,7 +394,7 @@ class ChatConnection:
             finally:
                 self.sides.pop(key, None)
 
-        self.sides[key] = observer, future
+        self.sides[key] = observe, future
         return asyncio.create_task(wait())
 
     async def side_event(self, data):
