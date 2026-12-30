@@ -161,8 +161,6 @@ class CatalogModel:
     #: output) per the catalog's modality data; ``None`` when the catalog
     #: does not state modalities.
     text_chat: bool | None = None
-    #: Native field declared by models.dev for interleaved reasoning.
-    interleaved_field: str | None = None
 
 
 @dataclass(frozen=True)
@@ -735,12 +733,9 @@ def _parse_catalog_model(provider_id: str, model_id: str, model: Any) -> Catalog
     if model.get("type") in ("decision", "embedding"):
         text_chat = False
 
-    interleaved = model.get("interleaved")
-    field = interleaved.get("field") if isinstance(interleaved, Mapping) else None
     return CatalogModel(
         id=model_id,
         name=name,
-        interleaved_field=field if isinstance(field, str) else None,
         reasoning=reasoning,
         reasoning_options=options,
         tool_call=tool_call,
@@ -1003,20 +998,6 @@ def _http_fetch(url: str, etag: str | None = None) -> CatalogDownload:
         payload = response.json()
     _validate_document(payload)
     return CatalogDownload(payload, response.headers.get("etag") or None)
-
-
-def cached_endpoint_model(provider_id: str, base_url: str, model: str) -> CatalogModel | None:
-    """Resolve wire capabilities offline, even when a local alias shadows a catalog id."""
-    cached = _read_cache(catalog_cache_path())
-    if cached is None:
-        return None
-    catalog = ProviderCatalog(cached.document)
-    match = catalog.match_endpoint(provider_id)
-    if match is None or match.provider.api_base.rstrip("/") != base_url.rstrip("/"):
-        match = catalog.match_endpoint(None, base_url)
-    if match is None:
-        return None
-    return next((m for m in catalog.models_for(match.provider.id) if m.id == model), None)
 
 
 def _read_cache(cache_path: Path) -> _CacheEntry | None:

@@ -378,6 +378,13 @@ def _anthropic_tool_result_part(block: Mapping[str, Any]) -> ToolResultPart:
     )
 
 
+def chat_reasoning_details(value: Any) -> list[OpaqueReasoningPart]:
+    """Keep ordered Chat Completions detail blocks opaque, including signatures."""
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        return []
+    return [OpaqueReasoningPart(item, protocol="chat_completions") for item in value]
+
+
 def normalize_neutral_message(item: Any) -> list[NeutralMessage]:
     """Convert a neutral message or protocol-native dict into neutral messages.
 
@@ -488,6 +495,7 @@ def normalize_neutral_message(item: Any) -> list[NeutralMessage]:
     reasoning_content = item.get("reasoning_content")
     if isinstance(reasoning_content, str) and reasoning_content:
         parts.append(ThinkingPart(thinking=reasoning_content, signature=None))
+    parts.extend(chat_reasoning_details(item.get("reasoning_details")))
     if isinstance(content, str) and content:
         parts.append(TextPart(text=content))
     for tc in item.get("tool_calls") or ():

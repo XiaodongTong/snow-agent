@@ -336,7 +336,6 @@ DeepSeek 同时提供 Anthropic 兼容端点（`base_url=https://api.deepseek.co
 | Responses 编码与输出重建 | `core/model_openai_responses.py` |
 | Anthropic 编码 | `core/model_anthropic.py` |
 | 会话持久化编解码 | `core/agent_session_codec.py` |
-| 端点/模型能力目录 | `core/provider_catalog.py` |
 
 ### 4.1 协议中立层：推理有四种形态
 
@@ -363,27 +362,22 @@ self._reasoning_source = hashlib.sha256(json.dumps(route).encode()).hexdigest()
 
 **这一条等价于"客户端纪律"的自动化**：Anthropic / OpenAI 由服务端验证来源，DeepSeek 没有服务端保障，于是由本项目在客户端补上——**不同路由产生的思考绝不混用**。
 
-### 4.3 能力探测优先于硬编码
+### 4.3 Chat Completions 按响应内容回传推理
 
-```python
-model = cached_endpoint_model(entry.provider, entry.base_url, entry.model)
-if model is not None and model.interleaved_field is not None:
-    return model.interleaved_field == "reasoning_content"   # 只认这一个字段名
-# 目录未缓存时，退回已知 DeepSeek 路由
-return entry.base_url in {"https://api.deepseek.com", "https://api.deepseek.com/v1"} \
-       or _is_opencode_gateway(entry.base_url)
-```
+Snow 按助手消息保存网关实际返回的推理字段。即使使用自定义端点、模型别名或 `reasoning: false` 配置，回传规则也相同。
 
-- 模型目录（models.dev）为模型声明其"交错推理"的原生字段名，只有当它等于 `reasoning_content` 时才启用回放——**目录不能指定任意 assistant 消息键名**，否则可能构造出服务端不认的字段。
-- 目录不可用（首次运行尚未缓存）时，只放行已知的 DeepSeek 官方端点与 OpenCode 网关。
+| 流式响应字段 | 保存和回传方式 |
+| --- | --- |
+| `delta.reasoning_content` | 按到达顺序拼接非空字符串，保留原文和空白，作为无签名的 `ThinkingPart` 保存 |
+| `delta.reasoning_details` | 依次追加数组中的对象，保留顺序、签名、密文和扩展属性，作为 `protocol="chat_completions"` 的 `OpaqueReasoningPart` 保存 |
 
-### 4.4 `with_tools` 门：把 DeepSeek 的回传义务直接写进条件
+两个字段可以同时出现。Snow 只回传实际收到的非空内容，结构化对象只进入 `reasoning_details` 数组。会话恢复和限额续接沿用同一来源校验。`agent sessions show --messages` 不导出结构化推理对象。
 
-```python
-"messages": self.encode_history(history, with_tools=bool(tool_schemas))
-```
+### 4.4 工具请求与网关兼容
 
-请求带工具时才回传 `reasoning_content`；不带工具时不回传。这与 DeepSeek 的官方规则一一对应，同时避免在纯对话场景把大段思维链塞进上下文。
+带工具的请求按来源指纹逐条回传推理，保留原助手消息与工具结果的配对。无工具请求、来源不明或来源不匹配的历史消息省略上述推理字段。
+
+如果网关在开始流式响应前以 HTTP 400 或 422 明确拒绝某个推理字段，Snow 从本次请求副本中移除该字段再试，每个字段至多移除一次。其他字段和已保存的历史保持原样。缺少必填字段、签名错误与上下文超限沿用各自的错误处理。
 
 ### 4.5 Responses：重建输出顺序 + 只回放完整加密项
 
@@ -415,8 +409,7 @@ if same_source and p.signature:
 | 有推理状态才打来源指纹 | 纯文本消息不携带无意义的来源信息 |
 | 指纹 = wire_api + provider + base_url + model | 别名可重绑，路由才是真实身份 |
 | 回放必须同源 | 跨模型/跨端点/跨协议不混用推理状态 |
-| 能力探测决定字段名 | 不给不支持的端点发字段 |
-| 带 tools 才回传 `reasoning_content` | 对齐 DeepSeek 的回传义务与报错边界 |
+| Chat Completions 带工具时按实际响应回传 `reasoning_content` 和 `reasoning_details` | 兼容网关模型别名，保留原始推理和工具配对 |
 | Responses 只回放完整加密项 | 缺密文的项回放无意义 |
 | Responses 按 output_index 重建顺序 | 阶段、文本、函数调用的相对次序不能错 |
 | Anthropic 无签名不上线 | 服务端需要签名还原推理 |
@@ -429,7 +422,7 @@ if same_source and p.signature:
 1. **"续接"永远是客户端的活**。服务端不保存的东西，就必须由客户端回放；没有回放，就没有续接。
 2. **协议的强弱决定客户端的责任**。签名/密文 → 服务端能验真，客户端只需保真；明文 → 服务端无法验真，客户端必须自己保证来源与完整性。
 3. **弱协议上，来源隔离是刚需**。DeepSeek 路线上唯一能防止"伪造思考混入"的手段，就是客户端记得"这段思考来自哪条路由"。
-4. **回放是增强，不是正确性前提**。把推理回放做成"能力探测 + 条件满足才做"，而不是"必须做"。否则不支持的端点会直接报错。
+4. **按协议判断回传义务**。DeepSeek 思考模式下的工具续接依赖原始推理文本，其他端点可能拒绝额外字段。
 5. **形状错误的表现是 400，不是效果变差**。丢字段、丢 item、改顺序、改前缀，在这些协议上首先是**硬失败**。写完编码逻辑要专门想一遍"如果中间层重建历史会怎样"。
 6. **顺序与配对属于数据完整性**。Responses 的 output 顺序、Anthropic 的 thinking 块顺序、工具调用与结果的配对，都不能靠"到达顺序"近似。
 7. **加密内容不外泄**。可以存、可以回放、可以用于跨请求续接，但不该出现在面向人的导出里。

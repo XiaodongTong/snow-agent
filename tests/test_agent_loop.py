@@ -2521,8 +2521,39 @@ def test_chat_reasoning_multistep_restore_and_switch(tmp_path, monkeypatch):
     assert "private" not in fake.requests[-1].content.decode()
 
 
+@pytest.mark.parametrize(("model", "effort", "trace"), [
+    ("deepseek-flash", "low", "first step\n"),
+    ("deepseek-flash", "max", ""),
+    ("gateway/unlisted-alias", "low", "first step\n"),
+])
+def test_chat_custom_gateway_replays_tool_reasoning(
+    tmp_path, monkeypatch, model, effort, trace,
+):
+    cache = tmp_path / "missing.json"
+    monkeypatch.setattr("snow_agent.core.provider_catalog.catalog_cache_path", lambda: cache)
+    entry = replace(OPENAI_ENTRY, provider="custom", model=model, reasoning=False)
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    fake.responses.append(_openai_sse([
+        {"choices": [{"delta": {"reasoning_content": trace}}]}, *_openai_chunks()[2:],
+    ]))
+    fake.responses.append(_openai_sse(_finish_chunks()))
+    choice = ThinkingChoice(label=effort, kind="effort", effort=effort)
+    session = AgentSession(entry, WorkspaceTools(tmp_path), thinking=choice)
+    assert _collect(session)[-1].reply == "ok"
+    first, second = map(_openai_json, fake.requests)
+    assert first["reasoning_effort"] == second["reasoning_effort"] == effort
+    user, assistant, *results = second["messages"]
+    assert [call["id"] for call in assistant["tool_calls"]] == ["call_a", "call_b"]
+    assert [result["tool_call_id"] for result in results] == ["call_a", "call_b"]
+    assert all("reasoning_content" not in msg for msg in [user, *results])
+    if trace:
+        assert assistant["reasoning_content"] == trace
+    else:
+        assert "reasoning_content" not in assistant
+
+
 @pytest.mark.parametrize("field", ["reasoning_content", "content", "reasoning_details", None])
-def test_chat_replay_requires_matching_endpoint_and_catalog_field(tmp_path, monkeypatch, field):
+def test_chat_replays_actual_field_independently_of_catalog(tmp_path, monkeypatch, field):
     cache = tmp_path / "catalog.json"
     monkeypatch.setattr("snow_agent.core.provider_catalog.catalog_cache_path", lambda: cache)
     entry = replace(OPENAI_ENTRY, provider="local", model="other-model", reasoning=True)
@@ -2541,14 +2572,99 @@ def test_chat_replay_requires_matching_endpoint_and_catalog_field(tmp_path, monk
     ]))
     adapter = model_adapter.build_adapter(entry)
     done = next(e for e in _collect_adapter(adapter, [], "key-1") if isinstance(e, AssistantDone))
-    expected = {"role": "assistant", "content": "ok"}
-    if field == "reasoning_content":
-        expected["reasoning_content"] = "trace"
+    expected = {"role": "assistant", "content": "ok", "reasoning_content": "trace"}
     assert adapter.encode_history([done.message]) == [expected]
     cache.write_text("broken")
-    assert "trace" not in json.dumps(model_adapter.build_adapter(entry).encode_history(
-        [done.message]
-    ))
+    assert model_adapter.build_adapter(entry).encode_history([done.message]) == [expected]
+
+
+def test_chat_structured_reasoning_survives_tools_and_restore(tmp_path, monkeypatch):
+    entry = replace(OPENAI_ENTRY, provider="relay", model="dynamic", reasoning=False)
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    details = [
+        {"type": "reasoning.text", "text": "step", "signature": None, "index": 0},
+        {"type": "reasoning.text", "text": " two", "signature": "private-sig", "index": 0},
+        {"type": "reasoning.encrypted", "data": "private-data", "index": 1,
+         "extra": {"nested": [1, None]}},
+    ]
+    fake.responses.append(_openai_sse([
+        {"choices": [{"delta": {"reasoning_details": details[:1]}}]},
+        {"choices": [{"delta": {"reasoning_details": details[1:]}}]},
+        *_openai_chunks()[2:],
+    ]))
+    fake.responses.append(_openai_sse(_finish_chunks()))
+    session = AgentSession(entry, WorkspaceTools(tmp_path))
+    assert _collect(session)[-1].reply == "ok"
+    sent = _openai_json(fake.requests[1])["messages"]
+    assert sent[1]["reasoning_details"] == details
+    assert "reasoning_content" not in sent[1]
+    assert all("reasoning_details" not in msg for msg in [sent[0], *sent[2:]])
+
+    store = SessionStore(base_dir=tmp_path / "cfg")
+    sid = new_session_id()
+    store.commit_turn(
+        session_id=sid, cwd=str(tmp_path), model_id=entry.id, thinking=None,
+        user_text="task", reply="ok", files=[], delta_messages=session.conversation_history,
+    )
+    restored = store.load_session(sid).messages
+    assert restored == session.conversation_history
+    exported = store.show_session(sid, include_messages=True)["messages"]
+    assert "private-" not in json.dumps(exported)
+    assert all(p["type"] != "opaque_reasoning" for p in exported[1]["parts"])
+    assert model_adapter.build_adapter(entry).encode_history(restored)[1] == sent[1]
+    switched = model_adapter.build_adapter(replace(entry, base_url="https://new.example"))
+    assert "private-" not in json.dumps(switched.encode_history(restored))
+    assert "private-" not in json.dumps(session.adapter.encode_history(restored, with_tools=False))
+    legacy = replace(restored[1], reasoning_source=None)
+    assert "reasoning_details" not in session.adapter.encode_history([legacy])[0]
+
+
+def test_chat_fallback_removes_only_explicitly_rejected_fields(tmp_path, monkeypatch):
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    delta = {
+        "reasoning_content": "trace",
+        "reasoning_details": [{"type": "reasoning.text", "text": "trace"}],
+    }
+    fake.responses.extend([
+        _openai_sse([{"choices": [{"delta": delta}]}, *_openai_chunks()[2:]]),
+        (400, b'{"error":{"message":"Unknown parameter: stream_options"}}'),
+        (422, b'{"detail":[{"type":"extra_forbidden","loc":["body","messages",1,'
+              b'"reasoning_details"],"msg":"Extra inputs are not permitted"}]}'),
+        (400, b'{"error":{"message":"Unsupported field: messages[1].reasoning_content"}}'),
+        _openai_sse(_finish_chunks()),
+    ])
+    session = AgentSession(OPENAI_ENTRY, WorkspaceTools(tmp_path))
+    assert _collect(session)[-1].reply == "ok"
+    _, initial, no_options, text_only, final = map(_openai_json, fake.requests)
+    assert initial.pop("stream_options") == {"include_usage": True}
+    assert initial == no_options
+    assert no_options["messages"][1].pop("reasoning_details") == delta["reasoning_details"]
+    assert no_options == text_only
+    assert text_only["messages"][1].pop("reasoning_content") == "trace"
+    assert text_only == final
+    assert session.adapter.encode_history(session.conversation_history)[1] == initial["messages"][1]
+
+
+@pytest.mark.parametrize("message", [
+    "The reasoning_content in the thinking mode must be passed back to the API.",
+    "Invalid signature for reasoning_details",
+    "Unsupported format in reasoning_content",
+    "Unknown parameter: unrelated",
+    "Unsupported field: reasoning_details",
+])
+def test_chat_does_not_drop_required_reasoning_or_retry_unrelated_errors(
+    tmp_path, monkeypatch, message,
+):
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    fake.responses.extend([
+        _openai_sse([
+            {"choices": [{"delta": {"reasoning_content": "trace"}}]}, *_openai_chunks()[2:],
+        ]),
+        (400, json.dumps({"error": {"message": message}}).encode()),
+    ])
+    events = _collect(AgentSession(OPENAI_ENTRY, WorkspaceTools(tmp_path)))
+    assert isinstance(events[-1], TurnFailed)
+    assert len(fake.requests) == 2
 
 
 def test_anthropic_history_replays_thinking_and_redacted_thinking_blocks(

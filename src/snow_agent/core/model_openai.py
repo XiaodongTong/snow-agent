@@ -7,7 +7,6 @@ import json
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
-from functools import cached_property
 from typing import Any
 
 from .agent_images import ImagePart
@@ -20,6 +19,7 @@ from .model_messages import (
     AssistantDone,
     NeutralMessage,
     NeutralPart,
+    OpaqueReasoningPart,
     StreamDone,
     TextDelta,
     TextPart,
@@ -30,6 +30,7 @@ from .model_messages import (
     ToolCallInvalid,
     ToolCallPart,
     ToolResultPart,
+    chat_reasoning_details,
     history_has_tool_images,
     normalize_neutral_message,
 )
@@ -38,13 +39,11 @@ from .model_transport import (
     _aclose_quietly,
     _context_rejected,
     _field,
-    _is_opencode_gateway,
     _map_provider_error,
     _openai_sdk_client,
     _resolve_headers,
     _stream_ended,
 )
-from .provider_catalog import cached_endpoint_model
 
 
 class OpenAIModelAdapter(ModelAdapter):
@@ -60,21 +59,6 @@ class OpenAIModelAdapter(ModelAdapter):
     """
 
     wire_api = "chat_completions"
-
-    @cached_property
-    def _replays_reasoning_content(self) -> bool:
-        entry = self._entry
-        model = cached_endpoint_model(entry.provider, entry.base_url, entry.model)
-        if model is not None and model.interleaved_field is not None:
-            # Never let the catalog choose arbitrary assistant message keys.
-            return model.interleaved_field == "reasoning_content"
-        # Known DeepSeek routes also work before setup has cached a catalog.
-        if not re.fullmatch(r"deepseek-(?:v4(?:[.]\d+)?-[\w.-]+|flash|reasoner)", entry.model):
-            return False
-        return (
-            entry.base_url.rstrip("/") in {"https://api.deepseek.com", "https://api.deepseek.com/v1"}
-            or _is_opencode_gateway(entry.base_url)
-        )
 
     def encode_history(
         self, history: Sequence[NeutralMessage | Mapping[str, Any]], *, with_tools: bool = True
@@ -129,17 +113,21 @@ class OpenAIModelAdapter(ModelAdapter):
                 }
                 if calls:
                     wire["tool_calls"] = calls
-                if (
-                    with_tools
-                    and msg.reasoning_source == self._reasoning_source
-                    and self._replays_reasoning_content
-                ):
+                # Gateways may alias models or enable thinking independently
+                # of the catalog. Echo only fields received on this exact route.
+                if with_tools and msg.reasoning_source == self._reasoning_source:
                     reasoning = "".join(
                         p.thinking for p in msg.parts
                         if isinstance(p, ThinkingPart) and p.signature is None
                     )
                     if reasoning:
                         wire["reasoning_content"] = reasoning
+                    details = [
+                        p.data for p in msg.parts
+                        if isinstance(p, OpaqueReasoningPart) and p.protocol == self.wire_api
+                    ]
+                    if details:
+                        wire["reasoning_details"] = details
                 out.append(wire)
             elif msg.role == "tool":
                 for p in msg.parts:
@@ -194,6 +182,7 @@ class OpenAIModelAdapter(ModelAdapter):
         aggregator = _OpenAICallAggregator()
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
+        details: list[OpaqueReasoningPart] = []
         in_reasoning = False
         client = _openai_sdk_client(self._entry.base_url, api_key)
         sdk_stream: Any = None
@@ -212,6 +201,7 @@ class OpenAIModelAdapter(ModelAdapter):
                     continue
                 choice = choices[0]
                 delta = getattr(choice, "delta", None)
+                details.extend(chat_reasoning_details(getattr(delta, "reasoning_details", None)))
                 reasoning_chunk = (
                     getattr(delta, "reasoning_content", None) if delta is not None else None
                 )
@@ -263,6 +253,7 @@ class OpenAIModelAdapter(ModelAdapter):
         neutral_parts: list[NeutralPart] = []
         if reasoning_parts:
             neutral_parts.append(ThinkingPart(thinking="".join(reasoning_parts), signature=None))
+        neutral_parts.extend(details)
         joined_text = "".join(text_parts)
         if joined_text:
             neutral_parts.append(TextPart(text=joined_text))
@@ -288,29 +279,61 @@ class OpenAIModelAdapter(ModelAdapter):
 
 
 async def _create_stream(client: Any, request_kwargs: dict[str, Any], provider: str) -> Any:
-    """Create the chat stream, falling back once without ``stream_options``.
+    """Retry only before streaming, dropping each rejected extension at most once."""
+    kwargs = dict(request_kwargs)
+    while True:
+        try:
+            return await client.chat.completions.create(**kwargs)
+        except Exception as err:  # noqa: BLE001 - narrowed below
+            body = getattr(err, "body", None)
+            if getattr(err, "status_code", None) not in (400, 422) or _context_rejected(body):
+                raise
+            if "stream_options" in kwargs and "stream_options" in str(err).lower():
+                del kwargs["stream_options"]
+                log_event("openai_stream_options_fallback", provider=provider)
+                continue
+            field = _rejected_reasoning_field(body)
+            messages = kwargs["messages"]
+            if not field or not any(field in msg for msg in messages):
+                raise
+            # Only the outgoing view changes. Never edit persisted messages
+            # or discard a different reasoning field accepted by the endpoint.
+            kwargs["messages"] = [
+                {k: v for k, v in msg.items() if k != field} for msg in messages
+            ]
+            log_event("openai_reasoning_fallback", provider=provider, field=field)
 
-    Compat gateways that reject ``stream_options`` with a 400/422 naming the
-    field get exactly one retry without it (usage then stays unreported);
-    every other error propagates untouched.
-    """
-    try:
-        return await client.chat.completions.create(**request_kwargs)
-    except Exception as err:  # noqa: BLE001 - narrowed below
-        if not _is_stream_options_rejection(err):
-            raise
-    log_event("openai_stream_options_fallback", provider=provider)
-    retried = dict(request_kwargs)
-    retried.pop("stream_options", None)
-    return await client.chat.completions.create(**retried)
 
-
-def _is_stream_options_rejection(err: Exception) -> bool:
-    """Whether ``err`` is a 400/422 that names ``stream_options``."""
-    status = getattr(err, "status_code", None)
-    if status not in (400, 422) or _context_rejected(getattr(err, "body", None)):
-        return False
-    return "stream_options" in str(err).lower()
+def _rejected_reasoning_field(body: Any) -> str | None:
+    """Distinguish unsupported extensions from required or malformed reasoning."""
+    if isinstance(body, dict):
+        body = body.get("error", body)
+    if isinstance(body, dict):
+        body = body.get("detail", body)
+    for error in body if isinstance(body, list) else [body]:
+        if isinstance(error, str):
+            error = {"message": error}
+        if not isinstance(error, dict):
+            continue
+        message = str(error.get("message") or error.get("msg") or "").lower()
+        code = str(error.get("code") or error.get("type") or "").lower()
+        rejected = code in ("extra_forbidden", "unknown_parameter", "unsupported_parameter")
+        if not rejected and not re.search(
+            r"\b(?:(?:unknown|unrecognized|unexpected|unsupported) "
+            r"(?:(?:request |keyword )?(?:parameter|argument|field|property|key)s?|reasoning_\w+)"
+            r"|not supported|not permitted|not allowed|does not support)\b", message,
+        ):
+            continue
+        # Validation errors can include the entire rejected input. Inspect
+        # only the field location and diagnostic, never the echoed payload.
+        location = error.get("param") or error.get("loc")
+        if isinstance(location, list) and location:
+            location = location[-1]
+        target = str(location).lower() if location else message
+        match = re.search(r"\b(reasoning_content|reasoning_details)\b", target)
+        if match:
+            return match.group(1)
+    return None
 
 
 @dataclass

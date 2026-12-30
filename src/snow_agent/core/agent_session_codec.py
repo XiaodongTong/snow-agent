@@ -365,7 +365,9 @@ def message_to_public_dict(msg: NeutralMessage) -> dict[str, Any]:
         raise _corrupt("Only NeutralMessage values can be rendered.")
     parts = []
     for part in msg.parts:
-        if isinstance(part, OpaqueReasoningPart) and part.protocol == "responses":
+        if isinstance(part, OpaqueReasoningPart) and part.protocol in (
+            "responses", "chat_completions",
+        ):
             continue
         if isinstance(part, ImagePart):
             parts.append({"type": "image", "media_type": part.media_type, "label": part.label})

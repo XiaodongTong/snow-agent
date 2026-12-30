@@ -113,5 +113,5 @@ config / doctor   Job Scheduler   Task Store / Worker
 - **委派目标供应商与模型目录调研**（各目标的供应商、模型、思考强度、fast 档目录查询结论与单任务指定语义，支撑 `delegate models` 与 `delegate submit` 选模选项）：[docs/agent-provider-models/README.md](docs/agent-provider-models/README.md)
 - **项目级开发运维 Skills**（`s-commit` / `s-plan` / `s-tag` 的调用契约、`script/s-*.sh` 工具与 GitHub Actions 发布流水线）：[docs/dev-skills.md](docs/dev-skills.md)
 - **测试分层与交互式链路回归**（单元 / 组件 / 真实链路三层分工、PTY e2e 的覆盖契约、设施与时序约束）：[docs/testing.md](docs/testing.md)
-- **模型推理状态的跨请求延续**（各协议如何表示与回放模型思考、Anthropic 签名 / OpenAI 加密推理项 / DeepSeek 明文回声的能力边界、来源指纹与回放规则）：[docs/agent-reasoning-state.md](docs/agent-reasoning-state.md)
+- **模型推理状态的跨请求延续**（各协议如何表示与回放模型思考、Anthropic 签名 / OpenAI 加密推理项 / Chat Completions 同源回传文本和结构化推理的能力边界、来源指纹与回放规则）：[docs/agent-reasoning-state.md](docs/agent-reasoning-state.md)
 - **Agent 重复执行的成因与防御**（无状态/随机采样/注意力预算三条性质、七类重复故障、六层防御框架与本仓库落地地图）：[docs/agent-repeat-work-guardrails.md](docs/agent-repeat-work-guardrails.md)
