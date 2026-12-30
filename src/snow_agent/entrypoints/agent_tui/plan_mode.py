@@ -300,19 +300,19 @@ class PlanScreen(_ChoiceCard):
     CHOICES = (
         (
             EXECUTE,
-            "Approve · implement in Auto mode",
+            "Yes, implement this plan",
             "Switch to Auto mode and implement the plan now, with the full tool set.",
         ),
         (
             SAVE,
-            "Approve · save to a file in Auto mode",
+            "No, save plan only",
             "Switch to Auto mode only to write the plan to a file; no code changes.",
         ),
-        (REVISE, "Keep planning · send feedback", "Stay in Plan mode and say what should change."),
+        (REVISE, "No, tell Snow what to change", "Stay in Plan mode and say what should change."),
     )
 
     def __init__(self, suggested_path: str, cancel_exit_window: Callable[[], None]) -> None:
-        super().__init__("Plan submitted", cancel_exit_window)
+        super().__init__("Implement this plan?", cancel_exit_window)
         self._suggested_path = suggested_path
         self._decision = self.REVISE
 

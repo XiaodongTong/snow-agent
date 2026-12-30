@@ -437,10 +437,16 @@ def test_an_approved_plan_switches_to_auto_inside_the_turn_and_is_implemented(
             await wait_for_card(app, pilot)
             assert isinstance(app.screen, PlanScreen)
             assert app._chat.mode == PLAN and badge(app).startswith("gpt-6-luna · plan")
+            assert app.screen.query_one(".card-title", Static).content == "Implement this plan?"
+            assert rows(app.screen.query_one("#choice-options", OptionList)) == [
+                "Yes, implement this plan",
+                "No, save plan only",
+                "No, tell Snow what to change",
+            ]
             # the plan itself is in the scrollback before its card
             joined = "\n".join(transcript_lines(app))
             assert "Plan submitted" in joined and "Add the store." in joined
-            await pilot.press("enter")  # Approve · implement in Auto mode
+            await pilot.press("enter")
             await wait_until(lambda: not app.turn_running, pilot)
             await pilot.pause()
             assert (app.workspace_path / "out.txt").read_text(encoding="utf-8") == "done\n"
@@ -479,7 +485,7 @@ def test_saving_the_plan_only_writes_the_plan_file(
             await send(app, pilot, "plan the cache")
             await wait_for_card(app, pilot)
             await pilot.press("down")
-            await pilot.press("enter")  # Approve · save to a file in Auto mode
+            await pilot.press("enter")  # Open the plan path field.
             await pilot.pause()
             field = app.screen.query_one("#choice-field", Input)
             assert field.value == "docs/plans/cache.md" and field.has_focus
@@ -538,7 +544,7 @@ def test_staying_in_plan_returns_the_feedback_from_the_card(
             await wait_for_card(app, pilot)
             await pilot.press("down")
             await pilot.press("down")
-            await pilot.press("enter")  # Keep planning · send feedback
+            await pilot.press("enter")  # Open the feedback field.
             await pilot.pause()
             assert app.screen.query_one("#choice-field", Input).has_focus
             await type_text(pilot, "Use Redis")
