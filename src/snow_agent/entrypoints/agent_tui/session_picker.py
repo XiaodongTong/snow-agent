@@ -55,7 +55,7 @@ def _session_columns(
 def _session_title(session: dict[str, Any], current_id: str | None) -> Text:
     current = current_id is not None and session.get("session_id") == current_id
     title = heading("● ") if current else Text("  ")
-    title.append(" ".join(str(session.get("title") or "(untitled)").split()))
+    title.append(" ".join(str(session.get("title") or session["session_id"]).split()))
     return title
 
 

@@ -40,6 +40,8 @@ from .agent_models import (
 from .agent_progress import TurnProgress
 from .agent_recovery import PendingRequest
 from .agent_session_codec import (
+    derive_session_summary,
+    derive_session_title,
     message_to_public_dict,
     new_session_id,
     thinking_to_public_dict,
@@ -57,6 +59,7 @@ from .agent_session_store import (
 )
 from .agent_summary import Checkpoint
 from .agent_turn_journal import TurnJournal
+from .agent_unfinished import UnfinishedTurn
 from .agent_worktree import (
     WorktreeContext,
     bind_worktree_owner,
@@ -155,7 +158,7 @@ def agent_sessions_list(
     # First turns have no SQLite seq yet. Use negative tie-breaks so they
     # share the saved listing's keyset cursor without claiming a database row.
     for sid, info in live.items():
-        if not info["turn_count"] and store.get_session_meta(sid) is None:
+        if info.get("title") and not info["turn_count"] and store.get_session_meta(sid) is None:
             key = (info["created_at"], -1 - (int(sid[2:], 16) >> 1))
             if not boundary or key < boundary:
                 rows[key] = _unsaved(info)
@@ -171,7 +174,13 @@ def agent_sessions_list(
 
 
 def _unsaved(info: dict) -> dict:
-    return dict(info, active=True, message_count=0, summary=None, updated_at=info["created_at"])
+    progress = info.get("unfinished") or {}
+    return dict(
+        info, active=True, message_count=0, title=info.get("title") or info["session_id"],
+        summary=derive_session_summary(
+            info.get("preview") or progress.get("reply_preview"), progress.get("files")
+        ), updated_at=info["created_at"],
+    )
 
 
 def agent_sessions_show(
@@ -187,6 +196,7 @@ def agent_sessions_show(
     info = agent_live.status(session_id, preview=True)
     if info and not info["turn_count"] and store.get_session_meta(session_id) is None:
         return {"session": _unsaved(info), "turns": [],
+                **({"unfinished": info["unfinished"]} if info.get("unfinished") else {}),
                 **({"messages": []} if include_messages else {})}
     result = store.show_session(
         session_id, include_messages=include_messages, limit=page
@@ -198,6 +208,13 @@ def agent_sessions_show(
     if info:
         payload["session"].update(live=info["live"], tool=info["tool"], queued=info["queued"],
                                   preview=info["preview"])
+    if "unfinished" in result:
+        progress = result["unfinished"]
+        if progress["state"] == "running" and (
+            not result["session"].active or (info and info["live"] == "paused")
+        ):
+            progress["state"] = "interrupted"
+        payload["unfinished"] = progress
     if "recovery" in result:
         payload["recovery"] = result["recovery"]
     if include_messages:
@@ -232,6 +249,7 @@ class OpenedSession:
     model_fallback_from: str | None = None
     notes: tuple[str, ...] = field(default=())
     worktree: WorktreeContext | None = None
+    unfinished: UnfinishedTurn | None = None
 
 
 def _validated_thinking(entry: Any, thinking: ThinkingChoice | None) -> ThinkingChoice | None:
@@ -432,7 +450,7 @@ def open_or_resume_session(
     """Resolve --session / --continue into one locked, loaded session context.
 
     New sessions stay entirely in memory (no store row, no lock file) until
-    their first finished turn commits (or immediately take a session lock when
+    their first input (or immediately take a session lock when
     opened inside a managed worktree so removal checks detect occupancy);
     resumed sessions take the exclusive lock before any history is read and
     release it again on every failure path.
@@ -572,6 +590,7 @@ def open_or_resume_session(
         model_fallback_from=fallback,
         notes=notes,
         worktree=resolved_worktree,
+        unfinished=controller.unfinished,
     )
 
 
@@ -579,7 +598,7 @@ class SessionPersistenceController:
     """One open session's persistence lifecycle: lock, commits, switches.
 
     The controller owns the exclusive lock for the session it fronts. A new
-    session takes its lock lazily at the first finished turn; switching to a
+    session takes its lock lazily at the first input; switching to a
     fresh session (``/new`` and ``/clear``) releases the old lock and leaves
     the stored session untouched on disk.
     """
@@ -615,7 +634,14 @@ class SessionPersistenceController:
         self._journal: TurnJournal | None = None
         self._buddy_positions: list[tuple[int, int]] = []
         self.checkpoint = loaded.checkpoint if loaded is not None else None
-        self.pending = loaded.pending if loaded is not None else None
+        self.title = (loaded.title or session_id) if loaded else ""
+        self.unfinished = loaded.unfinished if loaded else None
+        if self.unfinished and self.unfinished.state == "running":
+            # We own the exclusive lock. The previous writer did not finish.
+            self.unfinished = replace(self.unfinished, state="interrupted")
+        self.pending = self.unfinished.request if self.unfinished else (
+            loaded.pending if loaded else None
+        )
         self._pending_from_disk = self.pending is not None
         self.preserve_pending_on_cancel = False
 
@@ -630,45 +656,91 @@ class SessionPersistenceController:
     # ---- per-turn persistence ------------------------------------------------------
 
     def save_checkpoint(self, session, checkpoint: Checkpoint) -> None:
-        self.require_no_pending()
+        if self.pending and self.pending.recovery is not None:
+            self.require_no_pending()
         history = session.conversation_history
         if self.lock is None or self._closed or len(history) != self._persisted_count:
             raise SnowError("session_persist_failed", "The session is no longer synchronized.")
         self.store.save_checkpoint(self.session_id, checkpoint, history)
         self.checkpoint = checkpoint
 
-    def save_pending(self, pending: PendingRequest | None) -> None:
-        try:
-            if self.lock is None:
-                self.lock = SessionLock(self.session_id, base_dir=self.store.base_dir).acquire(
-                    mode=self.mode
-                )
-            self.store.save_pending_request(
-                self.session_id, self.cwd, self.entry.id, self.thinking, pending,
-                worktree=self._worktree_dict(),
+    def _ensure_lock(self) -> None:
+        if self._closed:
+            raise SnowError("session_persist_failed", "The session is closed.")
+        if self.lock is None:
+            self.lock = SessionLock(self.session_id, base_dir=self.store.base_dir).acquire(
+                mode=self.mode
             )
+
+    def start_turn(self, text: str, model_text: str | None, mode: str, owner: str) -> None:
+        """Make the accepted input recoverable before announcing TurnStarted."""
+        self.require_no_pending()
+        self.save_unfinished(PendingRequest(
+            None, (neutral_user_message(model_text or text),), (), text, mode, owner,
+        ))
+
+    def save_unfinished(
+        self, request: PendingRequest, state: str = "running", error_code: str | None = None,
+    ) -> None:
+        record = UnfinishedTurn(state, request, self.entry.id, self.thinking, error_code)
+        try:
+            self._ensure_lock()
+            self.store.save_unfinished_turn(
+                self.session_id, cwd=self.cwd, worktree=self._worktree_dict(), unfinished=record,
+            )
+        except (OSError, sqlite3.Error) as err:
+            raise SnowError(
+                "session_persist_failed", "The unfinished turn could not be saved.",
+                details={"session_id": self.session_id},
+            ) from err
+        self.title = self.title or derive_session_title(request.user_text) or self.session_id
+        self.unfinished = record
+        self.pending = None if state == "running" else request
+        self._pending_from_disk = False
+        self.persisted = True
+
+    def stop_unfinished(self, state: str, error_code: str | None = None) -> None:
+        if self.unfinished is None or self.unfinished.state != "running":
+            return
+        try:
+            self.save_unfinished(self.unfinished.request, state, error_code)
+        except SnowError as err:
+            # A second disk error must not mask the original failure or let
+            # the next input overwrite the last durable boundary.
+            self.unfinished = replace(self.unfinished, state=state, error_code=error_code)
+            self.pending = self.unfinished.request
+            log_event("agent_unfinished_save_failed", session_id=self.session_id, code=err.code)
+
+    def save_pending(self, pending: PendingRequest | None) -> None:
+        if pending is None and self.pending and self.pending.recovery is not None:
+            self.save_unfinished(replace(self.pending, recovery=None), "limit_cancelled")
+            return
+        try:
+            self._ensure_lock()
+            if pending is None:
+                self.persisted = self.store.discard_unfinished_turn(self.session_id)
+                if not self.persisted:
+                    self.title = ""
+            else:
+                self.store.save_pending_request(
+                    self.session_id, self.cwd, self.entry.id, self.thinking, pending,
+                    worktree=self._worktree_dict(),
+                )
+                self.persisted = True
         except (OSError, sqlite3.Error) as err:
             raise SnowError(
                 "session_persist_failed", "The model request recovery state could not be saved.",
                 details={"session_id": self.session_id},
             ) from err
+        self.unfinished = None
         self.pending = pending
         self._pending_from_disk = False
-        self.persisted = (
-            pending is not None or self.turn_count > 0
-            or self.store.get_session_meta(self.session_id) is not None
-        )
 
     def save_buddy_turn(
         self, name: str, turn: BuddyTurn, *, question: str | None, reply: str,
         model_id: str, thinking: ThinkingChoice | None, live_count: int,
     ) -> None:
-        if self._closed:
-            raise SnowError("session_persist_failed", "The chat is closed.")
-        if self.lock is None:
-            self.lock = SessionLock(self.session_id, base_dir=self.store.base_dir).acquire(
-                mode=self.mode
-            )
+        self._ensure_lock()
         event_id = append_buddy_turn(
             self.store, self.session_id, self.cwd, self.entry.id, self.thinking,
             name=name, turn=turn, question=question, reply=reply,
@@ -679,16 +751,22 @@ class SessionPersistenceController:
         if live_count > self._persisted_count:
             self._buddy_positions.append((live_count - self._persisted_count, event_id))
         self.persisted = True
+        self.title = self.title or derive_session_title(question or "") or self.session_id
 
     def require_no_pending(self) -> None:
         if self.pending is not None:
+            recovery = self.pending.recovery
             raise SnowError(
-                "model_recovery_pending", self.pending.recovery.reason + ".",
+                "model_recovery_pending",
+                recovery.reason + "." if recovery else "The session has an unfinished turn.",
                 next_steps=(
                     "Use /retry or /retry cancel in chat, or run"
                     f" 'snow-agent agent run --session {self.session_id}' to continue.",
                 ),
-                details={"session_id": self.session_id, "recovery": self.pending.recovery.public()},
+                details={
+                    "session_id": self.session_id,
+                    **({"recovery": recovery.public()} if recovery else {}),
+                },
             )
 
     async def run_turn(
@@ -704,9 +782,14 @@ class SessionPersistenceController:
             raise SnowError(
                 "model_recovery_pending", "This pending request requires interactive Plan mode.",
                 next_steps=(f"Use 'snow-agent agent chat --session {self.session_id}'.",),
-                details={"session_id": self.session_id, "recovery": pending.recovery.public()},
+                details={"session_id": self.session_id,
+                         **({"recovery": pending.recovery.public()} if pending.recovery else {})},
             )
         kwargs: dict[str, Any] = {}
+        if pending is None and self.unfinished is None:
+            self.start_turn(text, model_text, getattr(session, "mode", "auto"), owner)
+        if getattr(session, "supports_unfinished_turns", False) is True:
+            kwargs["save_unfinished"] = self.save_unfinished
         if initial_notifications:
             kwargs["initial_notifications"] = initial_notifications
         self._journal = None
@@ -739,9 +822,14 @@ class SessionPersistenceController:
                         self._journal.stopped(outcome)
                     if (
                         isinstance(event, TurnCancelled) and self.pending is not None
+                        and self.pending.recovery is not None
                         and not self.preserve_pending_on_cancel
                     ):
                         self.save_pending(None)
+                    elif isinstance(event, TurnCancelled):
+                        self.stop_unfinished("cancelled")
+                    elif isinstance(event, TurnFailed):
+                        self.stop_unfinished("failed", event.code)
                     yield event
         finally:
             if self._journal is not None:
@@ -819,6 +907,8 @@ class SessionPersistenceController:
             self.checkpoint = checkpoint
         self.persisted = True
         self.pending = None
+        self.unfinished = None
+        self.title = self.title or derive_session_title(user_text) or self.session_id
         if history is not None:
             self._persisted_count = len(history)
         self.turn_count = result["turn_count"]
@@ -888,6 +978,8 @@ class SessionPersistenceController:
         self._persisted_count = 0
         self.model_fallback_from = None
         self.pending = None
+        self.unfinished = None
+        self.title = ""
 
     def resume_in_place(
         self,
@@ -902,7 +994,7 @@ class SessionPersistenceController:
         old lock released, so a failed resume leaves the current session and
         its lock exactly as they were.
         """
-        if target_session_id == self.session_id and self.persisted:
+        if target_session_id == self.session_id:
             return self._reopened_view()
         opened = open_or_resume_session(
             config=config,
@@ -929,6 +1021,8 @@ class SessionPersistenceController:
         self.thinking = opened.thinking
         self.model_fallback_from = opened.model_fallback_from
         self.checkpoint = opened.controller.checkpoint
+        self.title = opened.controller.title
+        self.unfinished = opened.unfinished
         self.pending = opened.controller.pending
         self._pending_from_disk = opened.controller._pending_from_disk
         if previous_lock is not None:
@@ -937,9 +1031,10 @@ class SessionPersistenceController:
 
     def _reopened_view(self) -> OpenedSession:
         """A fresh read of the session this controller already holds."""
-        loaded = self.store.load_session(self.session_id, include_turns=self.mode == "chat")
-        self.checkpoint = loaded.checkpoint
-        self._pending_from_disk = loaded.pending is not None
+        loaded = (
+            self.store.load_session(self.session_id, include_turns=self.mode == "chat")
+            if self.persisted else None
+        )
         return OpenedSession(
             store=self.store,
             controller=self,
@@ -947,11 +1042,12 @@ class SessionPersistenceController:
             cwd=self.cwd,
             entry=self.entry,
             thinking=self.thinking,
-            persisted=True,
+            persisted=self.persisted,
             resumed=True,
-            messages=loaded.messages,
-            turns=loaded.turns,
-            total_turns=loaded.turn_count,
+            messages=loaded.messages if loaded else (),
+            turns=loaded.turns if loaded else (),
+            total_turns=self.turn_count,
+            unfinished=self.unfinished,
             model_fallback_from=None,
             notes=(),
             worktree=self.worktree,

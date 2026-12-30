@@ -29,7 +29,11 @@ from ..core.agent_runtime import (
     TurnPersistenceFailed,
     TurnStarted,
 )
-from ..core.agent_session_codec import derive_session_title, thinking_to_public_dict
+from ..core.agent_session_codec import (
+    derive_session_title,
+    derive_turn_preview,
+    thinking_to_public_dict,
+)
 from ..core.agent_session_store import now_iso
 from ..core.chat_wire import unpack
 from ..core.errors import SnowError
@@ -71,7 +75,7 @@ def _display(event: Any) -> dict | None:
 class SessionHost:
     def __init__(self, runtime: AgentRuntime, prompt: str):
         self.runtime = runtime
-        self.title = derive_session_title(prompt)
+        self.title = runtime.info.title or derive_session_title(prompt)
         self.created = now_iso()
         self.clients: set[asyncio.StreamWriter] = set()
         self.replay: deque[bytes] = deque()
@@ -81,7 +85,8 @@ class SessionHost:
         self.stopping = False
         self.last_state: dict = {}
         self.outcome = ""
-        self.preview = ""
+        saved = runtime.info.unfinished
+        self.preview = saved.request.latest_reply()[-4096:] if saved else ""
         runtime.subscribe(self.observe)
         self.chat = ChatClients(runtime, self.changed)
 
@@ -92,7 +97,7 @@ class SessionHost:
             state = "waiting" if snap.model_wait else "running"
         elif snap.background_running_count or snap.has_running_subagents or self.chat.tasks:
             state = "background"
-        elif snap.request_paused:
+        elif snap.request_paused and (snap.pending_request.recovery or not self.outcome):
             state = "paused"
         return {
             "session_id": snap.session_id,
@@ -101,7 +106,7 @@ class SessionHost:
             "thinking": thinking_to_public_dict(snap.thinking),
             "created_at": self.created,
             "turn_count": snap.turn_count,
-            "title": self.title,
+            "title": self.runtime.info.title or self.title,
             "live": state,
             "tool": snap.current_tool,
             "queued": len(snap.pending_items),
@@ -137,7 +142,7 @@ class SessionHost:
 
     def observe(self, event: Any) -> None:
         if isinstance(event, TurnStarted):
-            if not self.runtime.snapshot().turn_count:
+            if not self.title:
                 self.title = derive_session_title(event.user_text)
             self.clear_replay()
             self.outcome = ""
@@ -157,6 +162,15 @@ class SessionHost:
         elif isinstance(event, (RuntimeNote, TurnPersistenceFailed)):
             self.publish({"type": "note", "message": event.message})
         elif isinstance(event, StateChanged):
+            snap = event.snapshot
+            if snap.last_outcome == "cancelled" and not snap.turn_running:
+                if snap.pending_request is None:
+                    # An explicit discard must not leave a stale live row or preview.
+                    self.title = self.runtime.info.title
+                    self.outcome = ""
+                    self.clear_replay()
+                else:
+                    self.outcome = "cancelled"
             state = self.status()
             if state != self.last_state:
                 self.last_state = state
@@ -165,17 +179,25 @@ class SessionHost:
 
     def control(self, req: dict) -> dict:
         op = req.get("op")
-        if op == "status":
-            return self.status()
-        if op == "show":
-            return dict(self.status(), preview=self.preview)
+        if op in ("status", "show"):
+            status = self.status()
+            if op == "show":
+                status["preview"] = self.preview
+            if self.title and not self.runtime.snapshot().persisted:
+                status["unfinished"] = {
+                    "state": "running", "user_preview": self.title,
+                    "reply_preview": derive_turn_preview(self.preview),
+                    "tool_call_count": 0, "files": [],
+                    "created_at": self.created, "updated_at": self.created,
+                }
+            return status
         if op == "send":
             delivery = "steer" if req.get("steer") else "queue"
             result = self.runtime.submit(req.get("text"), delivery=delivery)
             if not result.accepted:
                 raise SnowError("session_unavailable", "The host is closing.")
         elif op == "stop":
-            if self.runtime.request_paused:
+            if self.runtime.request_paused and self.runtime.pending_request.recovery:
                 self.runtime.cancel_request()
             else:
                 self.chat.stop_session()

@@ -189,8 +189,14 @@ class TurnLoop:
             )
         )
 
+    def start_turn(self, turn: TurnInput) -> None:
+        start = getattr(self.binding.persistence, "start_turn", None)
+        if not turn.resume and start is not None:
+            start(turn.user_text, turn.model_text, self.binding.mode, turn.owner)
+
     def launch(self, turn: TurnInput) -> None:
         """Acquire the run slot, emit ``TurnStarted``, and spawn the turn driver task."""
+        self.start_turn(turn)
         phase: ActivityPhase = "background_turn" if turn.source == "background" else "turn"
         run_id = self.activity.begin(phase, self.view)
         gen = self.activity.generation

@@ -844,7 +844,7 @@ def test_session_switches_are_refused_while_running_or_queued(
         opened.controller.close()
 
 
-def test_failed_and_cancelled_turns_write_nothing(tmp_path: Path, workspace: Path) -> None:
+def test_failed_and_cancelled_turns_keep_uncommitted_input(tmp_path: Path, workspace: Path) -> None:
     first, second = make_entries(tmp_path)
     opened = open_or_resume_session(
         config=_session_config((first, second), tmp_path),
@@ -866,24 +866,28 @@ def test_failed_and_cancelled_turns_write_nothing(tmp_path: Path, workspace: Pat
             # continuation runs, so waiting on turn_running edges is racy:
             # wait for the transcript / store evidence of the run itself
             await wait_until(lambda: "error[model_auth_failed]" in transcript(app), pilot)
-            assert app._chat.runtime._state.binding.persistence.persisted is False
-            sid = app._chat.runtime._state.binding.persistence.session_id
-            assert store.get_session_meta(sid) is None
+            sid = opened.controller.session_id
+            assert opened.controller.persisted
+            saved = store.load_session(sid)
+            assert saved.turn_count == saved.message_count == 0
+            assert saved.title == "doomed" and saved.unfinished.state == "failed"
+            assert saved.unfinished.error_code == "model_auth_failed"
+            assert saved.unfinished.request.messages == (neutral_user_message("doomed"),)
+            await _send(app, pilot, "/retry cancel")
+            assert not opened.controller.persisted
             app.created_sessions[0].script = ["cancel"]
             app.submit_message("cancelled turn")
             await wait_until(lambda: "turn cancelled." in transcript(app), pilot)
-            assert app._chat.runtime._state.binding.persistence.persisted is False
-            sid = app._chat.runtime._state.binding.persistence.session_id
+            saved = store.load_session(sid)
+            assert saved.turn_count == saved.message_count == 0
+            assert saved.title == "cancelled turn" and saved.unfinished.state == "cancelled"
+            assert saved.unfinished.request.user_text == "cancelled turn"
+            await _send(app, pilot, "/retry cancel")
             assert store.get_session_meta(sid) is None
             # the next finished turn is the session's first stored turn
             app.submit_message("good turn")
-            await wait_until(
-                lambda: store.get_session_meta(
-                    app._chat.runtime._state.binding.persistence.session_id
-                ) is not None,
-                pilot,
-            )
-            meta = store.get_session_meta(app._chat.runtime._state.binding.persistence.session_id)
+            await wait_until(lambda: "reply to good turn" in transcript(app), pilot)
+            meta = store.get_session_meta(sid)
             assert meta.turn_count == 1 and meta.message_count == 2
             assert meta.title == "good turn"
 
@@ -1049,6 +1053,84 @@ async def _send(app: Any, pilot: Any, text: str) -> None:
     await wait_until(lambda: not app.turn_running, pilot)
 
 
+def test_ctrl_c_converts_paused_limit_and_next_message_resumes_directly(
+    tmp_path: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, _ = make_entries(tmp_path)
+    app, fake = _recovering_app(
+        tmp_path, workspace, monkeypatch,
+        [ModelLimitError(LimitSignal("budget"), first, 429), _final("completed now")],
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 24)) as pilot:
+            await _send(app, pilot, "first task")
+            assert app.request_paused
+            await pilot.press("ctrl+c")
+            sid = app._chat.session_id
+            saved = SessionStore().load_session(sid)
+            assert saved.pending is None and saved.unfinished.state == "limit_cancelled"
+            assert len(fake.requests) == 1 and not app.pending_items
+            await _send(app, pilot, "keep the edits")
+            assert not app.pending_items and len(fake.requests) == 2
+            assert fake.requests[-1]["history"][-1]["content"] == "keep the edits"
+            saved = SessionStore().load_session(sid)
+            assert saved.turn_count == 1 and saved.unfinished is None
+            assert saved.title == "first task" and "completed now" in transcript(app)
+
+    asyncio.run(scenario())
+
+
+def test_unfinished_replay_keeps_tool_details_across_new_and_resume(
+    tmp_path: Path, workspace: Path,
+) -> None:
+    from snow_agent.core.agent_unfinished import UnfinishedTurn
+    from test_agent_tui_ctrl_o import _full_buffer_plain
+
+    entries = make_entries(tmp_path)
+    sid = "s-" + "a" * 16
+    arguments = {"command": "pytest -q"}
+    result = {"ok": True, "data": {"exit_code": 0, "stdout": "7 passed\n", "stderr": ""}}
+    messages = (
+        neutral_user_message("verify changes"),
+        NeutralMessage("assistant", (
+            TextPart("Checking files."),
+            ToolCallPart("c1", "Bash", arguments, json.dumps(arguments)),
+        )),
+        NeutralMessage("tool", (ToolResultPart("c1", "Bash", json.dumps(result)),)),
+    )
+    pending = PendingRequest(None, messages, (), "verify changes", "auto")
+    SessionStore().save_unfinished_turn(
+        sid, cwd=str(workspace), worktree=None,
+        unfinished=UnfinishedTurn("running", pending, entries[0].id, None),
+    )
+    opened = open_or_resume_session(
+        config=_session_config(entries, tmp_path), model_id=None, cwd=str(workspace),
+        session_id=None, continue_latest=True, mode="chat",
+    )
+    app = make_persist_app(tmp_path, entries, opened.entry, workspace, controller=opened.controller)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 28)) as pilot:
+            await pilot.pause()
+            assert not app.created_sessions[0].turn_texts
+            text = transcript(app)
+            assert f"resumed {sid} · 0 turns" in text
+            assert "verify changes" in text and "Checking files." in text
+            assert "Turn interrupted · not committed." in text and "incomplete_turn" not in text
+            await pilot.press("ctrl+o")
+            assert "7 passed" in _full_buffer_plain(app)
+            await _send(app, pilot, "/new")
+            assert SessionStore().load_session(sid).unfinished is not None
+            await _send(app, pilot, f"/resume {sid}")
+            await wait_until(lambda: app._chat.session_id == sid, pilot)
+            await pilot.press("ctrl+o")
+            assert "7 passed" in _full_buffer_plain(app)
+            assert not app.created_sessions[-1].turn_texts
+
+    asyncio.run(scenario())
+
+
 def test_second_enter_steers_and_resumes_a_paused_model_request(
     tmp_path: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1146,6 +1228,11 @@ def test_unsaved_session_info_and_close_releases_the_lock(
             await pilot.pause()
             info = app._session_info()
             assert ("Session ID", f"{opened.controller.session_id} · Unsaved") in info
+            sid = opened.controller.session_id
+            await _send(app, pilot, f"/resume {sid}")
+            await wait_until(lambda: f"resumed {sid}" in transcript(app), pilot)
+            assert "session_not_found" not in transcript(app)
+            assert app._chat.session_id == sid and SessionStore().get_session_meta(sid) is None
 
     try:
         asyncio.run(scenario())

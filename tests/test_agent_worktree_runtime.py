@@ -40,7 +40,7 @@ from snow_agent.core.errors import SnowError
 from snow_agent.core.model_messages import TextPart
 
 
-def test_schema_v6_to_v7_upgrade_is_idempotent_and_preserves_rows(tmp_path: Path) -> None:
+def test_schema_v6_upgrade_is_idempotent_and_preserves_rows(tmp_path: Path) -> None:
     cfg_dir = tmp_path / "cfg"
     cfg_dir.mkdir(parents=True)
     db_path = cfg_dir / DB_FILENAME
@@ -79,16 +79,16 @@ def test_schema_v6_to_v7_upgrade_is_idempotent_and_preserves_rows(tmp_path: Path
     c1 = store.connect()
     try:
         initialize_session_schema(c1, db_path)
-        assert read_schema_version(c1) == SESSION_SCHEMA_VERSION == 7
+        assert read_schema_version(c1) == SESSION_SCHEMA_VERSION
         cols = {row["name"] for row in c1.execute("PRAGMA table_info(sessions)")}
         assert "worktree_json" in cols
         # Running a second time is idempotent.
         initialize_session_schema(c1, db_path)
-        assert read_schema_version(c1) == 7
+        assert read_schema_version(c1) == SESSION_SCHEMA_VERSION
     finally:
         c1.close()
 
-    # Backup file created for v6 -> v7 upgrade and legacy row preserved with worktree=None.
+    # The original store is backed up and the legacy row keeps worktree=None.
     backups = list(cfg_dir.glob(f"{DB_FILENAME}.v6-backup-*"))
     assert len(backups) == 1
     meta = store.get_session_meta(legacy_sid)

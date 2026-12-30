@@ -100,7 +100,7 @@ def pack(value: Any) -> Any:
         ModelEntry: ("api_key", "headers"),
         PendingRequest: ("continuation",),
         rt.TurnCommitted: ("save_transcript",),
-        rt.SessionInfo: ("turns",),
+        rt.SessionInfo: ("turns", "unfinished"),
     }.get(type(value), ())
     if isinstance(value, PendingRequest):
         value = replace(value, messages=(), files=(), user_text="")

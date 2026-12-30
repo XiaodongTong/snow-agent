@@ -601,3 +601,36 @@ def test_runtime_fork_blocked_while_turn_running_or_inbox_pending(
             await rt.close()
 
     asyncio.run(scenario())
+
+
+def test_fork_excludes_unfinished_turns_and_preserves_source_boundary(
+    tmp_path: Path, snow_config
+) -> None:
+    from snow_agent.core.agent_unfinished import UnfinishedTurn
+
+    store = SessionStore()
+    zero_sid = new_session_id()
+    pending = PendingRequest(None, (neutral_user_message("in progress"),), (), "in progress", AUTO)
+    store.save_unfinished_turn(
+        zero_sid, cwd=str(tmp_path), unfinished=UnfinishedTurn("cancelled", pending, "m1", None),
+    )
+    assert list_fork_turns(store, zero_sid) == ()
+    with pytest.raises(SnowError) as exc:
+        fork_session(store, zero_sid, 1)
+    assert exc.value.code == "session_empty"
+
+    parent_sid = new_session_id()
+    store.commit_turn(
+        session_id=parent_sid, cwd=str(tmp_path), model_id="m1", thinking=None,
+        user_text="turn one", reply="reply one", files=[],
+        delta_messages=_turn_delta("turn one", "reply one"),
+    )
+    store.save_unfinished_turn(
+        parent_sid, cwd=str(tmp_path), unfinished=UnfinishedTurn("cancelled", pending, "m1", None),
+    )
+    turns = list_fork_turns(store, parent_sid)
+    assert [item.turn_no for item in turns] == [1]
+    fork_id = fork_session(store, parent_sid, 1)
+    forked = store.load_session(fork_id, include_turns=True)
+    assert forked.turn_count == 1 and forked.unfinished is None
+    assert store.load_session(parent_sid).unfinished.request == pending

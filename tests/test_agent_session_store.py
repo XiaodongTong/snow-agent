@@ -2,8 +2,8 @@
 
 Covers the lossless NeutralPart / ThinkingChoice round trips (including the
 adapter wire-encoding equality after a restore), corruption and
-version-guard behaviour, per-turn atomicity with zero pollution on failed
-turns, the exclusive cross-process flock semantics (holder metadata,
+version-guard behaviour, atomic turn commits and recovery boundaries,
+the exclusive cross-process flock semantics (holder metadata,
 SIGKILL recovery, delete safety), strict task/session object isolation and
 keyset pagination stability.
 """
@@ -16,12 +16,14 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from _platform_checks import assert_private
 from snow_agent.core.agent_models import ModelEntry, ThinkingChoice
+from snow_agent.core.agent_recovery import PendingRequest, Recovery
 from snow_agent.core.agent_session_codec import (
     MAX_PREVIEW_CHARS,
     MAX_SUMMARY_CHARS,
@@ -50,6 +52,8 @@ from snow_agent.core.agent_session_store import (
     SessionStore,
     is_session_locked,
 )
+from snow_agent.core.agent_tools import FileChange
+from snow_agent.core.agent_unfinished import UnfinishedTurn
 from snow_agent.core.errors import SnowError
 from snow_agent.core.model_messages import (
     NeutralMessage,
@@ -330,7 +334,82 @@ def test_schema_module_reads_version_and_refuses_higher(config_dir: Path) -> Non
         assert read_schema_version(conn) == SESSION_SCHEMA_VERSION
 
 
-# ---- atomicity and zero pollution ------------------------------------------------------
+def test_v7_upgrade_preserves_pending_and_derives_old_titles_on_read(config_dir: Path):
+    store = SessionStore()
+    sid, paused = new_session_id(), new_session_id()
+    store.commit_turn(
+        session_id=sid, cwd=str(config_dir), model_id="m", thinking=None, files=[],
+        user_text="first", reply="done", delta_messages=_pair("first", "done"),
+    )
+    request = PendingRequest(
+        Recovery("budget"), tuple(_rich_history()[:-1]), (), "pending", "auto",
+    )
+    store.save_pending_request(paused, str(config_dir), "m", None, request)
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("DROP TABLE session_unfinished_turns")
+        db.execute("UPDATE meta SET value='7' WHERE key='schema_version'")
+        db.execute("UPDATE sessions SET title=NULL WHERE session_id=?", (sid,))
+
+    assert store.load_session(paused).pending == request
+    assert store.load_session(sid).title == "first"
+    assert store.show_session(sid)["session"].title == "first"
+    assert {r.title for r in store.list_sessions()["sessions"]} == {"first", "pending"}
+    backup, = config_dir.glob("*.v7-backup-*")
+    assert_private(backup, 0o600)
+    with sqlite3.connect(backup) as db:
+        assert not db.execute("PRAGMA table_info(session_unfinished_turns)").fetchall()
+    with store.connect() as db:
+        assert read_schema_version(db) == SESSION_SCHEMA_VERSION == 8
+        raw = db.execute("SELECT title FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        assert raw[0] is None
+
+
+def test_unfinished_is_lossless_and_exclusive_with_quota_state(config_dir: Path):
+    store = SessionStore()
+    sid = new_session_id()
+    choice = ThinkingChoice(label="high", kind="effort", effort="high")
+    request = PendingRequest(
+        None, tuple(_rich_history()[:-1]), (FileChange("a.md", "created"),),
+        "first question", "auto", "goal",
+    )
+    boundary = UnfinishedTurn("running", request, "m", choice)
+    store.save_unfinished_turn(sid, cwd=str(config_dir), unfinished=boundary)
+    assert_private(store.db_path, 0o600)
+    loaded = store.load_session(sid, include_turns=True)
+    assert loaded.messages == loaded.turns == ()
+    assert loaded.turn_count == loaded.message_count == 0
+    assert loaded.pending is None
+    assert loaded.unfinished == replace(
+        boundary, created_at=loaded.created_at, updated_at=loaded.updated_at,
+    )
+    listed, = store.list_sessions()["sessions"]
+    assert listed.title == "first question"
+    assert listed.summary == "Let me inspect that file."
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("UPDATE sessions SET title=NULL WHERE session_id=?", (sid,))
+    shown = store.show_session(sid, include_messages=True)
+    assert shown["session"].title == "first question"
+    assert shown["messages"] == ()
+    preview = shown["unfinished"]
+    assert preview["tool_call_count"] == 2
+    assert preview["reply_preview"] == listed.summary
+    assert preview["files"] == [{"path": "a.md", "change": "created"}]
+    assert "step-by-step" not in json.dumps(preview)
+    assert store.model_favorites(config_dir / "models.yaml", ["m"]).ranked == ()
+    paused = replace(request, recovery=Recovery("budget"))
+    store.save_pending_request(sid, str(config_dir), "m", choice, paused)
+    assert store.load_session(sid).pending == paused
+    assert "unfinished" not in store.show_session(sid)
+    store.save_unfinished_turn(
+        sid, cwd=str(config_dir), unfinished=replace(boundary, state="limit_cancelled"),
+    )
+    assert store.load_session(sid).unfinished.request == request
+    assert not store.has_pending_request(sid)
+    assert not store.discard_unfinished_turn(sid)
+    assert store.get_session_meta(sid) is None
+
+
+# ---- atomicity ------------------------------------------------------------------------
 
 
 def test_commit_turn_is_atomic_and_counts_match(config_dir: Path) -> None:
@@ -406,6 +485,10 @@ def test_commit_rollback_on_injected_failure_leaves_previous_turn(
     )
     path = config_dir / "sessions" / f"{sid}.jsonl"
     before = path.read_bytes()
+    request = PendingRequest(None, tuple(_pair("q2", "partial")), (), "q2", "auto")
+    store.save_unfinished_turn(
+        sid, cwd="/tmp/ws", unfinished=UnfinishedTurn("running", request, "m", None),
+    )
     # Corrupt the codec seam mid-transaction: the store must roll back whole.
     from snow_agent.core import agent_session_store as store_module
 
@@ -434,9 +517,12 @@ def test_commit_rollback_on_injected_failure_leaves_previous_turn(
     assert path.read_bytes() == before
     loaded = store.load_session(sid)
     assert [m.parts[0].text for m in loaded.messages] == ["q1", "r1"]
+    assert loaded.unfinished.request == request
+    assert store.discard_unfinished_turn(sid)
+    assert store.load_session(sid).summary == "r1"
 
 
-def test_new_session_writes_nothing_until_a_finished_turn(config_dir: Path) -> None:
+def test_new_session_writes_nothing_without_input(config_dir: Path) -> None:
     store = SessionStore()
     sid = new_session_id()
     # No commit call: no database file and no lock file for this session.
@@ -445,10 +531,10 @@ def test_new_session_writes_nothing_until_a_finished_turn(config_dir: Path) -> N
     assert not (config_dir / LOCK_DIRNAME / f"{sid}.lock").exists()
 
 
-def test_controller_skips_cancelled_turns_and_commits_finished_ones(
+def test_controller_preserves_cancelled_turn_and_commits_resumed_delta(
     config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A cancelled turn writes nothing; a finished one commits minus the primer."""
+    """Resuming restores partial output and commits the delta without the primer."""
     import asyncio
 
     from snow_agent.core import agent_loop as loop_module
@@ -498,24 +584,26 @@ def test_controller_skips_cancelled_turns_and_commits_finished_ones(
 
     async def run_and_cancel():
         consumed = []
-        agen = session.run_turn("hello world", "key")
+        agen = controller.run_turn(session, "hello world", "key")
         async for event in agen:
             consumed.append(type(event).__name__)
-            if len(consumed) == 1:
+            if consumed[-1] == "TextDelta":
                 session.cancel()
         return consumed
 
-    # A cancelled turn: the history is restored, the controller writes nothing.
     assert "TurnCancelled" in asyncio.run(run_and_cancel())
-    assert not controller.persisted
-    assert controller.store.get_session_meta(controller.session_id) is None
+    assert controller.persisted
+    saved = store.load_session(controller.session_id)
+    assert saved.messages == session.conversation_history == ()
+    assert saved.unfinished.state == "cancelled"
+    assert saved.unfinished.request.messages[-1].display_text() == "partial "
 
     # A finished turn commits the delta minus the primer.
     monkeypatch.setattr(loop_module, "build_adapter", FinishImmediately)
     session2 = AgentSession(_entry("openai"), tools, primer="PRIMER-TEXT")
 
     async def run_finished():
-        async for _event in session2.run_turn("hello world", "key"):
+        async for _event in controller.run_turn(session2, "hello world", "key", resume=True):
             pass
 
     asyncio.run(run_finished())
@@ -532,7 +620,8 @@ def test_controller_skips_cancelled_turns_and_commits_finished_ones(
     stored = controller.store.load_session(controller.session_id)
     texts = [part.text for msg in stored.messages for part in msg.parts]
     assert "PRIMER-TEXT" not in texts  # the primer is never persisted
-    assert texts == ["hello world", "final answer"]
+    assert texts == ["hello world", "partial ", "final answer"]
+    assert stored.unfinished is None
     controller.close()
     assert controller.lock is None
 
@@ -637,8 +726,17 @@ def test_delete_removes_the_lock_file_and_all_rows(config_dir: Path) -> None:
         files=[],
         delta_messages=_pair("q", "r"),
     )
+    request = PendingRequest(None, tuple(_pair("q2", "partial")), (), "q2", "auto")
+    store.save_unfinished_turn(
+        sid, cwd="/tmp/ws", unfinished=UnfinishedTurn("cancelled", request, "m", None),
+    )
+    partial = config_dir / "sessions" / f"partial-{sid}-attempt.jsonl"
+    partial.touch()
     assert store.delete_session(sid)["deleted"] is True
     assert store.get_session_meta(sid) is None
+    with sqlite3.connect(store.db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM session_unfinished_turns").fetchone() == (0,)
+    assert not partial.exists()
     assert not (store.lock_dir / f"{sid}.lock").exists()
     assert not (config_dir / "sessions" / f"{sid}.jsonl").exists()
     with pytest.raises(SnowError) as err:

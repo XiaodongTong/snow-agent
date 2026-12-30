@@ -393,8 +393,8 @@ class AgentTuiApp(App[None]):
 
     @property
     def request_paused(self) -> bool:
-        """Whether a model request is paused in recovery, waiting for a steer."""
-        return self._chat.request_paused
+        """Only a model limit needs a second enter to steer."""
+        return self._chat.request_paused and self._chat.pending_request.recovery is not None
 
     @property
     def resetting_viewport(self) -> bool:
@@ -506,12 +506,14 @@ class AgentTuiApp(App[None]):
         self.set_interval(2, self._check_branch)
         self._writer.visual_thinking = not self.is_headless
         self._print_banner()
-        if self._initial_turns:
+        unfinished = self._chat.runtime.info.unfinished
+        if self._initial_turns or unfinished:
             self._session_commands.replay(
                 self._session_commands.current_session_id() or "",
                 self._initial_turns,
                 total_turns=self._total_turns,
                 model_id=self.current_entry.id,
+                unfinished=unfinished,
             )
         for note in self._startup_notes:
             self._writer.post_line(note, "note")
@@ -853,6 +855,12 @@ class AgentTuiApp(App[None]):
             return
         if self._side.stop_latest():
             return
+        if self.request_paused:
+            try:
+                self._chat.cancel_model_request()
+            except SnowError as err:
+                self.paste_notice(err.message)
+            return
         self._input.close_menu()
         draft = self._input.draft
         if draft:
@@ -1172,8 +1180,7 @@ class AgentTuiApp(App[None]):
     # ---- submissions and modals ---------------------------------------------------
 
     def _resume_on_submit(self) -> bool:
-        """Whether a queued/steered draft may clear a paused idle inbox."""
-        return not (self._chat.inbox_paused and not self._chat.turn_running)
+        return self.turn_running or not (self._chat.inbox_paused or self._chat.request_paused)
 
     def paste_notice(self, message: str) -> None:
         self._writer.post_line(message, "note")
@@ -1189,7 +1196,7 @@ class AgentTuiApp(App[None]):
         """Steer the running turn, or resume a paused model request with it."""
         try:
             self._chat.submit_steer(
-                text, resume_if_paused=self._resume_on_submit() or self.request_paused
+                text, resume_if_paused=self._resume_on_submit() or self._chat.request_paused
             )
         except SnowError as err:
             self._input.set_draft(text)
@@ -1214,7 +1221,7 @@ class AgentTuiApp(App[None]):
         append_input_history(self._workspace, text)
 
     def resume_queue(self) -> None:
-        if (self.turn_running or self.request_paused) and not self._chat.goal_running:
+        if (self.turn_running or self._chat.request_paused) and not self._chat.goal_running:
             self._chat.promote_queued(latest=True)
             return
         self._chat.clear_outcome()

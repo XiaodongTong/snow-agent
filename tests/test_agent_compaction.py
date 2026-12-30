@@ -492,6 +492,10 @@ def test_pending_resume_rebuilds_from_paired_increment_and_rolls_back_on_disk_er
         assert events[-1].reply == "done"
         assert s.checkpoint and not s._tools.calls
         assert s.conversation_history[:-1] == loaded.pending.messages
+        before_commit = store.load_session(SID)
+        assert before_commit.pending is None and before_commit.checkpoint is None
+        assert not before_commit.messages
+        assert before_commit.unfinished.request.messages == s.conversation_history
         with sqlite3.connect(store.db_path) as db:
             db.execute(
                 "CREATE TRIGGER stop BEFORE INSERT ON session_checkpoints "
@@ -499,12 +503,13 @@ def test_pending_resume_rebuilds_from_paired_increment_and_rolls_back_on_disk_er
             )
         with pytest.raises(SnowError):
             c.commit_finished_turn(s, user_text="original", reply="done")
-        assert store.load_session(SID) == loaded
+        assert store.load_session(SID) == before_commit
         with sqlite3.connect(store.db_path) as db:
             db.execute("DROP TRIGGER stop")
         c.commit_finished_turn(s, user_text="original", reply="done")
         saved = store.load_session(SID, include_turns=True)
-        assert saved.pending is None and saved.checkpoint == s.checkpoint
+        assert saved.pending is None and saved.unfinished is None
+        assert saved.checkpoint == s.checkpoint
         assert saved.messages == saved.turns[0].messages == s.conversation_history
     finally:
         c.close()
@@ -785,3 +790,35 @@ def test_agent_run_json_auto_summary_cost_and_failure(
     assert usage["requests"] == (1 if fail else 2)
     assert usage["total_tokens"] == (120 if fail else 170)
     assert (store.load_session(SID).checkpoint is None) == fail
+
+
+def test_manual_compact_ignores_unfinished_turn_and_keeps_recovery(tmp_path):
+    store = SessionStore(tmp_path / "config")
+    model = Script(1)
+    model.fail[1] = SnowError("model_request_failed", "interrupted")
+    entry = replace(ENTRY, context_window=2400)
+    committed = history()
+    c = controller(tmp_path, store, entry)
+    try:
+        s = session(tmp_path, model, entry, committed)
+        c.commit_finished_turn(s, user_text="inspect", reply="done")
+        events = asyncio.run(collect(c.run_turn(s, "unfinished-secret-prompt", "key")))
+        assert isinstance(events[-1], TurnFailed)
+        assert s.conversation_history == committed
+        assert statuses(manual(s, c))[-1] == "completed"
+        loaded = store.load_session(SID)
+        assert loaded.checkpoint is not None
+        assert loaded.checkpoint.end <= len(committed)
+        assert "unfinished-secret-prompt" not in str(model.summaries)
+        assert loaded.unfinished is not None
+        assert loaded.unfinished.request.user_text == "unfinished-secret-prompt"
+        model.fail.clear()
+        resumed = asyncio.run(
+            collect(c.run_turn(s, "unfinished-secret-prompt", "key", resume=True))
+        )
+        assert isinstance(resumed[-1], TurnFinished)
+        c.commit_finished_turn(s, user_text="unfinished-secret-prompt", reply=resumed[-1].reply)
+        final = store.load_session(SID)
+        assert final.turn_count == 2 and final.unfinished is None
+    finally:
+        c.close()

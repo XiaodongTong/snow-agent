@@ -129,7 +129,10 @@ async def stream_single_turn(
         )
         return
 
+    stop_unfinished = getattr(persistence, "stop_unfinished", None)
     if is_stopping():
+        if stop_unfinished is not None:
+            stop_unfinished("cancelled")
         if turn.initial_notifications:
             requeue_unclaimed(turn.initial_notifications)
         event = TurnCancelled((), rolled_back_notifications=turn.initial_notifications)
@@ -150,6 +153,9 @@ async def stream_single_turn(
         try:
             api_key = key_reader(entry)
         except SnowError as err:
+            if stop_unfinished is not None:
+                stop_unfinished("failed", err.code)
+            _attach_pending_details(err, persistence)
             if turn.initial_notifications:
                 requeue_unclaimed(turn.initial_notifications)
             pause = has_pending_inbox()
@@ -172,6 +178,8 @@ async def stream_single_turn(
             )
             return
 
+    savepoint = getattr(session, "turn_savepoint", None)
+    restore = savepoint() if persistence is not None and callable(savepoint) else None
     claimed = False
     terminal: TurnEvent | None = None
     try:
@@ -192,6 +200,8 @@ async def stream_single_turn(
         if not is_active():
             _record(TurnExecutionResult(outcome="cancelled"))
             return
+        if stop_unfinished is not None:
+            stop_unfinished("failed", err.code)
         _attach_pending_details(err, persistence)
         rolled = turn.initial_notifications if not claimed else ()
         failure = TurnFailed(
@@ -217,11 +227,16 @@ async def stream_single_turn(
         if not is_active():
             _record(TurnExecutionResult(outcome="cancelled"))
             return
+        if restore is not None:
+            restore()
         err = SnowError(
             "model_request_failed",
             "The turn failed unexpectedly.",
             next_steps=("Retry the task; if it persists, switch models.",),
         )
+        if stop_unfinished is not None:
+            stop_unfinished("failed", err.code)
+        _attach_pending_details(err, persistence)
         failure = TurnFailed(
             err.code,
             err.message,
@@ -250,6 +265,9 @@ async def stream_single_turn(
             "The agent turn ended without a terminal event.",
             next_steps=("Retry the task; if it persists, switch models.",),
         )
+        if stop_unfinished is not None:
+            stop_unfinished("failed", err.code)
+        _attach_pending_details(err, persistence)
         failure = TurnFailed(err.code, err.message, tuple(err.next_steps or ()), ())
         yield failure, True
         _record(
@@ -282,7 +300,6 @@ async def stream_single_turn(
             except SnowError as err:
                 persist_error = err
                 persist_error.details.setdefault("files", [dict(item) for item in files])
-                await on_persist_failed(persist_error)
             except Exception as exc:  # noqa: BLE001 - separate execution from save failure
                 persist_error = SnowError(
                     "session_persist_failed",
@@ -290,11 +307,18 @@ async def stream_single_turn(
                     next_steps=("Check disk space and permissions, then inspect the session.",),
                     details={"files": [dict(item) for item in files], "reason": str(exc)},
                 )
-                await on_persist_failed(persist_error)
             else:
                 committed = True
                 turn_no = int(stored["turn_no"])
                 await on_committed(stored, terminal)
+            if persist_error is not None:
+                # The saved delta is now the only copy to add on retry.
+                if restore is not None:
+                    restore()
+                if stop_unfinished is not None:
+                    stop_unfinished("failed", "session_persist_failed")
+                _attach_pending_details(persist_error, persistence)
+                await on_persist_failed(persist_error)
         _record(
             TurnExecutionResult(
                 outcome="finished",
@@ -346,6 +370,7 @@ async def stream_single_turn(
         session, "usage_snapshot", None
     )
     cancel_err = _cancelled_error(files)
+    _attach_pending_details(cancel_err, persistence)
     attach_requested_usage(cancel_err.details, usage)
     _record(
         TurnExecutionResult(
@@ -383,7 +408,8 @@ def _attach_pending_details(err: SnowError, persistence: Any) -> None:
     pending = getattr(persistence, "pending", None) if persistence is not None else None
     if pending is not None:
         err.details.setdefault("session_id", persistence.session_id)
-        err.details.setdefault("recovery", pending.recovery.public())
+        if pending.recovery is not None:
+            err.details.setdefault("recovery", pending.recovery.public())
 
 
 def _cancelled_error(files: tuple[dict[str, str], ...]) -> SnowError:

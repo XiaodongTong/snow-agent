@@ -76,12 +76,16 @@ def until(predicate):
 def test_first_turn_background_exit_reconnect_and_reap(tmp_path, provider):
     sid = command(tmp_path, "create", stdin="hold one")["session_id"]
     assert_private(live.endpoint(sid), 0o600)
-    assert not SessionStore().get_session_meta(sid)
+    until(lambda: SessionStore().get_session_meta(sid) is not None)
+    meta = SessionStore().get_session_meta(sid)
+    assert meta.title == "hold one" and meta.message_count == meta.turn_count == 0
     row = command(tmp_path, "list", "--cwd", str(tmp_path))["sessions"][0]
     assert row["live"] == "running" and row["session_id"] == sid
     assert not command(tmp_path, "list", "--cwd", str(tmp_path.parent))["sessions"]
     until(lambda: "started hold one" in live.request(sid, "show")["preview"])
-    assert "started hold one" in command(tmp_path, "show", sid)["session"]["preview"]
+    shown = command(tmp_path, "show", sid)
+    assert "started hold one" in shown["session"]["preview"]
+    assert shown["unfinished"]["state"] == "running" and not shown["turns"]
     for exit_by in ("ctrl_d", "slash_exit", "eof"):
         cli = PtyCli(["agent", "chat", "--session", sid], env={}, cwd=tmp_path)
         try:
@@ -130,6 +134,25 @@ def test_background_exit_modal_ctrl_c_stops_and_exits(tmp_path, provider):
     finally:
         cli.close()
     until(lambda: not live.endpoint(sid).exists())
+    saved = SessionStore().load_session(sid)
+    assert saved.turn_count == 0 and saved.unfinished.state == "cancelled"
+    cli = PtyCli(["agent", "chat", "--continue"], env={}, cwd=tmp_path)
+    try:
+        cli.wait_for("not committed", timeout=10)
+        assert "started hold cancel" in cli.screen_text()
+        assert live.status(sid)["title"] == "hold cancel" and len(provider.chat_requests) == 1
+        _press(cli, "/resume " + sid, "\r", gap=0.15)
+        _press(cli, "finish now", "\r", gap=0.15)
+        cli.wait_for("result finish now", timeout=10)
+        assert "session_not_found" not in cli.screen_text()
+        _press(cli, "/exit", "\r", gap=0.15)
+        assert cli.wait_exit() == 0
+    finally:
+        cli.close()
+    until(lambda: not live.endpoint(sid).exists())
+    saved = SessionStore().load_session(sid)
+    assert saved.turn_count == 1 and saved.unfinished is None
+    assert len(provider.chat_requests) == 2
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
@@ -419,6 +442,7 @@ def test_new_and_resume_both_keep_original_hosts_and_queues(tmp_path, provider):
         _press(cli, "/new", "\r", gap=0.15)
         until(lambda: len(live.discover(str(tmp_path))) == 2)
         (second,) = set(live.discover(str(tmp_path))) - {first}
+        assert [row["session_id"] for row in command(tmp_path, "list")["sessions"]] == [first]
         # The PTY sends no cursor reports. Wait for the fallback scroll before Enter.
         cli.wait_for_raw(re.compile(rb"\x1b\[39A\r"))
         _press(cli, "hold second", "\r", gap=0.15)

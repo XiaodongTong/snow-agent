@@ -292,6 +292,56 @@ def test_pending_pause_restores_exact_batch_once(tmp_path):
         c.close()
 
 
+def test_unfinished_turn_visibility_for_history_recall(tmp_path):
+    store = SessionStore(tmp_path / "db")
+    (tmp_path / "note.txt").write_text("unfinished-only-fact")
+    c = controller(tmp_path, store)
+    try:
+        committed_session = root(tmp_path, Script("committed-reply"))
+        assert isinstance(
+            asyncio.run(collect(c.run_turn(committed_session, "committed-q", "key")))[-1],
+            TurnFinished,
+        )
+        c.commit_finished_turn(committed_session, user_text="committed-q", reply="committed-reply")
+        failed_session = root(
+            tmp_path,
+            Script(
+                [ToolCall("r1", "Read", {"file_path": "note.txt"})],
+                SnowError("model_request_failed", "interrupted"),
+            ),
+            committed_session.conversation_history,
+        )
+        assert isinstance(
+            asyncio.run(collect(c.run_turn(failed_session, "read note", "key")))[-1],
+            TurnFailed,
+        )
+        assert len(failed_session.conversation_history) == 2
+        loaded = store.load_session(SID)
+        assert len(loaded.messages) == 2
+        assert loaded.unfinished is not None and len(loaded.unfinished.request.messages) == 3
+
+        # Resuming the unfinished turn can recall the restored paired tool output.
+        resumed = root(tmp_path, Script([read(4)], "ok"), loaded.messages)
+        events = asyncio.run(collect(c.run_turn(resumed, "read note", "key", resume=True)))
+        assert isinstance(events[-1], TurnFinished)
+        assert "unfinished-only-fact" in payload(resumed.adapter.requests[1][0])["data"]["text"]
+    finally:
+        c.close()
+
+    # Discarding the unfinished turn keeps it out of committed history recall.
+    c2 = controller(tmp_path, store, loaded=store.load_session(SID))
+    try:
+        assert c2.pending is not None
+        c2.save_pending(None)
+        assert store.load_session(SID).unfinished is None
+        fresh = root(tmp_path, Script([search("unfinished-only-fact")], "ok"), loaded.messages)
+        events = asyncio.run(collect(c2.run_turn(fresh, "check recall", "key")))
+        assert isinstance(events[-1], TurnFinished)
+        assert payload(fresh.adapter.requests[1][0])["data"]["hits"] == []
+    finally:
+        c2.close()
+
+
 def test_failure_cancel_and_new_session_drop_hits(tmp_path, monkeypatch):
     script = Script([search("discard")], SnowError("failed", "error"), [search("discard")], "ok")
     session = root(tmp_path, script)

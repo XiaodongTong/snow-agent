@@ -461,7 +461,14 @@ def test_agent_run_json_names_an_untrusted_certificate(tmp_path, snow_config, ca
     details = dict(error["details"])
     assert details.pop("cause") == "SSLCertVerificationError"
     assert isinstance(details.pop("verify_code"), int)
+    sid = details.pop("session_id")
+    assert sid.startswith("s-")
     assert details == {**_CERTIFICATE_DETAILS, "files": []}
+    saved = SessionStore(snow_config).load_session(sid)
+    assert saved.turn_count == saved.message_count == 0
+    assert saved.unfinished.state == "failed"
+    assert saved.unfinished.error_code == "model_certificate_verification_failed"
+    assert saved.unfinished.request.user_text == _USER
     assert len(_model_errors(output.err)) == 1
     assert "agent_transport_retry" not in output.err
     assert requests == []
@@ -535,7 +542,12 @@ def test_agent_run_json_exhausts_empty_continuations(
         assert details["status"] == "incomplete"
     assert details["usage"]["requests"] == 3
     assert details["usage"]["output_tokens"] == 96768
-    assert not SessionStore(snow_config).db_path.exists()
+    store = SessionStore(snow_config)
+    row, = store.list_sessions()["sessions"]
+    assert row.turn_count == row.message_count == 0
+    unfinished = store.load_session(row.session_id).unfinished
+    assert unfinished.state == "failed" and unfinished.error_code == payload["error"]["code"]
+    assert unfinished.request.user_text == _USER
     assert "agent_transport_retry" not in output.err
     records = [
         json.loads(line.split("agent_model_response ", 1)[1])
@@ -655,7 +667,12 @@ def test_agent_run_json_stream_interruption(
     assert len(requests) == len(RETRY_DELAYS_S) + 1
     assert urlsplit(requests[0][0]).query == f"token={_QUERY}"
     assert not (workspace / "unexpected.txt").exists()
-    assert not SessionStore(snow_config).db_path.exists()
+    store = SessionStore(snow_config)
+    row, = store.list_sessions()["sessions"]
+    assert row.turn_count == row.message_count == 0
+    unfinished = store.load_session(row.session_id).unfinished
+    assert unfinished.state == "failed" and unfinished.error_code == payload["error"]["code"]
+    assert unfinished.request.user_text == _USER
     assert _model_errors(output.err)[0]["code"] == "model_stream_interrupted"
     assert all(marker not in str(output) for marker in (_KEY, _QUERY, _BODY, _USER))
 

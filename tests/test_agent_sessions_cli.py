@@ -10,6 +10,7 @@ commands. The store lives under an isolated ``SNOW_AGENT_CONFIG_DIR``.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shlex
@@ -345,7 +346,7 @@ def test_request_metrics_follow_assistant_steps_across_batches_and_resume(
     assert last["progress"]["scope"] == 7 and last["progress"]["answer"] == 8
 
 
-def test_run_turn_failure_writes_no_session(
+def test_run_turn_failure_preserves_input_outside_committed_messages(
     models_yaml: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     from snow_agent.core.errors import SnowError
@@ -371,7 +372,71 @@ def test_run_turn_failure_writes_no_session(
     assert payload["error"]["code"] == "model_auth_failed"
     assert "session_id" not in payload
     code, payload = json_out(capsys, "agent", "sessions", "list", "--json")
-    assert payload["sessions"] == []
+    row, = payload["sessions"]
+    assert row["title"] == "doomed turn" and row["turn_count"] == row["message_count"] == 0
+    show = ("agent", "sessions", "show", row["session_id"])
+    code, saved = json_out(capsys, *show, "--messages", "--json")
+    assert code == 0 and saved["messages"] == saved["turns"] == []
+    assert saved["unfinished"]["user_preview"] == "doomed turn"
+    assert saved["unfinished"]["state"] == "failed"
+    assert saved["unfinished"]["error_code"] == "model_auth_failed"
+    code, text, _ = cli(capsys, *show)
+    assert code == 0 and "unfinished: failed [model_auth_failed]" in text
+
+
+@pytest.mark.parametrize("extra", [(), ("also verify",)])
+def test_run_continues_failed_tool_turn_once(models_yaml, workspace, monkeypatch, capsys, extra):
+    from snow_agent.core.errors import SnowError
+    from snow_agent.core.model_messages import NeutralMessage, ToolCall, ToolCallPart
+
+    requests = []
+
+    class InterruptedAdapter(RecordingAdapter):
+        async def stream(self, history, tools, api_key, *, thinking=None):
+            requests.append(list(history))
+            if len(requests) == 1:
+                args = {"file_path": "saved.txt", "content": "once"}
+                yield ToolCall("write", "Write", args)
+                yield AssistantDone(NeutralMessage("assistant", (
+                    ToolCallPart("write", "Write", args, json.dumps(args)),
+                )))
+                yield StreamDone()
+            elif len(requests) == 2:
+                yield AdapterTextDelta("progress before failure")
+                raise SnowError("model_request_failed", "failed")
+            else:
+                yield AdapterTextDelta("finished")
+                yield AssistantDone({"role": "assistant", "content": "finished"})
+                yield StreamDone()
+
+    monkeypatch.setattr(agent_loop, "build_adapter", InterruptedAdapter)
+    run = ("agent", "run", "--config", str(models_yaml), "--cwd", str(workspace), "--json")
+    code, result = json_out(capsys, *run, "first task")
+    assert code == 1, result
+    sid = result["error"]["details"]["session_id"]
+    show = ("agent", "sessions", "show", sid, "--messages", "--json")
+    code, result = json_out(capsys, *show)
+    assert code == 0 and result["unfinished"]["reply_preview"] == "progress before failure"
+    assert result["unfinished"]["tool_call_count"] == 1
+    assert result["session"]["summary"] == "progress before failure"
+    (workspace / "saved.txt").write_text("external edit")
+    target = ("--session", sid) if extra else ("--continue",)
+    if not extra:
+        monkeypatch.setattr("sys.stdin", io.StringIO())
+    code, result = json_out(capsys, *run, *target, *extra)
+    assert code == 0, result
+    assert result["files"] == [{"path": "saved.txt", "change": "created"}]
+    assert (workspace / "saved.txt").read_text() == "external edit"
+    assert len(requests) == 3 and sum(m.role == "tool" for m in requests[-1]) == 1
+    if extra:
+        assert requests[-1][-1].display_text() == extra[0]
+    code, result = json_out(capsys, *show)
+    assert code == 0 and "unfinished" not in result
+    assert result["session"]["title"] == result["turns"][0]["user_preview"] == "first task"
+    assert result["session"]["turn_count"] == 1
+    assert [m["role"] for m in result["messages"]] == [
+        "user", "assistant", "tool", "assistant", *(["user"] if extra else []), "assistant",
+    ]
 
 
 # ---- error matrix -----------------------------------------------------------------------

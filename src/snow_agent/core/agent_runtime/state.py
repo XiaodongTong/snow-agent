@@ -14,6 +14,7 @@ from ..agent_models import ModelEntry, ModelsConfig, ThinkingChoice
 from ..agent_plan import AUTO, InteractionRequest
 from ..agent_recovery import PendingRequest, Recovery
 from ..agent_session_store import ReplayTurn, SessionStore
+from ..agent_unfinished import UnfinishedTurn
 from ..agent_usage import ContextUsageSnapshot
 from ..agent_worktree import WorktreeContext
 from ..errors import SnowError
@@ -109,6 +110,8 @@ class SessionInfo:
     notes: tuple[str, ...] = ()
     orphaned_background: tuple[tuple[str, str], ...] = ()
     worktree: WorktreeContext | None = None
+    title: str = ""
+    unfinished: UnfinishedTurn | None = None
 
 
 @dataclass(frozen=True)

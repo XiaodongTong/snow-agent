@@ -371,6 +371,7 @@ class GoalDriver:
             owner="goal",
             source=source,
         )
+        self.loop.start_turn(turn)
         slot = TurnOutcomeSlot()
         async for event, _pause in stream_single_turn(
             session=self.binding.session,

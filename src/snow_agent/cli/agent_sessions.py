@@ -39,7 +39,7 @@ def _format_moment(value: str | None) -> str:
 
 
 def _title_label(session: dict) -> str:
-    return session.get("title") or "(untitled)"
+    return session.get("title") or session["session_id"]
 
 
 def _next_page_command(options: dict, cursor: str) -> str:
@@ -116,24 +116,34 @@ def _cmd_agent_sessions_show(parsed: ParsedInvocation) -> int:
         deadline = recovery["retry_at"]
         print(f"model request: {limit}" + (f" · retry at {deadline}" if deadline else ""))
     for turn in result.get("turns") or []:
-        print(
-            f"  #{turn['turn_no']} {_format_moment(turn.get('created_at'))}"
-            f"  {turn.get('model_id')}  {turn.get('tool_call_count', 0)} tool call(s)"
-        )
-        print(f"    user: {turn.get('user_preview')}")
-        files = turn.get("files") or []
-        if files:
-            listing = ", ".join(
-                f"{item.get('path')} ({item.get('change')})" for item in files
-            )
-            print(f"    files: {listing}")
-        print(f"    reply: {turn.get('reply_preview')}")
+        _print_turn(f"#{turn['turn_no']}", turn)
+    unfinished = result.get("unfinished")
+    if unfinished:
+        label = f"unfinished: {unfinished['state']}"
+        if code := unfinished.get("error_code"):
+            label += f" [{code}]"
+        _print_turn(label, unfinished)
     print(f"created: {_format_moment(session.get('created_at'))}")
     print(f"updated: {_format_moment(session.get('updated_at'))}")
     print(f"  next: snow-agent agent chat --session {session['session_id']}")
-    task = "" if recovery is not None else " 'TEXT'"
+    task = "" if recovery is not None or unfinished else " 'TEXT'"
     print(f"  next: snow-agent agent run --session {session['session_id']}{task}")
     return 0
+
+
+def _print_turn(label: str, turn: dict) -> None:
+    info = [label, _format_moment(turn.get("created_at"))]
+    if turn.get("updated_at"):
+        info.append(f"updated {_format_moment(turn['updated_at'])}")
+    if turn.get("model_id"):
+        info.append(turn["model_id"])
+    info.append(f"{turn.get('tool_call_count', 0)} tool call(s)")
+    _stream("  " + "  ".join(info) + "\n")
+    _stream(f"    user: {turn.get('user_preview')}\n")
+    if files := turn.get("files"):
+        listing = ", ".join(f"{item.get('path')} ({item.get('change')})" for item in files)
+        _stream(f"    files: {listing}\n")
+    _stream(f"    reply: {turn.get('reply_preview')}\n")
 
 
 def _cmd_agent_sessions_delete(parsed: ParsedInvocation) -> int:

@@ -62,9 +62,16 @@ class Binding:
             self.replaying = True
             snap = self.snapshot
             turns = []
+            unfinished = None
             if snap.persisted:
                 # A turn committed after the greeting is delivered by the stream.
                 history = SessionStore().load_session(sid, include_turns=True)
+                # Running turns already arrive on the live stream. Only replay a
+                # stopped turn from storage, including an abandoned running row.
+                if snap.request_paused and snap.pending_request.recovery is None:
+                    unfinished = history.unfinished
+                    if unfinished and unfinished.state == "running":
+                        unfinished = replace(unfinished, state="interrupted")
                 count = 0
                 for turn in history.turns:
                     if not turn.buddy or turn.messages:
@@ -75,6 +82,7 @@ class Binding:
             self.info = replace(
                 unpack(hello["info"]),
                 turns=tuple(turns),
+                unfinished=unfinished,
                 total_turns=snap.turn_count,
                 entry=snap.entry,
                 thinking=snap.thinking,
@@ -229,7 +237,7 @@ class ChatConnection:
             self.command("clear_outcome")
 
     def retry_request(self, *, automatic=False):
-        if not automatic or (self.pending_request and not self.turn_running):
+        if not automatic or (self.request_paused and self.pending_request.recovery is not None):
             self.command("retry_request", automatic=automatic)
 
     def attach_loop(self):
@@ -343,10 +351,11 @@ class ChatConnection:
         )
 
     def request_switch_to_resumed(self, sid, *, config=None, on_done=None):
-        if sid != self.session_id or not self.reader or self.reader.done():
-            return self.switch(
-                rt.RuntimeSpec(session_id=sid, config_path=self.config_path), "resume", on_done
-            )
+        if sid == self.session_id and self.reader and not self.reader.done():
+            return self.info
+        return self.switch(
+            rt.RuntimeSpec(session_id=sid, config_path=self.config_path), "resume", on_done
+        )
 
     def list_buddy_sessions(self):
         return buddies.list_buddy_sessions(SessionStore(), self.cwd)

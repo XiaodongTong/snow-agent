@@ -77,6 +77,13 @@ from .agent_tool_results import bounded_tool_result
 from .agent_tool_schemas import HISTORY_SCHEMAS
 from .agent_tools import FileChange, WorkspaceTools
 from .agent_transport_retry import TransportRetries
+from .agent_turn_boundary import (
+    OpenStep,
+    SaveUnfinished,
+    reclaim_delivery,
+    resume_view,
+    rollback_inputs,
+)
 from .agent_turn_journal import TurnJournal
 from .agent_usage import ContextUsageSnapshot, SessionUsageTracker, resolve_context_window
 from .agent_workspace_changes import TurnChanges, WorkspaceObserver
@@ -115,6 +122,7 @@ class AgentSession:
 
     supports_model_recovery = True
     supports_turn_journal = True
+    supports_unfinished_turns = True
 
     def __init__(
         self,
@@ -507,6 +515,22 @@ class AgentSession:
         finally:
             self._running = False
 
+    def turn_savepoint(self) -> Callable[[], None]:
+        """Restore a completed turn's in-memory baseline if the store cannot commit it."""
+        history, checkpoint = self.conversation_history, self.checkpoint
+        progress, excerpts = self._committed_progress, self._result_excerpts
+        turns = self._usage_tracker.session_turns
+
+        def restore() -> None:
+            self.checkpoint = checkpoint
+            self._result_excerpts = excerpts
+            self._committed_progress = progress
+            self._restore_history(history)
+            self._usage_tracker.session_turns = turns
+            self._usage_tracker.rollback_turn()
+
+        return restore
+
     def _append_message(self, message: NeutralMessage) -> None:
         if self._journal is not None:
             self._journal.message(message)
@@ -520,6 +544,7 @@ class AgentSession:
         initial_notifications: Sequence[BackgroundDelivery] = (),
         pending: PendingRequest | None = None,
         save_recovery: SaveRecovery | None = None,
+        save_unfinished: SaveUnfinished | None = None,
         display_text: str | None = None,
         recovery_owner: str = "turn",
         journal: TurnJournal | None = None,
@@ -577,14 +602,73 @@ class AgentSession:
             committed = True
             return self._usage_tracker.finish_turn()
 
-        async def save_boundary(saved_files: tuple[FileChange, ...] | None = None) -> None:
-            if save_recovery is not None and recovery is not None:
-                save_recovery(PendingRequest(
-                    recovery, self.conversation_history[len(snapshot):],
-                    saved_files if saved_files is not None else await files(final=False),
-                    display_text if display_text is not None else user_text,
-                    self.mode, recovery_owner, continuation,
-                ))
+        step = OpenStep()
+        resuming = pending is not None and pending.recovery is None
+        original = pending.user_text if pending else (
+            display_text if display_text is not None else user_text
+        )
+
+        def request_history() -> list[NeutralMessage]:
+            if resuming:
+                return resume_view(self._history, self._primer_count + retained)
+            return continuation.history(self._history)
+
+        async def save_boundary(
+            saved_files: tuple[FileChange, ...] | None = None,
+            state: str = "running", error_code: str | None = None,
+        ) -> None:
+            schedule = recovery
+            if state == "failed" or (state == "cancelled" and step.text):
+                schedule = None
+            if schedule is not None:
+                if save_recovery is None or (state == "cancelled" and not injected_steers):
+                    return
+            elif save_unfinished is None:
+                return
+            delta = self.conversation_history[len(snapshot):]
+            if schedule is None:
+                delta = step.paired(delta)
+            if state != "running":
+                delta = rollback_inputs(delta, retained - len(snapshot))
+            request = PendingRequest(
+                schedule, delta,
+                saved_files if saved_files is not None else await files(final=False),
+                original, self.mode, recovery_owner, continuation,
+            )
+            if schedule is not None:
+                # Keep the controller's quota record in sync before it converts
+                # cancellation to an unfinished turn or preserves a timed wait.
+                save_recovery(request)
+            else:
+                save_unfinished(request, state, error_code)
+
+        async def abort(error: SnowError | None = None) -> TurnFailed | TurnCancelled:
+            rolled_bg = self._requeue_background(turn_token)
+            if error is None:
+                terminated_bg = self._terminate_turn_background(turn_token)
+                await self._settle_subagents()
+                if terminated_bg:
+                    await asyncio.to_thread(
+                        self._observer.flush, [item.command_id for item in terminated_bg]
+                    )
+            saved_files = await files()
+            await save_boundary(
+                saved_files, "failed" if error else "cancelled", error.code if error else None
+            )
+            self._restore_history(snapshot)
+            self._usage_tracker.rollback_turn()
+            if error is not None:
+                return TurnFailed(
+                    error.code, error.message, tuple(error.next_steps), saved_files,
+                    rolled_back_steers=tuple(injected_steers),
+                    usage=self._usage_tracker.snapshot(), rolled_back_notifications=rolled_bg,
+                    details=error.details,
+                )
+            return TurnCancelled(
+                saved_files, rolled_back_steers=tuple(injected_steers),
+                usage=self._usage_tracker.snapshot(), rolled_back_notifications=rolled_bg,
+                terminated_background=terminated_bg,
+            )
 
         self._journal = journal
         try:
@@ -607,11 +691,16 @@ class AgentSession:
                 for message in pending.messages:
                     self._append_message(message)
                 self._progress.resume(pending.messages)
+                if self._background is not None:
+                    reclaim_delivery(self._background, turn_token, pending)
+            retained = len(self._history) - self._primer_count
             request_no = sum(m.role == "assistant" for m in pending.messages) if pending else 0
             retry_at = recovery.retry_at if recovery is not None else None
             report_retry = False
             transport = TransportRetries()
             continuation = pending.continuation if pending else ResponseContinuation()
+            if resuming:
+                await save_boundary()
             while True:  # no request limit: until a final answer, cancel or error
                 # ``forced``: a steer ended the recovery wait before its deadline.
                 forced = False
@@ -626,9 +715,7 @@ class AgentSession:
                     retry_at = None
                     report_retry = False
                 if self._cancel_event.is_set():
-                    yield await self._cancel_turn(
-                        snapshot, changes, injected_steers, turn_token
-                    )
+                    yield await abort()
                     return
                 if self._inbox.has_steers:
                     # Paired history: the steer joins the next request instead
@@ -639,7 +726,7 @@ class AgentSession:
                         yield SteerInjected(items=steers)
                 attempted = False
                 async for progress in compactor.process(
-                    continuation.history(self._history), self._primer_count,
+                    request_history(), self._primer_count,
                     self._schemas(), self._adapter, api_key, self._thinking, self._cancel_event,
                     turn_start=len(snapshot), overflow_size=overflow_size,
                     project=self._project(),
@@ -655,20 +742,14 @@ class AgentSession:
                     for ev in events:
                         yield ev
                     request = compactor.prepare(
-                        continuation.history(self._history), self._primer_count, request.tools
+                        request_history(), self._primer_count, request.tools
                     )
                 if self._cancel_event.is_set():
-                    yield await self._cancel_turn(
-                        snapshot, changes, injected_steers, turn_token
-                    )
+                    yield await abort()
                     return
                 if overflow_size is not None:
                     if request.budget.input_tokens >= overflow_size:
-                        err = context_overflow()
-                        yield await self._fail_turn(
-                            err.code, err.message, err.next_steps, snapshot, changes,
-                            injected_steers, turn_token,
-                        )
+                        yield await abort(context_overflow())
                         return
                     retried, overflow_size = True, None
                 if journal is not None:
@@ -683,7 +764,7 @@ class AgentSession:
                 anext_task: asyncio.Future[Any] | None = None
                 cancel_task = loop.create_task(self._cancel_event.wait())
                 steer_task = loop.create_task(self._inbox.wait_for_steer())
-                text_parts: list[str] = []
+                step = OpenStep()
                 batch: list[AdapterToolCall | ToolCallInvalid] = []
                 assistant_message: Any = None
                 done = StreamDone()
@@ -696,9 +777,7 @@ class AgentSession:
                             steer_task if assistant_message is None else None,
                         )
                         if event is CANCELLED:
-                            yield await self._cancel_turn(
-                                snapshot, changes, injected_steers, turn_token
-                            )
+                            yield await abort()
                             return
                         if event is STEER_REQUESTED:
                             if self._inbox.has_steers:
@@ -709,7 +788,7 @@ class AgentSession:
                         timer.observe(event)
                         if isinstance(event, AdapterTextDelta):
                             visible |= bool(event.text)
-                            text_parts.append(event.text)
+                            step.text.append(event.text)
                             yield TextDelta(event.text)
                         elif isinstance(event, AdapterThinkingDelta):
                             # Display only. Keep reasoning out of the reply.
@@ -741,6 +820,7 @@ class AgentSession:
                     await shutdown_request(stream, anext_task, cancel_task, steer_task)
                 if redirected:
                     # Partial response stays local; the loop start joins the steer.
+                    step.text.clear()
                     continue
                 if (
                     failure is not None and failure.code == "model_context_overflow"
@@ -765,6 +845,7 @@ class AgentSession:
                 if await transport.again(
                     failure, assistant_message is None, self._cancel_event, self._inbox
                 ):
+                    step.text.clear()
                     yield TransportRetry()
                     continue
                 if failure is not None and recovery is not None and save_recovery is not None:
@@ -782,7 +863,7 @@ class AgentSession:
                         details=failure.details,
                     )
                     return
-                text = "".join(text_parts)
+                text = "".join(step.text)
                 if failure is None:
                     try:
                         continuation, response, reply, batch = continuation.finish(
@@ -791,18 +872,13 @@ class AgentSession:
                     except SnowError as err:
                         failure = err
                 if failure is not None:
-                    yield await self._fail_turn(
-                        failure.code, failure.message, failure.next_steps, snapshot,
-                        changes, injected_steers, turn_token, details=failure.details,
-                    )
+                    yield await abort(failure)
                     return
 
                 transport.reset()
-                if recovery is not None:
-                    recovery = replace(
-                        recovery, retry_at=None, short_attempts=0, short_seconds=0,
-                        deferred=(), waiting=True,
-                    )
+                resuming = False
+                recovery = None
+                step.text.clear()
                 retried = False
                 if not response:
                     yield UsageUpdated(self._usage_tracker.snapshot())
@@ -831,6 +907,9 @@ class AgentSession:
                     )
                 for message in response:
                     self._append_message(message)
+                step.calls = batch
+                if batch:
+                    await save_boundary()
                 # Include this response in the context estimate.
                 self._usage_tracker.update_context(
                     (*request.messages, *response),
@@ -839,9 +918,7 @@ class AgentSession:
                 yield UsageUpdated(self._usage_tracker.snapshot())
                 if not batch:
                     if self._cancel_event.is_set():
-                        yield await self._cancel_turn(
-                            snapshot, changes, injected_steers, turn_token
-                        )
+                        yield await abort()
                         return
                     events = self._drain_boundary(injected_steers, turn_token)
                     if events or done.output_limited:
@@ -851,16 +928,14 @@ class AgentSession:
                         continue
                     finished_files = await files()
                     if self._cancel_event.is_set():
-                        yield await self._cancel_turn(
-                            snapshot, changes, injected_steers, turn_token
-                        )
+                        yield await abort()
                         return
+                    await save_boundary(finished_files)
                     reply = continued_reply(self._history, reply)
                     yield TurnFinished(reply, finished_files, usage=commit())
                     return
 
-                completed: dict[int, dict[str, Any]] = {}
-                completed_images: dict[int, tuple[ImagePart, ...]] = {}
+                completed, completed_images = step.completed, step.images
                 batch_stream = run_batch(
                     batch,
                     execute=lambda call, view=view, imgs=completed_images: self._run_tool(
@@ -897,24 +972,18 @@ class AgentSession:
                 except Exception:  # noqa: BLE001 - a broken tool round must
                     # not escape the loop and corrupt the session state
                     self._interrupt_tools()
-                    yield await self._fail_turn(
+                    yield await abort(SnowError(
                         "tool_execution_failed",
                         "Tool batch processing failed unexpectedly; the turn was"
                         " stopped and the conversation restored.",
                         ("Retry the task; if it persists, simplify it.",),
-                        snapshot,
-                        changes,
-                        injected_steers,
-                        turn_token,
-                    )
+                    ))
                     return
                 if self._cancel_event.is_set():
                     # Cancelled between or during tool calls (the interrupted
                     # call's result was discarded): the snapshot restore keeps
                     # the protocol history free of half-paired tool calls.
-                    yield await self._cancel_turn(
-                        snapshot, changes, injected_steers, turn_token
-                    )
+                    yield await abort()
                     return
                 metrics = timer.metrics(
                     request_no, request.budget, calls=len(results),
@@ -924,24 +993,23 @@ class AgentSession:
                 paired = neutral_tool_results(batch, results, result_images)
                 index = len(self._history) - self._primer_count - 1
                 assistant = replace(self._history[-1], request_metrics=metrics)
-                step = self._progress.step(index, assistant, paired)
-                self._history[-1] = replace(assistant, progress=step)
+                progress = self._progress.step(index, assistant, paired)
+                self._history[-1] = replace(assistant, progress=progress)
                 self._history.extend(paired)
                 project = self._project()
                 if project is not None:
                     project.observe(len(self._history) - self._primer_count)
-                for ev in self._drain_boundary(injected_steers, turn_token):
-                    yield ev
+                events = self._drain_boundary(injected_steers, turn_token)
                 await save_boundary()
+                for ev in events:
+                    yield ev
         except SnowError:
             self._restore_history(snapshot)
             self._usage_tracker.rollback_turn()
             raise
         except asyncio.CancelledError:
             self._interrupt_tools()
-            yield await self._cancel_turn(
-                snapshot, changes, injected_steers, turn_token
-            )
+            yield await abort()
         except GeneratorExit:
             if committed:
                 raise
@@ -1066,56 +1134,6 @@ class AgentSession:
         if self._background is None:
             return ()
         return self._background.terminate_turn(turn_token)
-
-    async def _fail_turn(
-        self,
-        code: str,
-        message: str,
-        next_steps: Sequence[str],
-        snapshot: tuple[NeutralMessage, ...],
-        changes: TurnChanges,
-        injected_steers: list[InboxItem],
-        turn_token: object,
-        details: dict[str, Any] | None = None,
-    ) -> TurnFailed:
-        self._restore_history(snapshot)
-        self._usage_tracker.rollback_turn()
-        rolled_bg = self._requeue_background(turn_token)
-        return TurnFailed(
-            code,
-            message,
-            next_steps=tuple(next_steps),
-            files=await changes.refresh(final=True),
-            rolled_back_steers=tuple(injected_steers),
-            usage=self._usage_tracker.snapshot(),
-            rolled_back_notifications=rolled_bg,
-            details=details,
-        )
-
-    async def _cancel_turn(
-        self,
-        snapshot: tuple[NeutralMessage, ...],
-        changes: TurnChanges,
-        injected_steers: list[InboxItem],
-        turn_token: object,
-    ) -> TurnCancelled:
-        self._restore_history(snapshot)
-        self._usage_tracker.rollback_turn()
-        rolled_bg = self._requeue_background(turn_token)
-        terminated_bg = self._terminate_turn_background(turn_token)
-        await self._settle_subagents()
-        if terminated_bg:
-            # Their exit notices may still be in flight; settle them in this turn.
-            await asyncio.to_thread(
-                self._observer.flush, [item.command_id for item in terminated_bg]
-            )
-        return TurnCancelled(
-            await changes.refresh(final=True),
-            rolled_back_steers=tuple(injected_steers),
-            usage=self._usage_tracker.snapshot(),
-            rolled_back_notifications=rolled_bg,
-            terminated_background=terminated_bg,
-        )
 
     def _drain_boundary(
         self, injected: list[InboxItem], turn_token: object, *, include_bg: bool = True

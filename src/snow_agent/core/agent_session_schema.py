@@ -21,7 +21,7 @@ from . import platform_fs as fs
 from .agent_session_jsonl import indexed_write, migrate_buddy_messages, migrate_messages
 from .errors import SnowError
 
-SESSION_SCHEMA_VERSION = 7
+SESSION_SCHEMA_VERSION = 8
 
 _SESSION_DDL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -124,6 +124,13 @@ CREATE TABLE IF NOT EXISTS session_forks (
     inherited_turns INTEGER NOT NULL,
     presentations_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS session_unfinished_turns (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    state TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -221,8 +228,9 @@ def initialize_session_schema(conn: sqlite3.Connection, db_path: Path) -> None:
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN"
             " ('meta','sessions','session_turns','session_turn_transcripts',"
             " 'session_messages','session_pending_requests','session_checkpoints',"
-            " 'buddy_threads','buddy_turns','buddy_messages','session_forks')"
-        ).fetchone()[0] == 11:
+            " 'buddy_threads','buddy_turns','buddy_messages','session_forks',"
+            " 'session_unfinished_turns')"
+        ).fetchone()[0] == 12:
             return
     try:
         _upgrade(conn, db_path)

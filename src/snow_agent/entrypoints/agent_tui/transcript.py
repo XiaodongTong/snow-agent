@@ -26,6 +26,7 @@ import json
 import re
 from collections import defaultdict, deque
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 from ...core.agent_background import BG_ORPHANED_HEADER_PREFIX
@@ -50,6 +51,7 @@ from ...core.agent_plan import PLAN_TOOL
 from ...core.agent_response import continued_reply
 from ...core.agent_session_store import ReplayTurn
 from ...core.agent_tools import FileChange
+from ...core.agent_unfinished import UnfinishedTurn
 from ...core.model_messages import TextPart, ThinkingPart, ToolCallPart, ToolResultPart
 from .palette import TranscriptPalette as TranscriptPalette
 from .tool_render import TOOL_DETAIL_DISPLAY_BYTES as TOOL_DETAIL_DISPLAY_BYTES
@@ -84,6 +86,24 @@ def _tool_result(part: ToolResultPart) -> dict[str, Any] | None:
     except ValueError:
         return None
     return value if isinstance(value, dict) else None
+
+
+@dataclass(frozen=True)
+class UnfinishedReplay(ReplayTurn):
+    """One display-only turn shared by initial playback and detail redraw."""
+
+    reason: str = "interrupted"
+
+    @classmethod
+    def from_record(cls, record: UnfinishedTurn) -> UnfinishedReplay:
+        reason = {
+            "running": "interrupted",
+            "limit_cancelled": "cancelled after a model limit",
+        }.get(record.state, record.state)
+        if record.error_code:
+            reason += f" [{record.error_code}]"
+        files = tuple({"path": f.path, "change": f.change} for f in record.request.files)
+        return cls(record.request.messages, files, None, reason=reason)
 
 
 def replay_groups(turns: Iterable[ReplayTurn]):
@@ -317,7 +337,13 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
                         result = _tool_result(matches.popleft()) if matches else None
                         self._replay_tool(part, result)
         files = tuple(FileChange(item["path"], item["change"]) for item in turn.files)
-        if turn.messages and turn.messages[-1].role == "tool":
+        if isinstance(turn, UnfinishedReplay):
+            self._close_thinking()
+            self._flush_answer()
+            self._settle_activity()
+            self._files_note(files)
+            self.post_line(f"Turn {turn.reason} · not committed.", "note")
+        elif turn.messages and turn.messages[-1].role == "tool":
             # A saved partial turn has paired tools but no final answer.
             self._show_event(TurnFailed("incomplete_turn", "No final answer recorded.", (), files))
         else:

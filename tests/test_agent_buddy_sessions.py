@@ -241,6 +241,7 @@ def test_ask_before_first_main_turn_and_rollback_of_partial_fork(tmp_path, monke
         runtime = AgentRuntime.open(spec)
         try:
             await _ask(runtime, default_buddy(), "first question")
+            assert spec.store.get_session_meta(runtime.session_id).title == "first question"
             (thread,) = runtime.list_buddy_sessions()
             preview = runtime.preview_buddy(thread["session_id"])
             assert len(preview.turns) == 1

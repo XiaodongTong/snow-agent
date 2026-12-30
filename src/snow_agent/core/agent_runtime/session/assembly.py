@@ -215,6 +215,8 @@ def make_session_info(
         resumed=resumed,
         turn_count=turn_count,
         turns=tuple(turns),
+        title=getattr(persistence, "title", ""),
+        unfinished=getattr(persistence, "unfinished", None),
         total_turns=turn_count if total_turns is None else int(total_turns),
         model_fallback_from=model_fallback_from,
         notes=tuple(notes),

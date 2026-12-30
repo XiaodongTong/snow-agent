@@ -180,7 +180,9 @@ async def wait_for_retry(
 
 @dataclass(frozen=True)
 class PendingRequest:
-    recovery: Recovery
+    """A paired turn delta. Only a model limit carries a retry schedule."""
+
+    recovery: Recovery | None
     messages: tuple[NeutralMessage, ...]
     files: tuple[FileChange, ...]
     user_text: str
@@ -188,27 +190,38 @@ class PendingRequest:
     owner: str = "turn"
     continuation: ResponseContinuation = ResponseContinuation()
 
+    def latest_reply(self) -> str:
+        for message in reversed(self.messages):
+            if message.role == "assistant" and (text := message.display_text()).strip():
+                return text
+        return ""
+
 
 SaveRecovery = Callable[[PendingRequest | None], None]
 
 
-def encode_pending(request: PendingRequest) -> str:
+def request_data(request: PendingRequest) -> dict[str, Any]:
+    """The neutral turn delta shared by quota and interrupted-turn records."""
     # Older readers pass the nested continuation straight to its constructor.
     # They ignore optional fields on the outer request.
     continuation = asdict(request.continuation)
     empty = continuation.pop("empty_response")
+    return {
+        "messages": [json.loads(serialize_message(msg)) for msg in request.messages],
+        "files": [asdict(file) for file in request.files],
+        "user_text": request.user_text,
+        "mode": request.mode,
+        "owner": request.owner,
+        "continuation": continuation,
+        **({"empty_limited_response": True} if empty else {}),
+    }
+
+
+def encode_pending(request: PendingRequest) -> str:
+    if request.recovery is None:
+        raise SnowError("session_corrupt", "A model limit request needs a recovery schedule.")
     return json.dumps(
-        {
-            "recovery": asdict(request.recovery),
-            "messages": [json.loads(serialize_message(msg)) for msg in request.messages],
-            "files": [asdict(file) for file in request.files],
-            "user_text": request.user_text,
-            "mode": request.mode,
-            "owner": request.owner,
-            "continuation": continuation,
-            **({"empty_limited_response": True} if empty else {}),
-        },
-        ensure_ascii=False,
+        {"recovery": asdict(request.recovery), **request_data(request)}, ensure_ascii=False,
     )
 
 
@@ -219,7 +232,17 @@ def decode_pending(payload: str) -> PendingRequest:
         state["windows"] = tuple(state["windows"])
         state["deferred"] = tuple(state["deferred"])
         recovery = Recovery(**state)
-        if recovery.kind not in _REASONS or not isinstance(data["user_text"], str):
+        if recovery.kind not in _REASONS:
+            raise ValueError
+        return decode_request_data(data, recovery)
+    except (AttributeError, KeyError, TypeError, ValueError) as err:
+        raise SnowError("session_corrupt", "The saved model request could not be read.") from err
+
+
+def decode_request_data(data: dict[str, Any], recovery: Recovery | None) -> PendingRequest:
+    """Read a paired turn delta from an already decoded storage document."""
+    try:
+        if not isinstance(data["user_text"], str):
             raise ValueError
         messages = tuple(
             deserialize_message(json.dumps(msg)) for msg in data["messages"]

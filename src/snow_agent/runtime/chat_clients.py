@@ -91,7 +91,12 @@ class ChatClients:
             if event.snapshot == self.last_snapshot:
                 return
             self.last_snapshot = event.snapshot
-        if isinstance(event, (rt.TurnStarted, rt.TurnCommitted)):
+        if isinstance(event, (rt.TurnStarted, rt.TurnCommitted)) or (
+            isinstance(event, rt.StateChanged)
+            and event.snapshot.request_paused
+            and event.snapshot.pending_request.recovery is None
+        ):
+            # A stopped turn is now replayed from its complete persisted delta.
             self.replay.clear()
             self.truncated = False
             self.size = 0

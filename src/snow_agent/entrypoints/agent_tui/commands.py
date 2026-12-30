@@ -120,7 +120,7 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "name": "/retry",
         "action": "_command_retry",
         "usage": "/retry [cancel]",
-        "description": "retry or cancel the pending model request",
+        "description": "resume or cancel a pending request or unfinished turn",
     },
     {
         "name": "/resume",

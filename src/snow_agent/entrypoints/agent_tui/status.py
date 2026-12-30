@@ -66,7 +66,7 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
         )
         return clip_cells(f"{label}{steer_hint} · ctrl+c cancel", width), "status-paused"
     pending_request = getattr(chat, "pending_request", None)
-    if pending_request is not None and not chat.turn_running:
+    if pending_request is not None and pending_request.recovery and not chat.turn_running:
         label = f"{pending_request.recovery.reason}{steer_hint} · /retry · /retry cancel"
         return clip_cells(label, width), "status-paused"
     goal_view = goal_status_view(chat, width=width)
@@ -94,7 +94,7 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
         )
         if count
     )
-    if pending and chat.queue_paused:
+    if pending and (chat.queue_paused or pending_request is not None):
         text = f"paused ({pending}) · enter resume"
         if cell_len(text) > width:
             text = "paused · enter resume"
@@ -104,6 +104,9 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
             if cell_len(text + hint) <= width:
                 text += hint
         return text, "status-paused"
+    if pending_request is not None:
+        label = "Unfinished turn · send a message or /retry to resume · /retry cancel to discard"
+        return clip_cells(label, width), "status-paused"
     if chat.last_outcome == "failed":
         return _with_bg_badge("failed · retry or /model", bg_count, width), "status-error"
     # Idle has no state label: the row only reports what is still going on

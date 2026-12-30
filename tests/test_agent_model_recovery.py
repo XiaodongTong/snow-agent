@@ -294,7 +294,11 @@ def test_wait_can_be_cancelled_without_another_request(tmp_path: Path):
         _press(chat, "\x03", gap=0.15)
         chat.wait_for("turn cancelled.")
         assert len(endpoint.chat_requests) == 1
-        assert store.list_sessions()["sessions"] == []
+        row, = store.list_sessions()["sessions"]
+        assert row.title == "cancel me" and row.turn_count == row.message_count == 0
+        saved = store.load_session(row.session_id)
+        assert saved.pending is None and saved.unfinished.state == "limit_cancelled"
+        assert saved.unfinished.request.messages[0].display_text() == "cancel me"
         _press(chat, "/exit", "\r", gap=0.15)
         assert chat.wait_exit() == 0
     finally:

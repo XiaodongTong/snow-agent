@@ -141,11 +141,12 @@ def append_buddy_turn(
             "SELECT turn_count, message_count FROM sessions WHERE session_id=?", (parent_id,),
         ).fetchone()
         if parent is None:
+            title = derive_session_title(question or turn.messages[0].display_text())
             conn.execute(
                 "INSERT INTO sessions(session_id, seq, cwd, model_id, thinking_json,"
-                " created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                " title, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
                 (parent_id, next_seq(conn), cwd, parent_model, serialize_thinking(parent_thinking),
-                 now, now),
+                 title or parent_id, now, now),
             )
         if turn.main_count > (parent["message_count"] if parent else 0):
             raise SnowError("session_persist_failed", "Buddy history is ahead of the saved chat.")

@@ -197,7 +197,7 @@ class AgentRuntime:
 
     @property
     def info(self) -> SessionInfo:
-        return self._state.binding.info
+        return self._state.binding.current_info()
 
     @property
     def session_id(self) -> str | None:
@@ -387,8 +387,12 @@ class AgentRuntime:
                 "The task text is empty.",
                 next_steps=("Pass a non-empty message or task.",),
             )
-        if not self.capabilities.interactive and self.pending_request is not None:
-            self._state.binding.persistence.require_no_pending()
+        pending = self.pending_request
+        if pending is not None and not self.turn_running:
+            if pending.recovery is None and resume_if_paused:
+                delivery = "steer"
+            elif not self.capabilities.interactive:
+                self._state.binding.persistence.require_no_pending()
 
         effective_task_text = task_text
         if effective_task_text is None and resolve_skill:
@@ -820,7 +824,7 @@ class AgentRuntime:
                 next_steps=("Pass a prompt to start a new turn.",),
                 details={"session_id": self.session_id} if self.session_id else {},
             )
-        if automatic and not pending.recovery.waiting:
+        if automatic and (pending.recovery is None or not pending.recovery.waiting):
             self._emit_state()
             return
         if pending.owner == "goal" and self._state.goal.machine is not None:
@@ -861,7 +865,7 @@ class AgentRuntime:
             raise SnowError(
                 "turn_in_progress", "Wait for the active turn to finish before /compact."
             )
-        if self.pending_request is not None:
+        if self.pending_request and self.pending_request.recovery is not None:
             raise SnowError(
                 "model_recovery_pending", "Pending model request. Use /retry or /retry cancel."
             )

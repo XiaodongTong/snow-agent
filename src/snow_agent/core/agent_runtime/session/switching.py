@@ -132,7 +132,7 @@ class SessionSwitcher:
                     )
                 )
             pending = self.binding.pending_request
-            if pending is not None:
+            if pending is not None and pending.recovery is not None:
                 try:
                     self.binding.persistence.save_pending(
                         replace(

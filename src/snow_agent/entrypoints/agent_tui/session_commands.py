@@ -13,6 +13,7 @@ from typing import Any
 from ...core.agent_buddy_store import BuddyPreview
 from ...core.agent_runtime import SessionInfo
 from ...core.agent_session_store import ReplayTurn
+from ...core.agent_unfinished import UnfinishedTurn
 from ...core.errors import SnowError
 from .background_ui import post_orphaned_bg_note
 from .fork_picker import ForkPickerScreen
@@ -21,7 +22,7 @@ from .session_picker import (
     BuddyForkScreen,
     SessionPickerScreen,
 )
-from .transcript import TranscriptWriter
+from .transcript import TranscriptWriter, UnfinishedReplay
 
 
 @dataclass(frozen=True)
@@ -305,6 +306,7 @@ class SessionCommands:
             total_turns=info.total_turns,
             model_id=info.entry.id,
             divider=divider,
+            unfinished=info.unfinished,
         )
         self._resume_notes(info)
         if fork_context is not None:
@@ -325,11 +327,14 @@ class SessionCommands:
         total_turns: int,
         model_id: str,
         divider: str | None = None,
+        unfinished: UnfinishedTurn | None = None,
     ) -> None:
         """Append the saved transcript as committed terminal rows."""
         app = self._app
         writer = app._writer
         turn_list = tuple(turns)
+        if unfinished is not None:
+            turn_list += (UnfinishedReplay.from_record(unfinished),)
         header = divider or f"resumed {session_id} · {total_turns} turns · {model_id}"
         has_prior = bool(app._turn_tail.history_blocks)
         app._turn_tail.flush()

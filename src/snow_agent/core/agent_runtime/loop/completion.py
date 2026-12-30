@@ -228,12 +228,13 @@ def _evaluate_turn_completion(
             deadline_reached=True,
         )
     if not expired and binding.pending_request is not None:
+        recovery = binding.pending_request.recovery
         err = SnowError(
             "model_recovery_pending",
-            binding.pending_request.recovery.reason + ".",
+            recovery.reason + "." if recovery else "The session has an unfinished turn.",
             details={
                 "session_id": binding.session_id,
-                "recovery": binding.pending_request.recovery.public(),
+                **({"recovery": recovery.public()} if recovery else {}),
                 "files": list(task.files),
             },
         )

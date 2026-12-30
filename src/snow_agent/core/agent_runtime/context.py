@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import time
 from collections.abc import Awaitable, Callable, Coroutine
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -45,6 +45,15 @@ class SessionBinding:
     interaction_channel: InteractionChannel | None = None
     interaction_notify: Callable[[InteractionRequest], None] | None = None
     worktree_blocker: Callable[[], str | None] | None = None
+
+    def current_info(self) -> SessionInfo:
+        """Refresh metadata that can change before the first committed turn."""
+        return replace(
+            self.info,
+            title=getattr(self.persistence, "title", self.info.title),
+            persisted=getattr(self.persistence, "persisted", self.info.persisted),
+            unfinished=getattr(self.persistence, "unfinished", self.info.unfinished),
+        )
 
     @property
     def session_id(self) -> str | None:

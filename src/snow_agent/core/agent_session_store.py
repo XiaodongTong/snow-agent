@@ -54,6 +54,7 @@ from .agent_session_schema import (
 from .agent_session_worktree import encode_worktree_json, row_worktree
 from .agent_session_worktree import update_session_workspace as _update_session_workspace
 from .agent_summary import Checkpoint, validate_summary
+from .agent_unfinished import UnfinishedTurn, read_unfinished
 from .config import resolve_config_dir
 from .errors import SnowError
 from .logutil import log_event
@@ -173,6 +174,23 @@ class LoadedSession:
     pending: PendingRequest | None = None
     checkpoint: Checkpoint | None = None
     worktree: dict[str, Any] | None = None
+    unfinished: UnfinishedTurn | None = None
+
+
+def _session_title(conn: sqlite3.Connection, row: sqlite3.Row) -> str:
+    """Old sessions can lack a title. Derive one on read without a backfill."""
+    if row["title"] and row["title"].strip():
+        return row["title"]
+    sid = row["session_id"]
+    first = conn.execute(
+        "SELECT user_preview FROM session_turns WHERE session_id=? AND turn_no=1", (sid,),
+    ).fetchone()
+    if first and first[0].strip():
+        return derive_session_title(first[0]) or first[0]
+    unfinished = read_unfinished(conn, sid)
+    if unfinished:
+        return derive_session_title(unfinished.request.user_text) or sid
+    return sid
 
 
 def _turn_files(raw: str) -> tuple[dict[str, str], ...]:
@@ -369,62 +387,122 @@ class SessionStore:
             )
             return pins
 
+    def save_unfinished_turn(
+        self, session_id: str, *, cwd: str, unfinished: UnfinishedTurn,
+        worktree: dict[str, Any] | None = None,
+    ) -> None:
+        """Replace the last safe boundary without advancing committed counts."""
+        self._save_request(
+            session_id, cwd, unfinished.model_id, unfinished.thinking, unfinished.request,
+            worktree, unfinished,
+        )
+
     def save_pending_request(
         self, session_id: str, cwd: str, model_id: str, thinking: Any,
         pending: PendingRequest | None, *, worktree: dict[str, Any] | None = None,
     ) -> None:
-        """Store a paired request boundary under the controller's session lock."""
+        """Store a quota pause under the controller's session lock."""
+        if pending is None:
+            self._discard_request(session_id, unfinished=False)
+        else:
+            self._save_request(session_id, cwd, model_id, thinking, pending, worktree)
+
+    def _save_request(
+        self, session_id: str, cwd: str, model_id: str, thinking: Any,
+        request: PendingRequest, worktree: dict[str, Any] | None,
+        unfinished: UnfinishedTurn | None = None,
+    ) -> None:
+        # The two types of recovery are mutually exclusive. Switching between
+        # them must leave a complete request even if the process stops mid-write.
         validate_session_id(session_id)
-        payload = encode_pending(pending) if pending is not None else None
-        self._ensure_schema()
-        conn = self.connect()
+        payload = unfinished.encode() if unfinished else encode_pending(request)
+        reply = request.latest_reply()
+        summary = derive_session_summary(reply, request.files) if reply or request.files else None
+        now = now_iso()
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            ensure_supported_version(conn, self.db_path)
-            if pending is None:
-                conn.execute(
-                    "DELETE FROM session_pending_requests WHERE session_id=?", (session_id,)
+            with closing(self.connect()) as conn, conn:
+                initialize_session_schema(conn, self.db_path)
+                conn.execute("BEGIN IMMEDIATE")
+                ensure_supported_version(conn, self.db_path)
+                changed = conn.execute(
+                    "UPDATE sessions SET model_id=?, thinking_json=?, updated_at=?,"
+                    " summary=COALESCE(?,summary) WHERE session_id=?",
+                    (model_id, serialize_thinking(thinking), now, summary, session_id),
                 )
-                conn.execute(
-                    "DELETE FROM sessions WHERE session_id=? AND turn_count=0 AND NOT EXISTS"
-                    " (SELECT 1 FROM buddy_threads WHERE session_id=sessions.session_id)",
-                    (session_id,),
-                )
-            else:
-                now = now_iso()
-                row = conn.execute(
-                    "SELECT 1 FROM sessions WHERE session_id=?", (session_id,)
-                ).fetchone()
-                if row is None:
+                if not changed.rowcount:
                     conn.execute(
                         "INSERT INTO sessions(session_id, seq, cwd, model_id, thinking_json,"
-                        " title, created_at, updated_at, worktree_json)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        " title, summary, created_at, updated_at, worktree_json)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
-                            session_id, next_seq(conn), cwd, model_id, serialize_thinking(thinking),
-                            derive_session_title(pending.user_text), now, now,
-                            encode_worktree_json(worktree),
+                            session_id, next_seq(conn), str(Path(cwd).resolve()), model_id,
+                            serialize_thinking(thinking),
+                            derive_session_title(request.user_text) or session_id, summary,
+                            now, now, encode_worktree_json(worktree),
                         ),
+                    )
+                if unfinished:
+                    conn.execute(
+                        "DELETE FROM session_pending_requests WHERE session_id=?", (session_id,)
+                    )
+                    conn.execute(
+                        "INSERT INTO session_unfinished_turns VALUES (?, ?, ?, ?, ?)"
+                        " ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,"
+                        " payload_json=excluded.payload_json, updated_at=excluded.updated_at",
+                        (session_id, unfinished.state, payload, unfinished.created_at or now, now),
                     )
                 else:
                     conn.execute(
-                        "UPDATE sessions SET model_id=?, thinking_json=?, updated_at=?"
-                        " WHERE session_id=?",
-                        (model_id, serialize_thinking(thinking), now, session_id),
+                        "DELETE FROM session_unfinished_turns WHERE session_id=?", (session_id,)
                     )
-                conn.execute(
-                    "INSERT INTO session_pending_requests VALUES (?, ?)"
-                    " ON CONFLICT(session_id) DO UPDATE SET payload_json=excluded.payload_json",
-                    (session_id, payload),
-                )
-            conn.execute("COMMIT")
+                    conn.execute(
+                        "INSERT INTO session_pending_requests VALUES (?, ?)"
+                        " ON CONFLICT(session_id) DO UPDATE SET payload_json=excluded.payload_json",
+                        (session_id, payload),
+                    )
         except sqlite3.Error as err:
             raise SnowError(
                 "session_persist_failed", "The model request recovery state could not be saved.",
                 details={"session_id": session_id},
             ) from err
-        finally:
-            conn.close()
+
+    def discard_unfinished_turn(self, session_id: str) -> bool:
+        """Discard a boundary explicitly. Return whether a saved session remains."""
+        return self._discard_request(session_id, unfinished=True)
+
+    def _discard_request(self, session_id: str, *, unfinished: bool) -> bool:
+        validate_session_id(session_id)
+        table = "session_unfinished_turns" if unfinished else "session_pending_requests"
+        try:
+            with closing(self.connect()) as conn, conn:
+                initialize_session_schema(conn, self.db_path)
+                conn.execute("BEGIN IMMEDIATE")
+                ensure_supported_version(conn, self.db_path)
+                deleted = conn.execute(f"DELETE FROM {table} WHERE session_id=?", (session_id,))
+                if deleted.rowcount:
+                    conn.execute(
+                        "DELETE FROM sessions WHERE session_id=? AND turn_count=0 AND NOT EXISTS"
+                        " (SELECT 1 FROM buddy_threads WHERE session_id=sessions.session_id)",
+                        (session_id,),
+                    )
+                    last = conn.execute(
+                        "SELECT reply_preview, files_json FROM session_turns"
+                        " WHERE session_id=? ORDER BY turn_no DESC LIMIT 1", (session_id,),
+                    ).fetchone()
+                    summary = (
+                        derive_session_summary(last[0], _turn_files(last[1])) if last else None
+                    )
+                    conn.execute(
+                        "UPDATE sessions SET summary=? WHERE session_id=?", (summary, session_id)
+                    )
+                return conn.execute(
+                    "SELECT 1 FROM sessions WHERE session_id=?", (session_id,)
+                ).fetchone() is not None
+        except sqlite3.Error as err:
+            raise SnowError(
+                "session_persist_failed", "The saved request could not be discarded.",
+                details={"session_id": session_id},
+            ) from err
 
     @staticmethod
     def _write_checkpoint(conn, session_id, checkpoint: Checkpoint, messages) -> None:
@@ -542,7 +620,7 @@ class SessionStore:
                     turn_count = int(row["turn_count"])
                     message_count = int(row["message_count"])
                     conn.execute(
-                        "UPDATE sessions SET title = CASE WHEN title IS NULL"
+                        "UPDATE sessions SET title = CASE WHEN title IS NULL AND turn_count=0"
                         " THEN ? ELSE title END, model_id = ?, thinking_json = ?,"
                         " summary = ?, updated_at = ? WHERE session_id = ?",
                         (title, model_id, thinking_json, summary, now, session_id),
@@ -599,6 +677,9 @@ class SessionStore:
                     self._write_checkpoint(conn, session_id, checkpoint, history)
                 conn.execute(
                     "DELETE FROM session_pending_requests WHERE session_id=?", (session_id,)
+                )
+                conn.execute(
+                    "DELETE FROM session_unfinished_turns WHERE session_id=?", (session_id,)
                 )
         except sqlite3.Error as err:
             raise SnowError(
@@ -832,11 +913,9 @@ class SessionStore:
             row = conn.execute(
                 "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
             ).fetchone()
+            return self._session_record(conn, row) if row is not None else None
         finally:
             conn.close()
-        if row is None:
-            return None
-        return self._session_record(row)
 
     def jsonl_range(self, session_id: str, start: int, end: int) -> Iterator[str]:
         """Stream original JSONL records in the committed range [start, end)."""
@@ -870,6 +949,8 @@ class SessionStore:
             ).fetchone()
             if row is None:
                 raise self._missing(session_id)
+            title = _session_title(conn, row)
+            unfinished = read_unfinished(conn, session_id)
             checkpoint_row = conn.execute(
                 "SELECT format_version, covered, CAST(summary_json AS BLOB) AS payload,"
                 " CAST(digest AS BLOB) AS checksum FROM session_checkpoints WHERE session_id=?",
@@ -919,7 +1000,8 @@ class SessionStore:
             cwd=row["cwd"],
             model_id=row["model_id"],
             thinking=self._thinking_of(row),
-            title=row["title"],
+            title=title,
+            unfinished=unfinished,
             summary=row["summary"],
             turn_count=int(row["turn_count"]),
             message_count=int(row["message_count"]),
@@ -951,9 +1033,9 @@ class SessionStore:
                 " ORDER BY updated_at DESC, seq DESC LIMIT 1",
                 (target,),
             ).fetchone()
+            return self._session_record(conn, row) if row is not None else None
         finally:
             conn.close()
-        return self._session_record(row) if row is not None else None
 
     def list_sessions(
         self,
@@ -985,11 +1067,10 @@ class SessionStore:
                 + " ORDER BY updated_at DESC, seq DESC LIMIT ?",
                 (*params, limit + 1),
             ).fetchall()
+            records = [self._session_record(conn, row) for row in rows[:limit]]
         finally:
             conn.close()
         has_more = len(rows) > limit
-        rows = rows[:limit]
-        records = [self._session_record(row) for row in rows]
         next_cursor = None
         if has_more and records:
             last = records[-1]
@@ -1018,6 +1099,8 @@ class SessionStore:
             ).fetchone()
             if row is None:
                 raise self._missing(session_id)
+            session = self._session_record(conn, row)
+            unfinished = read_unfinished(conn, session_id)
             pending_row = conn.execute(
                 "SELECT payload_json FROM session_pending_requests"
                 " WHERE session_id=?", (session_id,)
@@ -1064,9 +1147,11 @@ class SessionStore:
             for item in reversed(turn_rows)
         )
         payload: dict[str, Any] = {
-            "session": self._session_record(row),
+            "session": session,
             "turns": turns,
         }
+        if unfinished is not None:
+            payload["unfinished"] = unfinished.public()
         if pending_row is not None:
             payload["recovery"] = decode_pending(pending_row["payload_json"]).recovery.public()
         if include_messages:
@@ -1105,14 +1190,14 @@ class SessionStore:
     def _thinking_of(self, row: sqlite3.Row) -> Any:
         return self._thinking_json(row["thinking_json"], row["session_id"])
 
-    def _session_record(self, row: sqlite3.Row) -> SessionRecord:
+    def _session_record(self, conn: sqlite3.Connection, row: sqlite3.Row) -> SessionRecord:
         return SessionRecord(
             session_id=row["session_id"],
             seq=int(row["seq"]),
             cwd=row["cwd"],
             model_id=row["model_id"],
             thinking=self._thinking_of(row),
-            title=row["title"],
+            title=_session_title(conn, row),
             summary=row["summary"],
             turn_count=int(row["turn_count"]),
             message_count=int(row["message_count"]),

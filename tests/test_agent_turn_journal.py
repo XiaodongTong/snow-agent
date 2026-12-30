@@ -1,4 +1,4 @@
-"""Interrupted root turns must be inspectable without becoming resumable."""
+"""Redacted turn diagnostics and independently resumable session checkpoints."""
 
 import asyncio
 import json
@@ -14,6 +14,7 @@ from snow_agent.core import agent_loop
 from snow_agent.core.agent_events import ToolCallFinished
 from snow_agent.core.agent_runtime import AgentRuntime, RuntimeSpec, TurnEventObserved
 from snow_agent.core.agent_session_store import SessionStore
+from snow_agent.core.agent_sessions import agent_sessions_show
 from snow_agent.core.errors import SnowError
 from snow_agent.core.model_messages import (
     AssistantDone,
@@ -45,7 +46,13 @@ class Adapter:
             yield AssistantDone(NeutralMessage("assistant", tuple(parts)))
             yield StreamDone(stop_reason="tool_use")
             return
-        if self.requests <= 2:
+        if self.mode == "retry":
+            assert self.requests == 1
+            assert history[-1].display_text().startswith("inspect retry")
+            tools = [m for m in history if m.role == "tool"]
+            assert [m.parts[0].call_id for m in tools[-2:]] == ["id1", "id2"]
+            assert all(KEY in m.parts[0].content for m in tools[-2:])
+        elif self.requests <= 2:
             i = self.requests
             args = {"file_path": "example.txt"}
             call = ToolCall(f"id{i}", "Read", args)
@@ -172,24 +179,26 @@ def test_sigkill_during_request_and_subsequent_commit(workspace, resume):
     assert rows[-1]["event"] == "request" and rows[-1]["request_no"] == 3
     assert rows[0]["turn_no"] == 1 + int(resume)
     store = SessionStore()
-    if not resume:
-        assert store.get_session_meta(rows[0]["session_id"]) is None
-        return
-    assert rows[0]["session_id"] == sid
+    if resume:
+        assert rows[0]["session_id"] == sid
+    sid = rows[0]["session_id"]
     before = path.read_bytes()
-    assert store.load_session(sid).turn_count == 1
+    original = store.load_session(sid)
+    assert original.turn_count == int(resume)
+    saved = original.unfinished.request
+    assert saved.user_text == f"inspect kill {KEY}"
+    assert [m.role for m in saved.messages] == ["user", "assistant", "tool", "assistant", "tool"]
+    show = agent_sessions_show(sid, include_messages=True)
+    assert show["unfinished"]["state"] == "interrupted"
+    assert show["unfinished"]["tool_call_count"] == 2
+    assert len(show["messages"]) == len(original.messages)
     assert asyncio.run(_run(workspace, "retry", sid)).ok
     loaded = store.load_session(sid)
-    assert loaded.turn_count == 2
-    assert [m.role for m in loaded.messages] == [
-        "user",
-        "assistant",
-        "tool",
-        "assistant",
-        "tool",
-        "assistant",
-    ] * 2
-    assert "inspect kill" not in (path.parent / f"{sid}.jsonl").read_text()
+    assert loaded.turn_count == 1 + int(resume)
+    assert loaded.unfinished is None
+    assert loaded.messages[:-2] == (*original.messages, *saved.messages)
+    assert loaded.messages[-2].display_text() == f"inspect retry {KEY}"
+    assert loaded.messages[-1].display_text() == "done"
     assert list(path.parent.glob("partial-*.jsonl")) == [path]
     assert path.read_bytes() == before
     store.delete_session(sid)
@@ -211,7 +220,12 @@ def test_rollback_keeps_attempt_and_error_usage(workspace, mode, code, outcome, 
     assert (usage["input_tokens"], usage["output_tokens"]) == (30, 3)
     _, rows = _partial(workspace)
     assert rows[-1]["event"] == "stop" and rows[-1]["outcome"] == outcome
-    assert SessionStore().get_session_meta(rows[0]["session_id"]) is None
+    saved = SessionStore().load_session(rows[0]["session_id"])
+    assert saved.turn_count == 0 and not saved.messages
+    assert saved.unfinished.state == outcome
+    assert saved.unfinished.public()["tool_call_count"] == 2
+    if mode == "fail":
+        assert saved.unfinished.error_code == code
 
 
 def test_interrupted_batch_keeps_result_and_omits_journal_from_file_changes(workspace):
@@ -225,6 +239,11 @@ def test_interrupted_batch_keeps_result_and_omits_journal_from_file_changes(work
     assert [p["call_id"] for p in assistant["parts"]] == ["0", "1"]
     (result,) = [r for r in rows if r.get("role") == "tool"]
     assert result["call_index"] == 0
+    delta = SessionStore().load_session(rows[0]["session_id"]).unfinished.request
+    assert [m.role for m in delta.messages] == ["user", "assistant", "tool"]
+    assert [part.call_id for part in delta.messages[1].parts] == ["0"]
+    assert delta.messages[2].parts[0].call_id == "0"
+    assert delta.files[0].path == "output"
     assert json.loads(result["parts"][0]["content"])["data"]["stdout"] == "ready\n"
 
 
@@ -239,3 +258,38 @@ def test_failed_commit_retains_final_message(workspace, monkeypatch):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     assert rows[-1]["role"] == "assistant" and rows[-1]["parts"][0]["text"] == "done"
     assert rows[-2]["stop_reason"] == "end_turn"
+    session = SessionStore().load_session(rows[0]["session_id"])
+    assert not session.messages
+    assert session.unfinished.request.messages[-1].display_text() == "done"
+
+
+def test_retry_after_commit_and_final_state_write_fail_on_same_host(workspace, monkeypatch):
+    adapter = Adapter("finish")
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda *args, **kwargs: adapter)
+
+    async def drive():
+        spec = RuntimeSpec(cwd=workspace, config_path=workspace / "models.yaml")
+        runtime = AgentRuntime.open(spec)
+        try:
+            with monkeypatch.context() as disk:
+                def fail(*args, **kwargs):
+                    disk.setattr(SessionStore, "save_unfinished_turn", fail)
+                    raise SnowError("session_persist_failed", "disk full")
+
+                disk.setattr(SessionStore, "commit_turn", fail)
+                runtime.submit("initial")
+                outcome = await runtime.wait_for_completion()
+                assert outcome.persist_error.code == "session_persist_failed"
+                saved = runtime.pending_request
+                assert saved.messages[-1].display_text() == "done"
+            runtime.submit("confirm results")
+            assert (await runtime.wait_for_completion()).ok
+            stored = SessionStore().load_session(runtime.session_id)
+            assert stored.turn_count == 1 and stored.unfinished is None
+            assert stored.messages[:-2] == saved.messages
+            assert stored.messages[-2].display_text() == "confirm results"
+            assert adapter.requests == 4
+        finally:
+            await runtime.close()
+
+    asyncio.run(asyncio.wait_for(drive(), 10))
