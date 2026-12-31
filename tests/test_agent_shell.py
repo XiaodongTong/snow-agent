@@ -16,6 +16,7 @@ import contextlib
 import logging
 import os
 import signal
+import sys
 import threading
 import time
 from pathlib import Path
@@ -118,6 +119,25 @@ def test_bash_exit_codes_and_streams(workspace: Path) -> None:
     }
     assert "note" not in data
     assert ok(tools.execute("Bash", {"command": _command("true", "exit 0")}))["exit_code"] == 0
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux OOM scoring")
+def test_bash_oom_priority_is_inherited_only_by_tool_processes(workspace: Path) -> None:
+    score = Path("/proc/self/oom_score_adj")
+    if not os.access(score, os.W_OK):
+        pytest.skip("oom_score_adj is unavailable")
+    original = score.read_text()
+    # Keep the shell alive so cat reads a distinct child's score.
+    command = "cat /proc/$$/oom_score_adj; cat /proc/self/oom_score_adj; exit 0"
+    data = ok(BashTool(workspace).execute({"command": command}))
+    assert score.read_text() == original
+    assert data == {
+        "exit_code": 0,
+        "stdout": "1000\n1000\n",
+        "stderr": "",
+        "timed_out": False,
+        "truncated": False,
+    }
 
 
 def test_bash_cwd_is_workspace_root(workspace: Path) -> None:

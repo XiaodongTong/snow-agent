@@ -392,6 +392,43 @@ def test_agent_run_json_exits_with_committed_reply_and_stops_leftover_bash(
         endpoint.stop()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signal exit codes")
+def test_agent_run_survives_foreground_and_background_sigkill(workspace, snow_config):
+    from test_agent_first_run_e2e import LocalEndpoints, _chat_env
+    from test_agent_subagents_e2e import reply, tool
+    from test_agent_subagents_e2e import run_cli as run_json
+
+    class Endpoint(LocalEndpoints):
+        def chat_stream_chunks(self, body):
+            if len(self.chat_requests) == 1:
+                return tool("Bash", command="sh -c 'kill -KILL $$'; exit $?")
+            if len(self.chat_requests) == 2:
+                return tool(
+                    "Bash",
+                    command="while [ ! -f release ]; do sleep 0.05; done; kill -KILL $$",
+                    background=True,
+                    background_timeout=5,
+                )
+            if len(self.chat_requests) == 3:
+                (workspace / "release").touch()
+                return reply("waiting")
+            return reply("finished")
+
+    endpoint = Endpoint()
+    try:
+        env = _chat_env(snow_config, endpoint)
+        result = run_json(env, workspace, "agent", "run", "check signal exits")
+        assert result.returncode == 0, result.stderr + result.stdout
+        payload = json.loads(result.stdout)
+        assert payload["ok"] and payload["reply"] == "finished"
+        _, foreground, handoff, completion = endpoint.chat_requests
+        assert "Exit code: 137" in foreground["messages"][-1]["content"]
+        assert "moved to the background" in handoff["messages"][-1]["content"]
+        assert "exit_code=-9" in completion["messages"][-1]["content"]
+    finally:
+        endpoint.stop()
+
+
 def test_run_timeout_reports_wait_then_delivers_result_to_model(
     models_yaml, workspace, monkeypatch, capsys
 ):

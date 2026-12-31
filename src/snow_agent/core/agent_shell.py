@@ -74,6 +74,7 @@ import select
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -728,10 +729,19 @@ class BashTool:
         """Select PowerShell on Windows and Bash or sh on POSIX."""
         if pp.WINDOWS:
             return pp.powershell_argv(command)
-        bash = "/bin/bash"
-        if os.path.isfile(bash) and os.access(bash, os.X_OK):
-            return [bash, "-c", command]
-        return [shutil.which("sh") or "/bin/sh", "-c", command]
+        shell = "/bin/bash"
+        if not (os.path.isfile(shell) and os.access(shell, os.X_OK)):
+            shell = shutil.which("sh") or "/bin/sh"
+        argv = [shell, "-c", command]
+        if sys.platform != "linux" or not os.access("/proc/self/oom_score_adj", os.W_OK):
+            return argv
+        # Set the maximum OOM preference before any tool can fork. A parent-side
+        # write races fast commands and preexec_fn is unsafe in a threaded agent.
+        # exec keeps the managed PID and passes the command unchanged, even if
+        # procfs rejects the write.
+        setup = 'printf 1000 2>/dev/null >/proc/self/oom_score_adj || :; exec "$@"'
+        launcher = "/bin/sh" if os.access("/bin/sh", os.X_OK) else shell
+        return [launcher, "-c", setup, "sh", *argv]
 
     def _effective_hard_timeout(self) -> int:
         if self._hard_timeout is not None:
