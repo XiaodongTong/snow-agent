@@ -147,7 +147,7 @@ AGENT_SETUP = _leaf(
         "stdout: provider summary, discovered models and saved config path;"
         " --json: {schema_version, ok, saved, config_path, provider:{id, name,"
         " protocol, base_url}, default_model, source, models:[{id, selection_id,"
-        " name, reasoning, reasoning_options}]}."
+        " name, reasoning, reasoning_options, context_window}]}."
     ),
     errors=(
         ("invalid_provider_id", "The --provider value is not a valid provider slug."),

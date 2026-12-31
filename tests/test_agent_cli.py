@@ -1906,7 +1906,7 @@ def test_setup_custom_provider_uses_only_live_ids_and_enriches_effort(
     async def listing(**kwargs: Any) -> list[Any]:
         return [
             provider_models.EndpointModel("glm-chat", None),
-            provider_models.EndpointModel("private", None),
+            provider_models.EndpointModel("private", None, context_window=983040),
         ]
 
     monkeypatch.setattr(provider_catalog, "load_catalog", _relay_style_catalog)
@@ -1921,8 +1921,10 @@ def test_setup_custom_provider_uses_only_live_ids_and_enriches_effort(
     assert code == 0
     assert payload["models"][0]["selection_id"] == f"{slug}/glm-chat"
     assert payload["models"][1]["reasoning_options"] == [{"type": "manual_effort"}]
+    assert payload["models"][1]["context_window"] == 983040
     code, payload = json_out(capsys, "agent", "models", "--json")
     assert code == 0
+    assert payload["models"][1]["context_window"] == 983040
     assert payload["models"][0]["reasoning_levels"] == ["low", "high"]
     assert payload["models"][1]["reasoning_unverified"] is True
     assert payload["models"][1]["default_reasoning"] is None

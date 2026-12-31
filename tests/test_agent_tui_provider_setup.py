@@ -1582,7 +1582,7 @@ def test_setup_wizard_custom_endpoint_chooses_thinking_before_save(
     captured: list[dict[str, Any]] = []
 
     async def listing(**kwargs: Any) -> list[Any]:
-        return [provider_models.EndpointModel(model_id, None)]
+        return [provider_models.EndpointModel(model_id, None, context_window=1000000)]
 
     monkeypatch.setattr(provider_models, "list_endpoint_models", listing)
 
@@ -1628,6 +1628,7 @@ def test_setup_wizard_custom_endpoint_chooses_thinking_before_save(
     config = load_models_config(config_path)
     assert config.default_id == f"myrelay/{model_id}"
     entry, = config.entries
+    assert entry.context_window == 1000000
     assert (config.saved_thinking.value if config.saved_thinking else None) == selected
     actual = config.saved_thinking or default_thinking(entry)
     assert translate_thinking_params(entry, [], actual) == (

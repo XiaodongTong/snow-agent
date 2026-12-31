@@ -795,6 +795,40 @@ def test_custom_endpoint_keeps_uncatalogued_models(
     ]
 
 
+def test_custom_endpoint_reads_route_windows_without_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_openai_listing(monkeypatch, [
+        {"id": "group/flash", "context_window": 1000000, "context_length": 2000000},
+        {"id": "provider/flash", "context_length": 983040},
+        {"id": "alias", "context_window": False, "context_length": 204800},
+        {"id": "invalid", "context_window": -1, "context_length": "unknown"},
+        {"id": "unknown", "context_window": True, "context_length": 0},
+    ])
+    models = asyncio.run(discover_models(
+        protocol="openai", base_url="https://relay.example/v1", api_key="k",
+    ))
+    assert {model.id: model.context_window for model in models} == {
+        "group/flash": 1000000, "provider/flash": 983040, "alias": 204800,
+        "invalid": None, "unknown": None,
+    }
+    for model in models:
+        if model.context_window is None:
+            assert "context_window" not in model.to_config()
+
+
+@pytest.mark.parametrize("window, expected", [(65536, 65536), (0, 131072), (None, 131072)])
+def test_endpoint_window_precedes_catalog_when_valid(
+    monkeypatch: pytest.MonkeyPatch, window: int | None, expected: int,
+) -> None:
+    _install_openai_listing(monkeypatch, [{"id": "glm-4.7", "context_window": window}])
+    models = asyncio.run(discover_models(
+        protocol="openai", base_url="https://api.example/v1", api_key="k",
+        catalog_models=_catalog_models(),
+    ))
+    assert models[0].context_window == expected
+
+
 def test_custom_endpoint_uses_live_levels_then_scoped_catalog_without_filtering(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

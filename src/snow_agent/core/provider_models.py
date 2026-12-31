@@ -81,6 +81,7 @@ class EndpointModel:
     kind: str | None = None
     apis: tuple[str, ...] | None = None
     reasoning_options: tuple[Mapping[str, Any], ...] | None = None
+    context_window: int | None = None
 
 
 @dataclass(frozen=True)
@@ -94,9 +95,20 @@ class DiscoveredModel:
     source: str
     #: Catalog release date (ISO) used for newest-first ordering.
     release_date: str | None = None
-    #: Catalog context window in tokens; ``None`` when the catalog does not
-    #: state one (or the record was inherited without metadata).
+    #: Endpoint context window in tokens, falling back to the catalog.
     context_window: int | None = None
+
+    def to_config(self) -> dict[str, Any]:
+        """Model entry shared by the setup command and the interactive wizard."""
+        entry: dict[str, Any] = {"id": self.id}
+        if self.name:
+            entry["name"] = self.name
+        entry["reasoning"] = self.reasoning
+        if self.reasoning_options:
+            entry["reasoning_options"] = [dict(option) for option in self.reasoning_options]
+        if self.context_window is not None:
+            entry["context_window"] = self.context_window
+        return entry
 
 
 def _openai_listing_client(base_url: str, api_key: str) -> Any:
@@ -184,12 +196,22 @@ async def list_endpoint_models(
             kind=getattr(model, "type", None),
             apis=tuple(model.api) if isinstance(getattr(model, "api", None), Mapping) else None,
             reasoning_options=_listed_options(model, protocol),
+            context_window=_listed_context_window(model),
         )
         for model in getattr(page, "data", None) or ()
         if isinstance(getattr(model, "id", None), str) and model.id
     ]
     log_event("provider_models_listed", protocol=protocol, count=len(records))
     return records
+
+
+def _listed_context_window(model: Any) -> int | None:
+    """A relay can publish its own window for each route."""
+    for field in ("context_window", "context_length"):
+        value = getattr(model, field, None)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None
 
 
 def _listed_options(model: Any, protocol: str) -> tuple[Mapping[str, Any], ...] | None:
@@ -446,7 +468,9 @@ def _curate_endpoint_models(
                 reasoning_options=reasoning_options,
                 source="endpoint",
                 release_date=catalog_model.release_date if catalog_model else None,
-                context_window=catalog_model.context_length if catalog_model else None,
+                context_window=record.context_window or (
+                    catalog_model.context_length if catalog_model else None
+                ),
             )
         )
     _sort_newest_first(out, effective_dates)

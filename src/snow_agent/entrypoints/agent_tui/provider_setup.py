@@ -1077,24 +1077,7 @@ class ProviderSetupFlow(Vertical):
         }
         if self._provider is not None and self._provider.name != provider_id:
             provider["name"] = self._provider.name
-        provider["models"] = [
-            {
-                "id": model.id,
-                **({"name": model.name} if model.name else {}),
-                "reasoning": bool(model.reasoning),
-                **(
-                    {"reasoning_options": [dict(option) for option in model.reasoning_options]}
-                    if model.reasoning_options
-                    else {}
-                ),
-                **(
-                    {"context_window": model.context_window}
-                    if getattr(model, "context_window", None)
-                    else {}
-                ),
-            }
-            for model in self._discovered
-        ]
+        provider["models"] = [model.to_config() for model in self._discovered]
         self._chosen_model_id = f"{provider_id}/{self._chosen_model}"
         self._save_worker(provider, self._chosen_model_id)
 

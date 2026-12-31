@@ -514,6 +514,8 @@ printf '%s\n' "$VLLM_KEY" | snow-agent agent setup --provider my-vllm --protocol
    - 目录未收录的模型在自建端点上一律保留；在目录供应商下，仅当目录已收录的模型数不足未收录模型数的两倍时保留（此时目录显然没有覆盖该端点）；
    - 结果按目录 `release_date` 新到旧排序（无日期者殿后）。
 
+   首跑向导、`/connect` 和 `agent setup` 依次读取模型清单中的 `context_window`、`context_length` 和匹配目录中的 `limit.context`，将首个有效正整数写入 `models.yaml` 的模型条目。自定义网关可以为每条路由声明独立的窗口。`agent setup --dry-run --json` 可预览每个模型的 `context_window`，未知时为 `null`。已有配置也可直接在对应模型下填写 `context_window`，单位为 token。
+
    自定义端点优先使用模型清单里的 `reasoning_options`、`supported_reasoning_efforts` 或 Anthropic `capabilities.effort`。缺少档位时，按模型 ID 查找目录记录，优先使用 ID 中明确指定的供应商（如 `openai/gpt-5.5`），其次是所选协议的第一方供应商，再取其他同名记录中一致的档位。跨供应商匹配只补思考选项，保留实际端点返回的模型 ID 和清单。OpenAI 兼容端点通过 `reasoning_effort` 接收强度，Anthropic 协议通过 `output_config.effort` 接收。
 
    自定义模型的档位未知或同名记录存在冲突时，`reasoning_options` 保存 `type: manual_effort`。向导和 `/model` 会提示手动档位未经验证，`agent models --json` 对这些模型返回 `reasoning_unverified: true`。保留 `Use endpoint settings` 时由端点决定，确认端点支持后可选 `low`、`medium`、`high`、`xhigh` 或 `max`。端点拒绝所选强度时，用 `/model` 重新选择 `Use endpoint settings`。端点明确声明不支持思考时直接保存模型。

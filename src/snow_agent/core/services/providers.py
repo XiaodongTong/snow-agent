@@ -307,23 +307,7 @@ def agent_setup_provider(
             provider_mapping["api_key_file"] = key_file_value
         else:
             provider_mapping["api_key"] = api_key
-        provider_mapping["models"] = [
-            {
-                "id": model.id,
-                **({"name": model.name} if model.name else {}),
-                "reasoning": bool(model.reasoning),
-                **(
-                    {
-                        "reasoning_options": [
-                            dict(option) for option in model.reasoning_options
-                        ]
-                    }
-                    if model.reasoning_options
-                    else {}
-                ),
-            }
-            for model in discovered
-        ]
+        provider_mapping["models"] = [model.to_config() for model in discovered]
         saved_path = save_provider(
             resolved_config_path, provider_mapping, default_model=chosen_default
         )
@@ -350,6 +334,7 @@ def agent_setup_provider(
             {
                 "id": model.id,
                 "selection_id": f"{provider_id}/{model.id}",
+                "context_window": model.context_window,
                 "name": model.name,
                 "reasoning": bool(model.reasoning),
                 "reasoning_options": [
