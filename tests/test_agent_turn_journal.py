@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from snow_agent.core import agent_loop
+from snow_agent.core.agent_evidence import EvidencePolicy
 from snow_agent.core.agent_events import ToolCallFinished
 from snow_agent.core.agent_runtime import AgentRuntime, RuntimeSpec, TurnEventObserved
 from snow_agent.core.agent_session_store import SessionStore
@@ -27,6 +28,25 @@ from snow_agent.core.model_messages import (
 )
 
 KEY = "fake-test-credential-384912"
+# Plain text the credential word list would otherwise cut at ``token``.
+PIPE = (
+    '"""Pipeline stages.\n'
+    "\n"
+    "    passes are executed.  Rank 0 owns the input token embedding; the last rank\n"
+    "    owns the final norm.\n"
+    '"""\n'
+    "token = tokenizer.decode(ids)\n"
+    'headers = {"token": "abc"}\n'
+)
+OLD = "token = tokenizer.decode(ids)\n"
+NEW = "token = tokenizer.decode(ids, skip_special_tokens=True)\n"
+CREDENTIAL_OUTPUT = "clone https://git:hunter2@example.invalid/repo sk-abcdefghijklmnopqw\n"
+WRITE_STEPS = (
+    ("Write", {"file_path": "pipeline.py", "content": PIPE}),
+    ("Edit", {"file_path": "pipeline.py", "old_string": OLD, "new_string": NEW}),
+    ("Read", {"file_path": "pipeline.py"}),
+    ("Bash", {"command": f"echo '{CREDENTIAL_OUTPUT.rstrip()}'"}),
+)
 
 
 class Adapter:
@@ -44,6 +64,16 @@ class Adapter:
                 yield ToolCall(str(i), "Bash", args)
                 parts.append(ToolCallPart(str(i), "Bash", args, json.dumps(args)))
             yield AssistantDone(NeutralMessage("assistant", tuple(parts)))
+            yield StreamDone(stop_reason="tool_use")
+            return
+        if self.mode == "write":
+            if self.requests > len(WRITE_STEPS):
+                raise SnowError("model_stream_interrupted", "offline stream interrupted")
+            name, args = WRITE_STEPS[self.requests - 1]
+            call = ToolCall(f"id{self.requests}", name, args)
+            yield call
+            part = ToolCallPart(call.call_id, name, args, json.dumps(args))
+            yield AssistantDone(NeutralMessage("assistant", (part,)))
             yield StreamDone(stop_reason="tool_use")
             return
         if self.mode == "retry":
@@ -226,6 +256,48 @@ def test_rollback_keeps_attempt_and_error_usage(workspace, mode, code, outcome, 
     assert saved.unfinished.public()["tool_call_count"] == 2
     if mode == "fail":
         assert saved.unfinished.error_code == code
+
+
+def test_journal_keeps_tool_arguments_and_results_verbatim(workspace, monkeypatch):
+    monkeypatch.setattr("snow_agent.core.agent_transport_retry.RETRY_DELAYS_S", ())
+    run = asyncio.run(_run(workspace, "write"))
+    assert run.error.code == "model_stream_interrupted"
+    (path,) = (workspace / "config/sessions").glob("partial-*.jsonl")
+    raw = path.read_text()
+    assert KEY not in raw
+    rows = [json.loads(line) for line in raw.splitlines()]
+    messages = [r for r in rows if r["event"] == "message"]
+    assert [m["role"] for m in messages] == ["user"] + ["assistant", "tool"] * 4
+    calls = [m["parts"][0] for m in messages[1::2]]
+    results = [json.loads(m["parts"][0]["content"]) for m in messages[2::2]]
+    edited = PIPE.replace(OLD, NEW)
+    assert [c["name"] for c in calls] == [name for name, _ in WRITE_STEPS]
+    assert calls[0]["arguments"] == {"file_path": "pipeline.py", "content": PIPE}
+    assert results[0]["data"]["bytes"] == len(PIPE)
+    assert calls[1]["arguments"] == {"file_path": "pipeline.py", "old_string": OLD, "new_string": NEW}
+    assert results[1]["data"]["bytes"] == len(edited)
+    assert [line["text"] for line in results[2]["data"]["lines"]] == edited.splitlines()
+    assert calls[2]["arguments"] == {"file_path": "pipeline.py"}
+    # Known credential prefixes and the key stay masked.
+    assert results[3]["data"]["stdout"] == (
+        "clone https://[redacted]example.invalid/repo [redacted]\n"
+    )
+
+
+def test_journal_policy_masks_only_key_and_known_prefixes():
+    policy = EvidencePolicy(KEY, word_list=False)
+    for line in (
+        "    passes are executed.  Rank 0 owns the input token embedding; the last rank",
+        "token = tokenizer.decode(ids)",
+        "input_token = ids[0]",
+        'headers = {"token": "abc"}',
+        "The token is padded to 8.",
+        "tokens = tokenizer(x)",
+        "max_tokens=32768",
+    ):
+        assert policy.redact(line) == line
+    assert policy.redact_data({"token": "abc"}) == {"token": "abc"}
+    assert policy.redact(f"api_key: {KEY} sk-abcdefghijklmnop") == "api_key: [redacted] [redacted]"
 
 
 def test_interrupted_batch_keeps_result_and_omits_journal_from_file_changes(workspace):

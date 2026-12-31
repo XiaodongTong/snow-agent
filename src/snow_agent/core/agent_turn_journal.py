@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -36,7 +36,7 @@ class TurnJournal:
     def __init__(self, base: Path, sid: str, turn_no: int, model: str, policy: EvidencePolicy):
         self.path = base / "sessions" / f"partial-{validate_session_id(sid)}-{uuid4().hex}.jsonl"
         self._sid = sid
-        self._policy = policy
+        self._policy = replace(policy, word_list=False)
         self._request = 0
         self._calls: dict[str, ToolCallPart] = {}
         self._fd: int | None = None

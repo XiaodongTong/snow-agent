@@ -60,9 +60,14 @@ class Evidence:
 class EvidencePolicy:
     key: str = field(default="", repr=False)
     private_names: tuple[str, ...] = ()
+    # Recall, summaries and Buddy context leave for another model, so they also
+    # drop credential-like lines. Diagnostics keep tool arguments and results
+    # verbatim and mask only the key and known credential prefixes.
+    word_list: bool = True
 
     def redact(self, text: str) -> str:
-        text = _SECRET.sub("[redacted]", text)
+        if self.word_list:
+            text = _SECRET.sub("[redacted]", text)
         text = _CREDENTIAL.sub("[redacted]", text)
         if self.key:
             text = text.replace(self.key, "[redacted]")
@@ -78,7 +83,8 @@ class EvidencePolicy:
             return self.redact(value)
         if isinstance(value, dict):
             return {
-                self.redact(k): "[redacted]" if re.fullmatch(_SECRET_NAME, k)
+                self.redact(k): "[redacted]"
+                if self.word_list and re.fullmatch(_SECRET_NAME, k)
                 else self.redact_data(v)
                 for k, v in value.items()
             }
