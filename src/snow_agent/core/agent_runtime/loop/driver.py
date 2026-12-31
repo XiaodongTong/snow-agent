@@ -194,11 +194,18 @@ class TurnLoop:
         if not turn.resume and start is not None:
             start(turn.user_text, turn.model_text, self.binding.mode, turn.owner)
 
+    def task_continuing(self) -> bool:
+        """Whether active or queued subagents are still holding this task open."""
+        if self.inputs.notifications_paused or self.goal.running:
+            return False
+        return self.binding.waiting_for_subagents(notifications_paused=False)
+
     def launch(self, turn: TurnInput) -> None:
         """Acquire the run slot, emit ``TurnStarted``, and spawn the turn driver task."""
         self.start_turn(turn)
         phase: ActivityPhase = "background_turn" if turn.source == "background" else "turn"
-        run_id = self.activity.begin(phase, self.view)
+        preserve_timer = self.activity.turn_started_at is not None
+        run_id = self.activity.begin(phase, self.view, preserve_timer=preserve_timer)
         gen = self.activity.generation
         self.events.emit_sync(
             TurnStarted(
@@ -217,6 +224,7 @@ class TurnLoop:
     async def drive(self, run_id: int, generation: int, turn: TurnInput) -> None:
         """Drive one turn to completion, commit once, emit ``TurnEnded``, and release the slot."""
         slot = TurnOutcomeSlot()
+        keep_timer = False
         # Goal workers use their own driver. Chat, side questions and Buddy keep
         # their existing background lifetimes.
         tools = self.binding.tools if self.oneshot else None
@@ -255,6 +263,8 @@ class TurnLoop:
                 ):
                     for command in tools.background.running_commands():
                         log_event("agent_bg_wait", command_id=command.command_id, pid=command.pid)
+                settled = res.outcome == "cancelled" or not self.task_continuing()
+                keep_timer = not settled
                 await self.events.emit(
                     TurnEnded(
                         session_id=self.binding.session_id,
@@ -263,13 +273,14 @@ class TurnLoop:
                         source=turn.source,
                         error=res.error or res.persist_error,
                         reply=res.reply if res.outcome == "finished" else "",
+                        task_settled=settled,
                     )
                 )
         finally:
             if isinstance(tools, AgentTools):
                 tools.workspace.set_run_limits(None)
                 tools.run_commands = None
-            self.finish(run_id, generation)
+            self.finish(run_id, generation, keep_timer=keep_timer)
 
     async def compact(self, run_id: int, generation: int) -> None:
         """Run manual context compaction under the active run slot."""
@@ -408,8 +419,17 @@ class TurnLoop:
         self, run_id: int, event: TurnEvent, *, pause_on_error: bool
     ) -> None:
         await self.apply_event(run_id, event, pause_on_error=pause_on_error)
+        settled = True
+        if isinstance(event, (TurnFinished, TurnFailed)):
+            settled = not self.task_continuing()
         await self.events.emit(
-            TurnEventObserved(self.binding.session_id, run_id, event, self.binding.entry.id)
+            TurnEventObserved(
+                self.binding.session_id,
+                run_id,
+                event,
+                self.binding.entry.id,
+                task_settled=settled,
+            )
         )
 
     async def on_committed(
@@ -464,8 +484,8 @@ class TurnLoop:
             )
         )
 
-    def finish(self, run_id: int, generation: int) -> None:
-        if not self.activity.release(run_id, generation):
+    def finish(self, run_id: int, generation: int, *, keep_timer: bool = False) -> None:
+        if not self.activity.release(run_id, generation, keep_timer=keep_timer):
             return
         self.view.stream_kind = None
         self.view.tools_running.clear()
@@ -480,6 +500,31 @@ class TurnLoop:
         self.emit_state()
         if not self.activity.closed and not self.activity.closing:
             self.schedule_pump()
+
+    def settle_stopped_subagents(self) -> None:
+        """Complete an idle ``ctrl+c`` stop once all cancelled subagents have settled."""
+        if (
+            not self.activity.stopping
+            or self.activity.turn_running
+            or self.binding.has_running_subagents
+            or bool(self.binding.running_subagents())
+        ):
+            return
+        self.activity.stopping = False
+        had_timer = self.activity.turn_started_at is not None
+        self.activity.clear_timer()
+        self.view.last_outcome = "cancelled"
+        if had_timer:
+            self.events.emit_sync(
+                TurnEnded(
+                    session_id=self.binding.session_id,
+                    run_id=0,
+                    outcome="cancelled",
+                    source="background",
+                    task_settled=True,
+                )
+            )
+        self.emit_state()
 
     def handle_background_event(self, generation: int, kind: str, payload: Any) -> None:
         if (
@@ -500,6 +545,12 @@ class TurnLoop:
             ):
                 self.events.emit_sync(BackgroundCompleted(self.binding.session_id, payload))
                 self.pump()
+            elif isinstance(payload, SubagentNotification) and payload.status == "cancelled":
+                self.events.emit_sync(BackgroundCompleted(self.binding.session_id, payload))
+                if self.activity.stopping and not self.activity.turn_running:
+                    self.settle_stopped_subagents()
+                else:
+                    self.emit_state()
             else:
                 self.emit_state()
             return

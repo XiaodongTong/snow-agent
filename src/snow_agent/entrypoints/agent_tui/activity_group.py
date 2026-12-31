@@ -837,12 +837,30 @@ class ActivityGroup:
             if item.name == "Subagent":
                 data = data_dict(item.envelope) or {}
                 role = data.get("role") or (item.arguments or {}).get("role")
+                display_id = data.get("display_id")
+                title = data.get("title") or (item.arguments or {}).get("title")
                 status = str(data.get("status", "ok"))
-                label = f"Subagent {role}" if isinstance(role, str) and role else "Subagent"
+                head = (
+                    f"Subagent [{display_id}]"
+                    if isinstance(display_id, str) and display_id
+                    else "Subagent"
+                )
+                if isinstance(title, str) and title.strip():
+                    label = f"{head} {clip_cells(one_line(title), 28)}"
+                elif isinstance(role, str) and role:
+                    label = f"{head} {role}"
+                else:
+                    label = head
+                status_key = "warning" if status == "started" else "detail"
                 entries.append(
                     _HighlightEntry(
-                        priority=2,
-                        spans=[(label, "tool"), (" (", "detail"), (status, "detail"), (")", "detail")],
+                        priority=0 if status == "started" else 2,
+                        spans=[
+                            (label, "tool"),
+                            (" (", "detail"),
+                            (status, status_key),
+                            (")", "detail"),
+                        ],
                     )
                 )
 

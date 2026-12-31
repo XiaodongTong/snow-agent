@@ -27,7 +27,7 @@ from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
 from textual.widgets import OptionList, Static
 
-from ...core.agent_background import BackgroundCommandInfo
+from ...core.agent_background import BackgroundCommandInfo, SubagentInfo
 from .inline_card import InlineCardScreen, PickerList, PickerOption
 from .palette import SNOW_COLORS
 from .presentation import SEPARATOR, detail_rows, muted
@@ -72,6 +72,36 @@ def _elapsed_clock(ms: int) -> str:
     if hours:
         return f"{hours}:{minutes:02}:{seconds:02}"
     return f"{minutes}:{seconds:02}"
+
+
+def format_subagent_strip(
+    running: Sequence[SubagentInfo],
+    *,
+    width: int,
+    frame_index: int = 0,
+    frames: str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏",
+) -> Text | None:
+    """Format running background subagents above the composer; ``None`` when empty."""
+    if not running:
+        return None
+    avail = max(20, width - 4)
+    out = Text()
+    for index, info in enumerate(running):
+        if index:
+            out.append("\n")
+        frame = frames[(frame_index + index) % len(frames)] if frames else "⟳"
+        elapsed = _elapsed_clock(info.elapsed_ms())
+        tail = f" · {elapsed}"
+        prefix = f"{frame} {info.display_id}  "
+        raw_label = one_line(info.title) if info.title else info.role
+        label_budget = max(8, avail - cell_len(prefix) - cell_len(tail))
+        label = clip_cells(raw_label, label_budget)
+        out.append(f"{frame} ", style=SNOW_COLORS["accent"])
+        out.append(info.display_id, style=f"bold {SNOW_COLORS['tool']}")
+        out.append("  ", style="")
+        out.append(label, style=SNOW_COLORS["tool"])
+        out.append(tail, style=SNOW_COLORS["note"])
+    return out
 
 
 def format_bg_strip(
@@ -513,20 +543,37 @@ def refresh_bg_strip(
     tick_seconds: float,
     frames: str,
 ) -> None:
-    """Update the live ``#bg-view`` widget from ``chat``'s running commands."""
+    """Update the live ``#bg-view`` widget from ``chat``'s running subagents and commands."""
     from time import monotonic
 
+    subagents = tuple(getattr(chat, "running_subagents", ()) or ())
     running = chat.running_background_commands(include_output=False)
-    if not running:
+    if not subagents and not running:
         if widget.display:
             widget.update("")
             widget.display = False
         return
     elapsed = monotonic() - (since if since is not None else monotonic())
-    frame = frames[int(elapsed / tick_seconds) % len(frames)]
-    content = format_bg_strip(running, width=max(20, width), frame=frame)
-    widget.update(content or "")
-    widget.display = content is not None
+    frame_index = int(elapsed / tick_seconds) % len(frames)
+    frame = frames[frame_index]
+    sections: list[Text] = []
+    if subagents:
+        sub_text = format_subagent_strip(
+            subagents, width=max(20, width), frame_index=frame_index, frames=frames
+        )
+        if sub_text is not None:
+            sections.append(sub_text)
+    if running:
+        bg_text = format_bg_strip(running, width=max(20, width), frame=frame)
+        if bg_text is not None:
+            sections.append(bg_text)
+    if not sections:
+        if widget.display:
+            widget.update("")
+            widget.display = False
+        return
+    widget.update(Text("\n").join(sections))
+    widget.display = True
 
 
 def post_orphaned_bg_note(session: Any, writer: Any) -> None:
@@ -545,6 +592,7 @@ __all__ = [
     "format_bg_detail",
     "format_bg_list",
     "format_bg_strip",
+    "format_subagent_strip",
     "post_orphaned_bg_note",
     "refresh_bg_strip",
     "run_bg_command",

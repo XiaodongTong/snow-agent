@@ -116,6 +116,40 @@ class BackgroundNotification:
 
 
 @dataclass(frozen=True)
+class SubagentInfo:
+    """Immutable view of one running background subagent for UIs and snapshots."""
+
+    run_id: str
+    display_id: str
+    role: str
+    title: str
+    started_at: float
+
+    def elapsed_ms(self, now: float | None = None) -> int:
+        """Total wall-clock milliseconds since the subagent started."""
+        end = time.monotonic() if now is None else now
+        return max(0, int((end - self.started_at) * 1000))
+
+
+def derive_subagent_title(
+    title: str | None, task: str | None = None, *, max_chars: int = 80
+) -> str:
+    """Short single-line label from an explicit title or the first line of ``task``."""
+    raw = ""
+    if isinstance(title, str) and title.strip():
+        raw = " ".join(title.split())
+    elif isinstance(task, str) and task.strip():
+        for line in task.splitlines():
+            collapsed = " ".join(line.split())
+            if collapsed:
+                raw = collapsed
+                break
+    if not raw or len(raw) <= max_chars:
+        return raw
+    return raw[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+@dataclass(frozen=True)
 class SubagentNotification:
     """A child outcome, correlated with the original Subagent tool result."""
 
@@ -124,6 +158,9 @@ class SubagentNotification:
     status: str
     result: dict[str, Any]
     seq: int = 0
+    display_id: str = ""
+    title: str = ""
+    duration_ms: int | None = None
 
 
 BackgroundDelivery = BackgroundNotification | SubagentNotification
@@ -387,9 +424,10 @@ class BackgroundCommandManager:
         self._seq_provider = seq_provider
         self._local_seq = 0
         self._next_num = 1
+        self._next_sub_num = 1
         self._running: dict[str, _RunningCommand] = {}
         self._finished: deque[BackgroundCommandInfo] = deque(maxlen=MAX_BACKGROUND_HISTORY)
-        self._subagents: set[str] = set()
+        self._subagents: dict[str, SubagentInfo] = {}
         self._pending_deliveries: deque[BackgroundDelivery] = deque()
         self._in_flight: dict[object, list[BackgroundDelivery]] = {}
         self._subscribers: list[Callable[[str, Any], None]] = []
@@ -594,16 +632,72 @@ class BackgroundCommandManager:
         else:
             self._notify_subscribers("terminated", info)
 
-    def start_subagent(self, run_id: str) -> None:
+    def allocate_subagent_display_id(self) -> str:
+        """Allocate the next short per-session label (``sub-1``, ``sub-2``, ...)."""
         with self._lock:
-            self._subagents.add(run_id)
+            display_id = f"sub-{self._next_sub_num}"
+            self._next_sub_num += 1
+            return display_id
+
+    def start_subagent(
+        self,
+        run_id: str,
+        *,
+        role: str = "",
+        title: str = "",
+        display_id: str = "",
+        started_at: float | None = None,
+    ) -> SubagentInfo:
+        now = time.monotonic() if started_at is None else started_at
+        with self._lock:
+            effective_id = display_id
+            if not effective_id:
+                if run_id.startswith("sub-") and len(run_id) <= 10:
+                    effective_id = run_id
+                else:
+                    effective_id = f"sub-{self._next_sub_num}"
+                    self._next_sub_num += 1
+            info = SubagentInfo(
+                run_id=run_id,
+                display_id=effective_id,
+                role=role,
+                title=title,
+                started_at=now,
+            )
+            self._subagents[run_id] = info
+        self._notify_subscribers("started", info)
+        return info
 
     def finish_subagent(
-        self, run_id: str, role: str, status: str, result: dict[str, Any], *, deliver: bool
+        self,
+        run_id: str,
+        role: str,
+        status: str,
+        result: dict[str, Any],
+        *,
+        deliver: bool,
+        display_id: str = "",
+        title: str = "",
+        duration_ms: int | None = None,
     ) -> None:
+        now = time.monotonic()
         with self._lock:
-            self._subagents.discard(run_id)
-            notification = SubagentNotification(run_id, role, status, result, self._next_seq())
+            prior = self._subagents.pop(run_id, None)
+            eff_display_id = display_id or (prior.display_id if prior is not None else "")
+            eff_title = title or (prior.title if prior is not None else "")
+            eff_duration = duration_ms
+            if eff_duration is None and prior is not None:
+                eff_duration = prior.elapsed_ms(now)
+            notification = SubagentNotification(
+                run_id,
+                role,
+                status,
+                result,
+                self._next_seq(),
+                display_id=eff_display_id,
+                title=eff_title,
+                duration_ms=eff_duration,
+            )
             if deliver:
                 self._pending_deliveries.append(notification)
         self._wake_async_waiters()
@@ -611,6 +705,16 @@ class BackgroundCommandManager:
             self._notify_subscribers("completed", notification)
         else:
             self._notify_subscribers("changed", None)
+
+    def running_subagents(self) -> tuple[SubagentInfo, ...]:
+        """Currently running background subagents in start order."""
+        with self._lock:
+            return tuple(self._subagents.values())
+
+    @property
+    def has_pending_subagent_deliveries(self) -> bool:
+        with self._lock:
+            return any(isinstance(item, SubagentNotification) for item in self._pending_deliveries)
 
     # ---- inspection ----------------------------------------------------------------
 
@@ -764,7 +868,9 @@ class BackgroundCommandManager:
                 self._pending_deliveries.clear()
                 self._in_flight.clear()
                 self._finished.clear()
+                self._subagents.clear()
                 self._next_num = 1
+                self._next_sub_num = 1
             self._notify_subscribers("changed", None)
         return settled
 
@@ -885,8 +991,10 @@ __all__ = [
     "BackgroundStatus",
     "MAX_BACKGROUND_HISTORY",
     "MAX_BASH_HARD_TIMEOUT_SECONDS",
+    "SubagentInfo",
     "SubagentNotification",
     "background_delivery_id",
+    "derive_subagent_title",
     "find_orphaned_background_commands",
     "format_background_notification",
     "format_duration_text",

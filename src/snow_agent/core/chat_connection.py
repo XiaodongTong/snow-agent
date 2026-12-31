@@ -174,6 +174,8 @@ class ChatConnection:
             "session_id",
             "turn_running",
             "has_running_subagents",
+            "running_subagents",
+            "waiting_for_subagents",
             "goal_running",
             "pending_request",
             "request_paused",
@@ -208,7 +210,7 @@ class ChatConnection:
     @property
     def turn_elapsed(self) -> float | None:
         started = self.binding.turn_started_at
-        if started is None or not self.turn_running:
+        if started is None or not (self.turn_running or self.waiting_for_subagents):
             return None
         return max(0.0, time.monotonic() - started)
 
@@ -288,7 +290,8 @@ class ChatConnection:
                     binding.snapshot = replace(self.snapshot(), interaction=event.request)
                 elif isinstance(event, rt.TurnStarted) and data["seq"] > binding.through:
                     binding.truncated = False
-                    binding.turn_started_at = time.monotonic()
+                    if binding.turn_started_at is None:
+                        binding.turn_started_at = time.monotonic()
                 elif (
                     isinstance(event, rt.GoalEventObserved)
                     and isinstance(event.event, goal.GoalRoundStarted)
@@ -296,7 +299,8 @@ class ChatConnection:
                 ):
                     binding.turn_started_at = time.monotonic()
                 elif isinstance(event, rt.TurnEnded) and data["seq"] > binding.through:
-                    binding.turn_started_at = None
+                    if event.task_settled:
+                        binding.turn_started_at = None
                 elif isinstance(event, rt.TurnCommitted) and event.turn_no:
 
                     def save(text, number=event.turn_no):

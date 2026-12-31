@@ -277,65 +277,7 @@ class AgentRuntime:
 
     def snapshot(self) -> RuntimeSnapshot:
         """Return a read-only point-in-time snapshot of all runtime state."""
-        binding = self._state.binding
-        activity = self._state.activity
-        view = self._state.view
-        mgr = binding.background_manager()
-        running_bg = mgr.running_commands(include_output=False) if mgr is not None else ()
-        goal = self._state.goal
-        goal_snap = goal.machine.snapshot() if goal.machine is not None else None
-        goal_elapsed = (
-            goal.machine.active_elapsed()
-            if self.goal_running and goal.machine is not None
-            else None
-        )
-        persisted = (
-            bool(getattr(binding.persistence, "persisted", False))
-            if binding.persistence is not None
-            else False
-        )
-        turn_count = (
-            int(getattr(binding.persistence, "turn_count", 0))
-            if binding.persistence is not None
-            else 0
-        )
-        return RuntimeSnapshot(
-            session_id=binding.session_id,
-            cwd=binding.cwd,
-            entry=binding.entry,
-            thinking=binding.thinking,
-            mode=binding.mode,
-            phase=activity.phase,
-            turn_running=activity.turn_running,
-            stopping=activity.stopping,
-            streaming_text=view.stream_kind == "text",
-            streaming_thinking=view.stream_kind == "thinking",
-            awaiting_steered_reply=view.awaiting_steered_reply,
-            last_outcome=view.last_outcome,
-            inbox_paused=self._state.inputs.inbox_paused,
-            notifications_paused=self._state.inputs.notifications_paused,
-            pending_items=self._state.inputs.inbox.pending_items,
-            pending_steers=self._state.inputs.inbox.pending_steers,
-            pending_queues=self._state.inputs.inbox.pending_queues,
-            running_tools=tuple(view.tools_running.items()),
-            current_tool=", ".join(view.tools_running.values()) or None,
-            background_running_count=len(running_bg),
-            background_commands=running_bg,
-            has_running_subagents=binding.has_running_subagents,
-            model_wait=view.model_wait,
-            pending_request=binding.pending_request,
-            request_paused=self.request_paused,
-            interaction=view.pending_interaction,
-            goal=goal_snap,
-            goal_running=self.goal_running,
-            goal_active_elapsed=goal_elapsed,
-            goal_check_progress=goal.check_progress,
-            usage=view.usage_snapshot,
-            persisted=persisted,
-            turn_count=turn_count,
-            orphaned_background=tuple(getattr(binding.session, "orphaned_background", ()) or ()),
-            worktree=binding.worktree,
-        )
+        return self._state.snapshot()
 
     # ---- observation & event loop binding ------------------------------------------
 
@@ -791,7 +733,7 @@ class AgentRuntime:
             return
         if activity.stopping or not (self.turn_running or self.has_running_subagents):
             return
-        activity.stopping = self.turn_running
+        activity.stopping = True
         self._state.inputs.inbox_paused = True
         if self.has_running_subagents:
             self._state.inputs.notifications_paused = True
@@ -801,6 +743,8 @@ class AgentRuntime:
                 cancel()
             except Exception:  # noqa: BLE001
                 pass
+        if not self.turn_running:
+            self._turn_loop.settle_stopped_subagents()
         self._emit_state()
 
     def stop_for_exit(self) -> None:

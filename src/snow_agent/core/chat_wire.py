@@ -8,7 +8,12 @@ from typing import Any, get_args
 
 from . import agent_goal as goal
 from . import agent_runtime as rt
-from .agent_background import BackgroundCommandInfo, BackgroundNotification, SubagentNotification
+from .agent_background import (
+    BackgroundCommandInfo,
+    BackgroundNotification,
+    SubagentInfo,
+    SubagentNotification,
+)
 from .agent_buddies import BuddyConfig
 from .agent_events import TurnEvent
 from .agent_images import ImagePart, ImagePrompt, ImageSpan
@@ -56,6 +61,7 @@ _RECORDS = {
         goal.GoalSnapshot,
         BackgroundCommandInfo,
         BackgroundNotification,
+        SubagentInfo,
         SubagentNotification,
         FileChange,
         ModelEntry,

@@ -417,7 +417,7 @@ class AgentSession:
         try:
             if self._cancel_event.is_set():
                 raise SnowError("turn_cancelled", "The parent turn was cancelled.")
-            role_id, task, background = parse_subagent_args(arguments)
+            role_id, task, title, background = parse_subagent_args(arguments)
             role = roles.get(role_id)
             tree.check_capacity(self._depth)
             entry, thinking = resolve_subagent_model(
@@ -461,6 +461,7 @@ class AgentSession:
             return await runs.start(
                 role_id,
                 run_id=run_id,
+                title=title,
                 background=background,
                 tree=tree,
                 limit=self._limits.max_tool_result_bytes,

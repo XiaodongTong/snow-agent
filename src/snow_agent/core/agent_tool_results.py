@@ -114,6 +114,9 @@ def bounded_subagent_result(
     run_id: str,
     status: str,
     *,
+    display_id: str = "",
+    title: str = "",
+    duration_ms: int | None = None,
     reply: str = "",
     error: tuple[str, str] | None = None,
     worktree: dict[str, Any] | None = None,
@@ -121,6 +124,12 @@ def bounded_subagent_result(
 ) -> dict[str, Any]:
     """Clip the text of a child outcome while keeping its correlation metadata."""
     data: dict[str, Any] = {"role": role, "run_id": run_id, "status": status}
+    if display_id:
+        data["display_id"] = display_id
+    if title:
+        data["title"] = _clip_utf8(title, 96)
+    if duration_ms is not None:
+        data["duration_ms"] = max(0, int(duration_ms))
     if worktree is not None:
         data["worktree"] = dict(worktree)
     result: dict[str, Any] = {"ok": error is None, "data": data}
@@ -136,6 +145,8 @@ def bounded_subagent_result(
     result["truncated"] = True
     result["note"] = f"Tool result truncated at the {limit}-byte limit."
     destination[key] = ""
+    if "title" in data and len(result_json(result).encode("utf-8")) >= limit:
+        data.pop("title", None)
     budget = max(0, limit - len(result_json(result).encode("utf-8")))
     while budget:
         destination[key] = _clip_utf8(source, budget)

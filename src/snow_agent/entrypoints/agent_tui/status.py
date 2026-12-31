@@ -53,6 +53,8 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
     if exit_prompt:
         return exit_prompt, "status-exit"
     bg_count = int(getattr(chat, "background_running_count", 0) or 0)
+    sub_count = len(getattr(chat, "running_subagents", ()) or ())
+    waiting_sub = bool(getattr(chat, "waiting_for_subagents", False))
     recovery = getattr(chat, "model_wait", None)
     awaiting_steer_reply = getattr(chat, "awaiting_steered_reply", False)
     steer_pending = bool(chat.pending_steers)
@@ -78,14 +80,37 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
     if chat.stopping:
         return _with_bg_badge("stopping…", bg_count, width), "status-busy"
     if chat.turn_running:
+        sub_part = (
+            f" · {sub_count} subagent"
+            if sub_count == 1
+            else (f" · {sub_count} subagents" if sub_count > 1 else "")
+        )
         bg_part = f" · ⟳ {bg_count} bg" if bg_count > 0 else ""
         stop_hint = " · ctrl+c stop"
         phase = activity_label(chat.streaming_thinking)
         if width <= cell_len(bg_part + stop_hint):
             return clip_cells(f"⟳ {bg_count} bg · ctrl+c stop" if bg_count else "ctrl+c stop", width), "status-busy"
         tail = bg_part + stop_hint
+        if sub_part and cell_len(phase + sub_part + tail) <= width:
+            phase += sub_part
         if cell_len(phase + tail + steer_hint) <= width:
             tail += steer_hint
+        return clip_cells(phase, width - cell_len(tail)) + tail, "status-busy"
+    if waiting_sub:
+        bg_part = f" · ⟳ {bg_count} bg" if bg_count > 0 else ""
+        stop_hint = " · ctrl+c stop"
+        phase = (
+            f"waiting for {sub_count} subagent"
+            if sub_count == 1
+            else (
+                f"waiting for {sub_count} subagents"
+                if sub_count > 1
+                else "waiting for subagent…"
+            )
+        )
+        tail = bg_part + stop_hint
+        if width <= cell_len(tail):
+            return clip_cells(f"⟳ {bg_count} bg · ctrl+c stop" if bg_count else "ctrl+c stop", width), "status-busy"
         return clip_cells(phase, width - cell_len(tail)) + tail, "status-busy"
     pending = ", ".join(
         f"{count} {label}"

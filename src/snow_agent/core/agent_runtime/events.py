@@ -36,6 +36,7 @@ class TurnEventObserved:
     run_id: int
     event: TurnEvent
     model_id: str
+    task_settled: bool = True
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,7 @@ class TurnEnded:
     source: TurnSource
     error: SnowError | None = None
     reply: str = ""
+    task_settled: bool = True
 
 
 @dataclass(frozen=True)

@@ -61,11 +61,20 @@ class _ToolBlocks(_BlockEmitter):
             result = notification.result
             if self.final_only and not is_tool_interrupted("Subagent", result["ok"], result):
                 return
+            data = data_dict(result) or {}
+            duration_ms = notification.duration_ms
+            if duration_ms is None and isinstance(data.get("duration_ms"), int):
+                duration_ms = data["duration_ms"]
+            args: dict[str, Any] = {"role": notification.role}
+            if notification.title:
+                args["title"] = notification.title
+            if notification.display_id and "display_id" not in data:
+                result = {**result, "data": {**data, "display_id": notification.display_id}}
             closed_rows, opened_rows = render_tool_finished(
-                {"name": "Subagent", "envelope": result},
+                {"name": "Subagent", "arguments": args, "envelope": result},
                 ok=result["ok"],
-                error_code=result.get("error", {}).get("code"),
-                duration_ms=None,
+                error_code=(result.get("error") or {}).get("code"),
+                duration_ms=duration_ms,
                 width=self.row_width,
                 style_for=self._style,
             )

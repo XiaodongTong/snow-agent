@@ -669,14 +669,14 @@ class AgentTuiApp(App[None]):
     # ---- status rows ----------------------------------------------------------
 
     def _update_status(self, *, width: int | None = None) -> None:
-        if self.turn_running and self._active_since is None:
+        if self._chat.task_active and self._active_since is None:
             elapsed = getattr(self._chat, "turn_elapsed", None)
             self._active_since = (
                 monotonic() - float(elapsed) if elapsed is not None else monotonic()
             )
-        elif not self.turn_running:
+        elif not self._chat.task_active:
             self._active_since = None
-        bg_running = self._chat.background_running_count > 0
+        bg_running = self._chat.has_live_strip
         if bg_running and self._bg_since is None:
             self._bg_since = monotonic()
         elif not bg_running:

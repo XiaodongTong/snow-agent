@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from ..agent_background import BackgroundCommandManager
+from ..agent_background import BackgroundCommandManager, SubagentInfo
 from ..agent_goal import GoalStateMachine
 from ..agent_goal_verify import GoalRunner
 from ..agent_inbox import SessionInbox
@@ -22,7 +22,13 @@ from ..agent_worktree import WorktreeContext
 from ..errors import SnowError
 from .events import RuntimeEvent
 from .loop.single_turn import TurnExecutionResult, merge_file_entries
-from .state import ActivityPhase, RuntimeCapabilities, RuntimeSpec, SessionInfo
+from .state import (
+    ActivityPhase,
+    RuntimeCapabilities,
+    RuntimeSnapshot,
+    RuntimeSpec,
+    SessionInfo,
+)
 
 RuntimeObserver = Callable[[RuntimeEvent], None | Awaitable[None]]
 
@@ -84,6 +90,19 @@ class SessionBinding:
     @property
     def has_running_subagents(self) -> bool:
         return bool(getattr(self.session, "has_running_subagents", False))
+
+    def running_subagents(self) -> tuple[SubagentInfo, ...]:
+        mgr = self.background_manager()
+        return mgr.running_subagents() if mgr is not None else ()
+
+    def has_pending_subagent_deliveries(self) -> bool:
+        mgr = self.background_manager()
+        return mgr is not None and bool(mgr.has_pending_subagent_deliveries)
+
+    def waiting_for_subagents(self, *, notifications_paused: bool) -> bool:
+        if self.has_running_subagents or bool(self.running_subagents()):
+            return True
+        return not notifications_paused and self.has_pending_subagent_deliveries()
 
     def background_manager(self) -> BackgroundCommandManager | None:
         mgr = getattr(self.session, "background", None)
@@ -209,21 +228,23 @@ class ActivityState:
 
     @property
     def turn_elapsed(self) -> float | None:
-        if (
-            self.active_run is None
-            or self.phase == "switching"
-            or self.turn_started_at is None
-        ):
+        if self.phase == "switching" or self.turn_started_at is None:
             return None
         return max(0.0, time.monotonic() - self.turn_started_at)
 
-    def begin(self, phase: ActivityPhase, view: TurnView) -> int:
+    def clear_timer(self) -> None:
+        self.turn_started_at = None
+
+    def begin(
+        self, phase: ActivityPhase, view: TurnView, *, preserve_timer: bool = False
+    ) -> int:
         """Acquire the run slot for ``phase`` and reset per-turn view flags."""
         self.next_run_id += 1
         run_id = self.next_run_id
         self.active_run = run_id
         self.phase = phase
-        self.turn_started_at = time.monotonic()
+        if not (preserve_timer and self.turn_started_at is not None):
+            self.turn_started_at = time.monotonic()
         view.partial_answer = ""
         view.stream_kind = None
         view.last_outcome = ""
@@ -232,13 +253,16 @@ class ActivityState:
     def is_active(self, run_id: int, generation: int) -> bool:
         return not self.closed and generation == self.generation and self.active_run == run_id
 
-    def release(self, run_id: int, generation: int) -> bool:
+    def release(
+        self, run_id: int, generation: int, *, keep_timer: bool = False
+    ) -> bool:
         """Reset slot ownership when this run still owns it; return whether it did."""
         if self.active_run != run_id or generation != self.generation:
             return False
         self.active_run = None
         self.active_task = None
-        self.turn_started_at = None
+        if not keep_timer:
+            self.turn_started_at = None
         self.stopping = False
         return True
 
@@ -393,6 +417,75 @@ class RuntimeState:
     goal: GoalState
     task: TaskAccumulator
     catalog: ModelCatalog
+
+    def snapshot(self) -> RuntimeSnapshot:
+        """Build a read-only point-in-time snapshot from all runtime state groups."""
+        binding, activity, view, goal = self.binding, self.activity, self.view, self.goal
+        mgr = binding.background_manager()
+        running_bg = mgr.running_commands(include_output=False) if mgr is not None else ()
+        goal_snap = goal.machine.snapshot() if goal.machine is not None else None
+        goal_running = goal.running
+        goal_elapsed = (
+            goal.machine.active_elapsed()
+            if goal_running and goal.machine is not None
+            else None
+        )
+        persisted = (
+            bool(getattr(binding.persistence, "persisted", False))
+            if binding.persistence is not None
+            else False
+        )
+        turn_count = (
+            int(getattr(binding.persistence, "turn_count", 0))
+            if binding.persistence is not None
+            else 0
+        )
+        turn_running = activity.turn_running
+        pending = binding.pending_request
+        return RuntimeSnapshot(
+            session_id=binding.session_id,
+            cwd=binding.cwd,
+            entry=binding.entry,
+            thinking=binding.thinking,
+            mode=binding.mode,
+            phase=activity.phase,
+            turn_running=turn_running,
+            stopping=activity.stopping,
+            streaming_text=view.stream_kind == "text",
+            streaming_thinking=view.stream_kind == "thinking",
+            awaiting_steered_reply=view.awaiting_steered_reply,
+            last_outcome=view.last_outcome,
+            inbox_paused=self.inputs.inbox_paused,
+            notifications_paused=self.inputs.notifications_paused,
+            pending_items=self.inputs.inbox.pending_items,
+            pending_steers=self.inputs.inbox.pending_steers,
+            pending_queues=self.inputs.inbox.pending_queues,
+            running_tools=tuple(view.tools_running.items()),
+            current_tool=", ".join(view.tools_running.values()) or None,
+            background_running_count=len(running_bg),
+            background_commands=running_bg,
+            has_running_subagents=binding.has_running_subagents,
+            running_subagents=binding.running_subagents(),
+            waiting_for_subagents=(
+                not (turn_running or goal_running)
+                and binding.waiting_for_subagents(
+                    notifications_paused=self.inputs.notifications_paused
+                )
+            ),
+            model_wait=view.model_wait,
+            pending_request=pending,
+            request_paused=pending is not None and not turn_running,
+            interaction=view.pending_interaction,
+            goal=goal_snap,
+            goal_running=goal_running,
+            goal_active_elapsed=goal_elapsed,
+            goal_check_progress=goal.check_progress,
+            usage=view.usage_snapshot,
+            persisted=persisted,
+            turn_count=turn_count,
+            orphaned_background=tuple(getattr(binding.session, "orphaned_background", ()) or ()),
+            worktree=binding.worktree,
+        )
 
 
 class EventHub:

@@ -14,7 +14,11 @@ from typing import Any
 from rich.cells import cell_len
 from rich.style import Style
 
-from ...core.agent_background import BackgroundCommandInfo, BackgroundNotification
+from ...core.agent_background import (
+    BackgroundCommandInfo,
+    BackgroundNotification,
+    derive_subagent_title,
+)
 from ...core.agent_goal import CheckOutcome, ReviewVerdict
 from ...core.agent_plan import PLAN_TOOL, QUESTION_TOOL
 from .tool_detail import (
@@ -79,6 +83,12 @@ def is_tool_interrupted(name: str, ok: bool, envelope: dict[str, Any] | None) ->
     count: both were terminated before they could report anything. A
     backgrounded Bash call is still running, never interrupted.
     """
+    if name == "Subagent":
+        data = data_dict(envelope)
+        if data and data.get("status") == "cancelled":
+            return True
+        err = error_dict(envelope)
+        return bool(err and err.get("code") in ("cancelled", "turn_cancelled"))
     if ok:
         data = data_dict(envelope)
         return bool(data and not data.get("backgrounded") and data.get("timed_out"))
@@ -181,7 +191,17 @@ def _tool_target(
         return clip_cells(f'"{one_line(query)}"', max_cells) if isinstance(query, str) and query else ""
     if name == "Subagent":
         role = (data or {}).get("role") or args.get("role")
-        return clip_cells(one_line(role), max_cells) if isinstance(role, str) else ""
+        raw_title = (data or {}).get("title") or args.get("title")
+        title = derive_subagent_title(
+            raw_title if isinstance(raw_title, str) else None,
+            args.get("task") if isinstance(args.get("task"), str) else None,
+        )
+        bits = [
+            one_line(part)
+            for part in (role, title)
+            if isinstance(part, str) and part.strip()
+        ]
+        return clip_cells(" · ".join(bits), max_cells) if bits else ""
     if name == QUESTION_TOOL:
         questions = args.get("questions")
         headers = [
@@ -218,6 +238,14 @@ def _compact_summary_spans(
         if not code:
             err = error_dict(envelope)
             code = str(err.get("code")) if err and err.get("code") else "unknown"
+        if name == "Subagent":
+            if (data and data.get("status") == "cancelled") or code in (
+                "cancelled",
+                "turn_cancelled",
+            ):
+                return [("cancelled", "warning")]
+            if data and data.get("status") == "failed":
+                return [("failed", "detail")]
         if code == "cancelled":
             return [("cancelled", "warning")]
         return [(code, "detail")]
@@ -332,7 +360,10 @@ def _compact_summary_spans(
         return [(" ".join(bits), "detail")] if bits else [("ok", "tool_ok")]
 
     if name == "Subagent":
-        return [(str(data.get("status", "ok")), "detail")]
+        status = str(data.get("status", "ok"))
+        if status == "started":
+            return [("started", "warning")]
+        return [(status, "detail")]
 
     if name == QUESTION_TOOL:
         return [("cancelled", "warning")] if data.get("cancelled") else [("answered", "tool_ok")]
@@ -435,15 +466,34 @@ def render_tool_finished(
     name = str(entry.get("name", ""))
     envelope = entry.get("envelope")
     data = data_dict(envelope)
-    backgrounded = bool(ok and name == "Bash" and data and data.get("backgrounded"))
+    subagent_started = bool(ok and name == "Subagent" and data and data.get("status") == "started")
+    backgrounded = bool(
+        (ok and name == "Bash" and data and data.get("backgrounded")) or subagent_started
+    )
     interrupted = is_tool_interrupted(name, ok, envelope)
     negative = has_negative_outcome(name, ok, envelope)
     summary_spans = _compact_summary_spans(entry, ok=ok, error_code=error_code)
-    duration_text = format_duration(duration_ms)
+    effective_duration_ms = duration_ms
+    if name == "Subagent":
+        if subagent_started:
+            effective_duration_ms = None
+        elif effective_duration_ms is None and data and isinstance(data.get("duration_ms"), int):
+            effective_duration_ms = data["duration_ms"]
+        duration_text = (
+            format_duration(effective_duration_ms, always=True)
+            if effective_duration_ms is not None
+            else None
+        )
+    else:
+        duration_text = format_duration(effective_duration_ms)
+
+    display_name = name
+    if name == "Subagent" and data and isinstance(data.get("display_id"), str) and data["display_id"]:
+        display_name = f"Subagent [{data['display_id']}]"
 
     summary_plain = "".join(text for text, _ in summary_spans)
     tail_plain = f" · {summary_plain}" + (f" · {duration_text}" if duration_text else "")
-    fixed = cell_len(f"✓ {name} ") + cell_len(tail_plain)
+    fixed = cell_len(f"✓ {display_name} ") + cell_len(tail_plain)
     target = _tool_target(
         name, entry.get("arguments"), envelope, max_cells=_target_budget(width, fixed)
     )
@@ -458,7 +508,7 @@ def render_tool_finished(
         icon, icon_key = "✓ ", "tool_ok"
     parts: list[tuple[str, str | Style | None]] = [
         (icon, icon_key),
-        (name, _name_style(style_for) or "tool"),
+        (display_name, _name_style(style_for) or "tool"),
     ]
     if target:
         parts.extend([(" ", ""), (target, "")])

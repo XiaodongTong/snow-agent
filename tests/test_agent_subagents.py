@@ -858,3 +858,86 @@ def test_subagent_skill_scope_excludes_builtin_snow_and_supports_custom_exclusio
     session = AgentSession(ENTRY, filtered_root, primer=filtered_root.primer())
     events = asyncio.run(turn(session, "verify skills"))
     assert events[-1].reply == "all checked"
+
+
+def test_subagent_title_display_id_and_duration_metadata(tmp_path, monkeypatch):
+    async def run():
+        release = asyncio.Event()
+        child_started = asyncio.Event()
+
+        async def script(entry, history, schemas, key, thinking):
+            if history[0].role == "system":
+                task = next(m["content"] for m in reversed(history) if m.role == "user")
+                if "bg task" in task:
+                    child_started.set()
+                    await release.wait()
+                    return "bg done"
+                return "sync done"
+            if not results(history):
+                schema = next(s for s in schemas if s["name"] == "Subagent")
+                assert "title" in schema["parameters"]["properties"]
+                return [
+                    ToolCall(
+                        "sync-1",
+                        "Subagent",
+                        {"role": "general", "task": "first line summary\nsecond line detail"},
+                    ),
+                    ToolCall(
+                        "bg-1",
+                        "Subagent",
+                        {
+                            "role": "general",
+                            "title": "主仓库 bug 验证",
+                            "task": "bg task body",
+                            "background": True,
+                        },
+                    ),
+                    ToolCall(
+                        "bad-title",
+                        "Subagent",
+                        {"role": "general", "title": "   ", "task": "ignored"},
+                    ),
+                ]
+            return "dispatched"
+
+        install_adapter(monkeypatch, script)
+        tools = AgentTools(tmp_path, config_dir=tmp_path / "config")
+        session = AgentSession(ENTRY, tools)
+        events = await turn(session, "parent")
+        paired = tool_events(events)
+
+        assert paired["bad-title"]["ok"] is False
+        assert paired["bad-title"]["error"]["code"] == "invalid_params"
+
+        sync_data = paired["sync-1"]["data"]
+        assert sync_data["display_id"] == "sub-1"
+        assert sync_data["title"] == "first line summary"
+        assert isinstance(sync_data["duration_ms"], int) and sync_data["duration_ms"] >= 0
+
+        bg_data = paired["bg-1"]["data"]
+        assert bg_data["status"] == "started"
+        assert bg_data["display_id"] == "sub-2"
+        assert bg_data["title"] == "主仓库 bug 验证"
+
+        await asyncio.wait_for(child_started.wait(), 2)
+        running = tools.background.running_subagents()
+        assert len(running) == 1
+        assert running[0].run_id == bg_data["run_id"]
+        assert running[0].display_id == "sub-2"
+        assert running[0].title == "主仓库 bug 验证"
+        assert running[0].elapsed_ms() >= 0
+
+        release.set()
+        assert await tools.background.wait_for_change(timeout=2)
+        assert tools.background.running_subagents() == ()
+        assert tools.background.has_pending_subagent_deliveries
+        notif = tools.background.pop_next_delivery()
+        assert isinstance(notif, SubagentNotification)
+        assert notif.display_id == "sub-2"
+        assert notif.title == "主仓库 bug 验证"
+        assert isinstance(notif.duration_ms, int) and notif.duration_ms >= 0
+        assert notif.result["data"]["display_id"] == "sub-2"
+        assert notif.result["data"]["title"] == "主仓库 bug 验证"
+        assert notif.result["data"]["duration_ms"] == notif.duration_ms
+
+    asyncio.run(run())

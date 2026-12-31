@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -13,6 +14,7 @@ from uuid import uuid4
 from .agent_background import (
     BackgroundCommandManager,
     BackgroundDelivery,
+    derive_subagent_title,
     format_background_notification,
 )
 from .agent_events import TurnCancelled, TurnFailed, TurnFinished
@@ -149,16 +151,24 @@ def resolve_subagent_model(
     )
 
 
-def parse_subagent_args(params: dict[str, Any]) -> tuple[str, str, bool]:
-    if not isinstance(params, dict) or set(params) - {"role", "task", "background"}:
-        raise SnowError("invalid_params", "Subagent expects role, task and optional background.")
-    role, task, background = params.get("role"), params.get("task"), params.get("background", False)
+def parse_subagent_args(params: dict[str, Any]) -> tuple[str, str, str, bool]:
+    if not isinstance(params, dict) or set(params) - {"role", "task", "title", "background"}:
+        raise SnowError(
+            "invalid_params", "Subagent expects role, task and optional title or background."
+        )
+    role = params.get("role")
+    task = params.get("task")
+    raw_title = params.get("title")
+    background = params.get("background", False)
     for name, value in (("role", role), ("task", task)):
         if not isinstance(value, str) or not value.strip():
             raise SnowError("invalid_params", f"'{name}' must be a non-empty string.")
+    if "title" in params and raw_title is not None:
+        if not isinstance(raw_title, str) or not raw_title.strip():
+            raise SnowError("invalid_params", "'title' must be a non-empty string.")
     if not isinstance(background, bool):
         raise SnowError("invalid_params", "'background' must be a boolean.")
-    return role, task, background
+    return role, task, derive_subagent_title(raw_title, task), background
 
 
 async def run_subagent_to_completion(
@@ -288,15 +298,24 @@ class SubagentRuns:
         drive: Callable[[], Awaitable[SubagentOutcome]],
         cancel: Callable[[], None],
         run_id: str | None = None,
+        title: str = "",
         on_skip_cleanup: Callable[[], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if self._closed:
             raise SnowError("turn_cancelled", "This session is closing.")
         effective_run_id = run_id if run_id is not None else new_subagent_run_id()
+        display_id = self._background.allocate_subagent_display_id()
+        started_at = time.monotonic()
         run = self._runs[effective_run_id] = _Run(cancel)
         tree.running += 1
         if background:
-            self._background.start_subagent(effective_run_id)
+            self._background.start_subagent(
+                effective_run_id,
+                role=role,
+                title=title,
+                display_id=display_id,
+                started_at=started_at,
+            )
 
         async def execute() -> dict[str, Any]:
             try:
@@ -319,10 +338,14 @@ class SubagentRuns:
                 )
             if run.cancelled:
                 outcome = replace(SUBAGENT_CANCELLED, worktree=outcome.worktree)
+            duration_ms = max(0, int((time.monotonic() - started_at) * 1000))
             result = bounded_subagent_result(
                 role,
                 effective_run_id,
                 outcome.status,
+                display_id=display_id,
+                title=title,
+                duration_ms=duration_ms,
                 reply=outcome.reply,
                 error=outcome.error,
                 worktree=outcome.worktree,
@@ -332,14 +355,26 @@ class SubagentRuns:
             del self._runs[effective_run_id]
             if background:
                 self._background.finish_subagent(
-                    effective_run_id, role, outcome.status, result, deliver=not self._closed
+                    effective_run_id,
+                    role,
+                    outcome.status,
+                    result,
+                    deliver=not self._closed,
+                    display_id=display_id,
+                    title=title,
+                    duration_ms=duration_ms,
                 )
             return result
 
         run.job = asyncio.create_task(execute())
         if background:
-            return {
-                "ok": True,
-                "data": {"role": role, "run_id": effective_run_id, "status": "started"},
+            data: dict[str, Any] = {
+                "role": role,
+                "run_id": effective_run_id,
+                "display_id": display_id,
+                "status": "started",
             }
+            if title:
+                data["title"] = title
+            return {"ok": True, "data": data}
         return await asyncio.shield(run.job)

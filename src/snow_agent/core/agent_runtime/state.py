@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from ..agent_background import BackgroundCommandInfo
+from ..agent_background import BackgroundCommandInfo, SubagentInfo
 from ..agent_goal import GoalSnapshot
 from ..agent_inbox import InboxItem
 from ..agent_models import ModelEntry, ModelsConfig, ThinkingChoice
@@ -162,6 +162,8 @@ class RuntimeSnapshot:
     background_running_count: int = 0
     background_commands: tuple[BackgroundCommandInfo, ...] = ()
     has_running_subagents: bool = False
+    running_subagents: tuple[SubagentInfo, ...] = ()
+    waiting_for_subagents: bool = False
     model_wait: Recovery | None = None
     pending_request: PendingRequest | None = None
     request_paused: bool = False

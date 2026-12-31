@@ -7,7 +7,7 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol
 
-from ...core.agent_background import BackgroundCommandInfo
+from ...core.agent_background import BackgroundCommandInfo, SubagentInfo
 from ...core.agent_events import TurnCancelled, TurnEvent, TurnFailed, TurnFinished
 from ...core.agent_goal import (
     GoalBudget,
@@ -199,7 +199,7 @@ class ChatSession:
 
     def _sync_turn_started_at(self) -> None:
         elapsed = self.turn_elapsed
-        if elapsed is not None and self.turn_running:
+        if elapsed is not None and self.task_active:
             self._turn_started_at = monotonic() - float(elapsed)
         else:
             self._turn_started_at = None
@@ -293,6 +293,26 @@ class ChatSession:
     @property
     def has_running_subagents(self) -> bool:
         return self.runtime.has_running_subagents
+
+    @property
+    def running_subagents(self) -> tuple[SubagentInfo, ...]:
+        if not hasattr(self.runtime, "snapshot"):
+            return ()
+        return getattr(self.runtime.snapshot(), "running_subagents", ())
+
+    @property
+    def waiting_for_subagents(self) -> bool:
+        if hasattr(self.runtime, "snapshot"):
+            return bool(getattr(self.runtime.snapshot(), "waiting_for_subagents", False))
+        return bool(getattr(self.runtime, "waiting_for_subagents", False))
+
+    @property
+    def task_active(self) -> bool:
+        return self.turn_running or self.waiting_for_subagents
+
+    @property
+    def has_live_strip(self) -> bool:
+        return self.background_running_count > 0 or bool(self.running_subagents)
 
     @property
     def goal_snapshot(self) -> GoalSnapshot | None:
@@ -526,8 +546,7 @@ class ChatSession:
 
     def _present_runtime_event(self, event: RuntimeEvent) -> Any:
         if isinstance(event, TurnStarted):
-            replaying = bool(getattr(self.runtime, "replaying", False))
-            if self._turn_started_at is None or not replaying:
+            if self._turn_started_at is None:
                 self._turn_started_at = monotonic()
             self._begin_transcript()
             if event.source == "background" and event.background_delivery is not None:
@@ -541,7 +560,7 @@ class ChatSession:
         elif isinstance(event, SteersSettled):
             self._presentation.settle_steers()
         elif isinstance(event, TurnEventObserved):
-            return self._present_turn_event(event.event)
+            return self._present_turn_event(event.event, task_settled=event.task_settled)
         elif isinstance(event, TurnCommitted):
             self._attach_transcript_save(event)
         elif isinstance(event, TurnPersistenceFailed):
@@ -550,6 +569,12 @@ class ChatSession:
             )
         elif isinstance(event, TurnEnded):
             try:
+                if (
+                    event.run_id == 0
+                    and event.task_settled
+                    and self._turn_started_at is not None
+                ):
+                    self._show_total_time()
                 self._presentation.finish_turn()
             finally:
                 if self._transcript is not None:
@@ -587,16 +612,20 @@ class ChatSession:
             snapshot = event.event.snapshot
             notify_chat_goal(snapshot.status, objective=snapshot.objective)
 
-    async def _present_turn_event(self, event: TurnEvent) -> None:
+    async def _present_turn_event(
+        self, event: TurnEvent, *, task_settled: bool = True
+    ) -> None:
         await self._presentation.show_event(event)
-        if isinstance(event, (TurnFinished, TurnFailed, TurnCancelled)):
+        if isinstance(event, (TurnFinished, TurnFailed, TurnCancelled)) and task_settled:
             # TurnCommitted saves the transcript before TurnEnded arrives.
             self._show_total_time()
 
     def _show_total_time(self) -> None:
         started, self._turn_started_at = self._turn_started_at, None
         if started is not None:
-            self._presentation.show_total_time(monotonic() - started)
+            show = getattr(self._presentation, "show_total_time", None)
+            if callable(show):
+                show(monotonic() - started)
 
     def _begin_transcript(self, *, new_worker: bool = False) -> None:
         if self._transcript is not None:

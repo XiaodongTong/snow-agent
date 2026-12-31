@@ -256,6 +256,8 @@ class SessionSwitcher:
 
         self.close_idle_buddies()
         self.activity.invalidate()
+        self.activity.clear_timer()
+        self.activity.stopping = False
         self.binding.unbind_interaction(cancel=True)
         self.view.pending_interaction = None
         self.binding.unsubscribe_background()
@@ -352,6 +354,8 @@ class SessionSwitcher:
 
         self.close_idle_buddies()
         self.activity.invalidate()
+        self.activity.clear_timer()
+        self.activity.stopping = False
         self.binding.unbind_interaction(cancel=True)
         self.view.pending_interaction = None
         self.binding.unsubscribe_background()

@@ -63,7 +63,7 @@ class ChatNotifications:
                 self._turn = event.run_id
         elif isinstance(event, rt.TurnEnded) and event.run_id == self._turn:
             self._turn = None
-            return event.outcome != "cancelled"
+            return event.outcome != "cancelled" and event.task_settled
         elif (
             isinstance(event, rt.GoalEventObserved)
             and isinstance(event.event, GoalStateChanged)

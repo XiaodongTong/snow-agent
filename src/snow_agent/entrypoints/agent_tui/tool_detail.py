@@ -812,6 +812,52 @@ def render_tool_detail_rows(
             )
             return rows
 
+    if name == "Subagent" and data is not None:
+        rows = []
+        role = data.get("role") or args.get("role")
+        if isinstance(role, str) and role:
+            rows.append(kv_row("  ├─ ", "role", role, value_key="", style_for=style_for))
+        title = data.get("title") or args.get("title")
+        if isinstance(title, str) and title.strip():
+            rows.append(
+                kv_row("  ├─ ", "title", one_line(title), value_key="note", style_for=style_for)
+            )
+        if isinstance(args.get("task"), str) and args["task"].strip():
+            rows.append(
+                kv_row(
+                    "  ├─ ",
+                    "task",
+                    clip_label(one_line(args["task"]), TOOL_DETAIL_DISPLAY_BYTES),
+                    value_key="note",
+                    style_for=style_for,
+                )
+            )
+        wt = data.get("worktree")
+        if isinstance(wt, dict) and wt.get("isolated"):
+            wt_desc = (
+                "cleaned (no changes)"
+                if wt.get("cleaned")
+                else f"{wt.get('branch') or wt.get('name')} ({wt.get('path')})"
+            )
+            rows.append(kv_row("  ├─ ", "worktree", str(wt_desc), value_key="detail", style_for=style_for))
+        reply = data.get("reply")
+        if isinstance(reply, str) and reply.strip():
+            rows.extend(
+                render_stream_section(
+                    "reply",
+                    clip_label(reply, TOOL_RESULT_DISPLAY_BYTES),
+                    body_key="note",
+                    style_for=style_for,
+                )
+            )
+        footer = [str(data.get("status") or "ok")]
+        if duration_text:
+            footer.append(duration_text)
+        if isinstance(data.get("run_id"), str) and data["run_id"]:
+            footer.append(data["run_id"])
+        rows.append(tree_row("  ╰─ ", [(" · ".join(footer), "detail")], style_for=style_for))
+        return rows
+
     rows = render_args_rows(entry, skip_keys=_skipped_args(name), style_for=style_for)
     clipped = clip_label(_generic_result_summary(envelope), TOOL_RESULT_DISPLAY_BYTES)
     rows.append(kv_row("  ╰─ ", "result", clipped, value_key="note", style_for=style_for))

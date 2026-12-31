@@ -78,6 +78,11 @@ class SubagentRoles:
                         "minLength": 1,
                         "description": "Self-contained task and the context needed to complete it.",
                     },
+                    "title": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Short label summarizing this subtask.",
+                    },
                     "background": {"type": "boolean", "default": False},
                 },
                 "required": ["role", "task"],
