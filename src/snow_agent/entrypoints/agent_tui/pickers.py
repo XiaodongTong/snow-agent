@@ -24,7 +24,7 @@ from ...core.agent_session_store import FREQUENT_MODEL_LIMIT, ModelFavorites
 from ...core.agent_usage import resolve_context_windows
 from ...core.errors import SnowError
 from .commands import CHAT_COMMANDS, KEY_HELP
-from .inline_card import CARD_CSS, InlineCardScreen, PickerList, PickerOption
+from .inline_card import CARD_CSS, InlineCardScreen, ListCard, PickerList, PickerOption
 from .palette import SNOW_COLORS
 from .presentation import SEPARATOR, heading, model_name, muted
 
@@ -479,7 +479,7 @@ class HistorySearchScreen(InlineCardScreen):
 
     def compose(self) -> ComposeResult:
         status = Static("", id="history-search-status", classes="card-count", markup=False)
-        with Vertical(id="history-search", classes="inline-card"):
+        with ListCard(id="history-search", classes="inline-card"):
             with Horizontal(classes="card-header"):
                 yield Static("Input history", classes="card-title", markup=False)
                 yield status
@@ -556,11 +556,6 @@ class HelpScreen(InlineCardScreen):
     CSS = (
         InlineCardScreen.CSS
         + """
-    #help-scroll {
-        height: auto;
-        max-height: 68vh;
-        scrollbar-size: 0 0;
-    }
     .help-section {
         height: auto;
         margin-bottom: 1;
@@ -582,7 +577,7 @@ class HelpScreen(InlineCardScreen):
     )
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="help-screen", classes="inline-card"):
+        with ListCard(id="help-screen", classes="inline-card"):
             with Horizontal(classes="card-header"):
                 yield Static("Help", classes="card-title", markup=False)
                 yield Static("", id="help-position", classes="card-count", markup=False)

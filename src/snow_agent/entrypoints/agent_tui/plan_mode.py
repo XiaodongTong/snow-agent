@@ -17,7 +17,7 @@ from typing import Any
 from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Input, Static
 
 from ...core.agent_plan import (
@@ -28,15 +28,15 @@ from ...core.agent_plan import (
 )
 from ...core.agent_worktree import ENTER_WORKTREE_TOOL
 from ...core.errors import SnowError
-from .inline_card import InlineCardScreen, PickerList, PickerOption
+from .inline_card import ChoiceScreen, ListCard, PickerList, PickerOption
 from .worktree_commands import WorktreeConfirmScreen, worktree_decision_summary
 
 #: Rows of a question that are not one of the model's options.
 OTHER = "other"
 DONE = "done"
 
-_LIST_HINT = "↑/↓ move · enter select · esc cancel"
-_LIST_HINTS = "↑/↓ move · enter select · ←/→ question · esc cancel"
+_LIST_HINT = "↑/↓ move · enter select · esc cancel · pgup/pgdn details"
+_LIST_HINTS = "↑/↓ move · ←/→ question · pgup/pgdn details · enter select · esc cancel"
 _FIELD_HINT = "enter confirm answer · esc back to the options"
 
 _MODE_NOTES = {
@@ -45,17 +45,15 @@ _MODE_NOTES = {
 }
 
 
-class _ChoiceCard(InlineCardScreen):
-    """Choices under a title, the highlighted one's description below the list
-    and a one-line field that takes the keys while it is open."""
+class _ChoiceCard(ChoiceScreen):
+    """A question or plan decision with an optional free-text field."""
 
     CSS = (
-        InlineCardScreen.CSS
+        ChoiceScreen.CSS
         + """
     #choice-question {
         width: 1fr;
         height: auto;
-        margin: 1 0 0 0;
     }
     #choice-detail {
         width: 1fr;
@@ -65,9 +63,6 @@ class _ChoiceCard(InlineCardScreen):
     }
     #choice-field {
         display: none;
-    }
-    #choice-hint {
-        margin: 0 0 1 0;
     }
     """
     )
@@ -87,13 +82,14 @@ class _ChoiceCard(InlineCardScreen):
         self._field = Input(id="choice-field", classes="card-field", select_on_focus=False)
         self._field.cursor_blink = False
         self._hint = Static("", id="choice-hint", classes="card-hint", markup=False)
-        with Vertical(classes="inline-card"):
+        with ListCard(classes="inline-card"):
             with Horizontal(classes="card-header"):
                 yield self._title_widget
                 yield self._counter
-            yield from self._body()
+            with VerticalScroll(can_focus=False):
+                yield from self._body()
+                yield self._detail
             yield self._options
-            yield self._detail
             yield self._field
             yield self._hint
 
@@ -144,6 +140,7 @@ class _ChoiceCard(InlineCardScreen):
     def _open_field(self, value: str, *, placeholder: str, hint: str) -> None:
         self._field.value = value
         self._field.placeholder = placeholder
+        self._options.display = False
         self._field.display = True
         self._detail.update("")
         self._hint.update(hint)
@@ -152,6 +149,7 @@ class _ChoiceCard(InlineCardScreen):
 
     def _close_field(self) -> bool:
         self._field.display = False
+        self._options.display = True
         self._field.value = ""
         self._options.focus()
         self._refresh_rows()
@@ -205,6 +203,8 @@ class QuestionScreen(_ChoiceCard):
         # The highlight survives a redraw of the same question; another
         # question starts again at its first option.
         same = self._shown == self._index
+        if not same:
+            self.query_one(VerticalScroll).scroll_home(animate=False)
         self._shown = self._index
         self._options.set_rows(rows, selected=self._options.highlighted if same else None)
         if not self._field.has_focus:
@@ -362,7 +362,7 @@ class PlanModeHost:
 
     def __init__(self, app: Any) -> None:
         self._app = app
-        self._card: InlineCardScreen | None = None
+        self._card: ChoiceScreen | None = None
         self._request: InteractionRequest | None = None
 
     def toggle(self) -> None:
@@ -406,7 +406,7 @@ class PlanModeHost:
         self._request = request
         cancel = self._app.cancel_exit_window
         if request.tool == QUESTION_TOOL:
-            card: InlineCardScreen = QuestionScreen(request.questions, cancel)
+            card: ChoiceScreen = QuestionScreen(request.questions, cancel)
         elif request.tool == ENTER_WORKTREE_TOOL:
             card = WorktreeConfirmScreen(getattr(request, "worktree", None) or {}, cancel)
         else:

@@ -623,6 +623,7 @@ class InlineResizeCoordinator:
             app._update_status(width=width)
             app._update_status_model(width=width)
             app._refresh_bg_view(width=width)
+            app._input.resize_menu()
             app._turn_tail.handle_terminal_resize(width)
             for screen in app._screen_stack:
                 if screen.is_attached:
@@ -632,6 +633,9 @@ class InlineResizeCoordinator:
             if box.is_mounted:
                 box._rewrap_and_refresh_virtual_size()
                 box._refresh_height()
+                # Reclaim space from conversation blocks that left the live
+                # region during reflow, using the new composer dimensions.
+                box.resize_menu()
             app._turn_tail.handle_terminal_resize(width)
             if app.screen.is_attached:
                 app.screen._refresh_layout(target_size)
@@ -646,6 +650,7 @@ class InlineResizeCoordinator:
         app._update_status(width=width)
         app._update_status_model(width=width)
         app._refresh_bg_view(width=width)
+        app.call_after_refresh(app._input.resize_menu)
         app.call_after_refresh(app.fit_page)
 
     def display(

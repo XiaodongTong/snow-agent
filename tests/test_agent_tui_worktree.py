@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from textual.containers import VerticalScroll
 from textual.widgets import OptionList, Static, TextArea
 
 from _agent_tui_harness import (
@@ -168,6 +169,15 @@ def test_worktree_confirm_card_renders_literal_markup_and_dirty_warning(tmp_path
                 "Approve and enter worktree",
                 "Reject (stay in current workspace)",
             ]
+            await pilot.resize_terminal(48, 12)
+            await pilot.pause()
+            details = app.screen.query_one(VerticalScroll)
+            await pilot.press("pagedown")
+            assert details.scroll_y > 0 and options.highlighted == 0
+            assert options.region.bottom <= app.screen.query_one("#worktree-hint").region.y
+            assert app.screen.query_one("#worktree-hint").region.bottom <= 12
+            await pilot.press("pageup")
+            assert details.scroll_y == 0
             # Approve first option
             await pilot.press("enter")
             await wait_until(lambda: bool(results_out), pilot)

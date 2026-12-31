@@ -714,6 +714,54 @@ def test_inline_view_switches_screen_reset_and_model_popup(tmp_path: Path) -> No
         cli.close()
         endpoints.stop()
 
+
+def test_inline_model_list_after_help_and_resize(tmp_path: Path) -> None:
+    endpoints = LocalEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _chat_env(config_dir, endpoints)
+    with (config_dir / "models.yaml").open("a", encoding="utf-8") as models:
+        for number in range(2, 27):
+            models.write(f"      - id: item-{number:02d}\n")
+    cli = PtyCli(["agent", "chat"], env=env, cwd=workspace, foreground=True)
+    assert cli._master is not None
+    fd = cli._master
+    vt = _ModeledInlineTerminal(100, 40, lambda payload: os.write(fd, payload))
+    try:
+        cli.wait_for("/workspace")
+        # Mount help after the picker so its shared card styles load last.
+        for command, title in (("/model", _MODEL_PICKER_TITLE), ("/help", "Help")):
+            start = len(cli.raw_output())
+            _submit(cli, command)
+            cli.wait_for(title, after=start)
+            cli.send_and_wait(_ESC, "Message Snow")
+
+        _submit(cli, "/model")
+        cursor = _wait_vt(cli, vt, 0, lambda: "[Favorites]" in vt.viewport_lines()[1])
+        cli.send("\x1b[C")
+        cursor = _wait_vt(cli, vt, cursor, lambda: "1/26 · models" in vt.viewport_lines()[0])
+        rows = vt.viewport_lines()
+        assert "❯ e2e-chat-model" in rows[5]
+        assert [line.strip() for line in rows[6:31]] == [
+            f"item-{number:02d}" for number in range(2, 27)
+        ]
+
+        cli.send("\x1b[A")
+        cursor = _wait_vt(cli, vt, cursor, lambda: "❯ item-26" in vt.viewport_lines()[30])
+        vt.resize(100, 16)
+        _set_pty_winsz(fd, 100, 16)
+        cursor = _wait_vt(cli, vt, cursor, lambda: "❯ item-26" in vt.viewport_lines()[-3])
+        assert _MODEL_PICKER_HINT in vt.viewport_lines()[-1]
+        vt.resize(100, 40)
+        _set_pty_winsz(fd, 100, 40)
+        _wait_vt(cli, vt, cursor, lambda: "❯ item-26" in vt.viewport_lines()[30])
+        assert "e2e-chat-model" in vt.viewport_lines()[5]
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
 def test_inline_model_switch_keeps_one_banner_and_updates_status(tmp_path: Path) -> None:
     """Repeated switches leave the conversation in place and update the model label."""
     endpoints = LocalEndpoints()
@@ -1314,11 +1362,10 @@ def test_tmux_turn_taller_than_the_terminal_lands_once_and_the_chat_goes_on(tmp_
         )
         _tmux_type(f"cd {workspace} && {launch}", pause=0.5)
         _tmux_key("Enter", pause=1.0)
-        _tmux_wait_pane("/workspace")
+        _tmux_wait_pane("❯ Message Snow")
 
         for turn in (1, 2):
-            _tmux_type("a long answer please")
-            _tmux_key("Enter")
+            _tmux_submit("a long answer please")
             last = f"long turn {turn} line 59"
             full = _tmux_wait_pane(
                 last, history=2000, timeout=20,
@@ -2588,9 +2635,8 @@ def test_tmux_resize_keeps_each_transcript_line_once(tmp_path: Path) -> None:
         )
         _tmux_type(f"cd {workspace} && {launch}", pause=0.4)
         _tmux_key("Enter", pause=1.0)
-        _tmux_wait_pane("/workspace", timeout=20)
-        _tmux_type(_TURN_MESSAGE, pause=0.2)
-        _tmux_key("Enter", pause=0.4)
+        _tmux_wait_pane("❯ Message Snow", timeout=20)
+        _tmux_submit(_TURN_MESSAGE)
         _wait_chat_requests(endpoints, 2, timeout=30)
         _tmux_wait_pane("Here is the summary.", history=200, timeout=25)
         _tmux_wait_pane("  │ A  answer.md", history=200, timeout=20)
@@ -2666,11 +2712,10 @@ def test_tmux_resize_all_directions_menus_modals_and_exit(tmp_path: Path) -> Non
         )
         _tmux_type(f"cd {workspace} && {launch}", pause=0.5)
         _tmux_key("Enter", pause=1.0)
-        _tmux_wait_pane("/workspace")
+        _tmux_wait_pane("❯ Message Snow")
 
         # 1) Complete one turn, resize narrower+shorter, then wider+taller.
-        _tmux_type("turn one before resize", pause=0.2)
-        _tmux_key("Enter", pause=0.5)
+        _tmux_submit("turn one before resize")
         _wait_chat_requests(endpoints, 1)
         _tmux_wait_pane("  │ A  answer.md")
 

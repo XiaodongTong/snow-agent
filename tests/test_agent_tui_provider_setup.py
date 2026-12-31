@@ -288,6 +288,10 @@ def test_filter_exposes_catalog_providers_without_a_cap(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await wait_for_stage(app, pilot, "#provider-list")
+            assert app.query_one("#setup-key-hints").region.bottom <= app.size.height
+            await pilot.resize_terminal(80, 48)
+            await pilot.pause()
+            assert app.query_one("#provider-list").region.height > app.size.height // 2
             app.query_one("#provider-filter", Input).value = "p319"
             await wait_until(
                 lambda: "p319" in _option_ids(app.query_one("#provider-list", OptionList)),

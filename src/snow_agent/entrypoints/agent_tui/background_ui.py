@@ -23,12 +23,12 @@ from rich.cells import cell_len
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal
 from textual.css.query import NoMatches
 from textual.widgets import OptionList, Static
 
 from ...core.agent_background import BackgroundCommandInfo, SubagentInfo
-from .inline_card import InlineCardScreen, PickerList, PickerOption
+from .inline_card import InlineCardScreen, ListCard, PickerList, PickerOption
 from .palette import SNOW_COLORS
 from .presentation import SEPARATOR, detail_rows, muted
 from .tool_detail import clip_cells, clip_line_chars, one_line
@@ -208,7 +208,7 @@ def _output_preview_rows(
     return rows
 
 
-def _render_modal_preview(info: BackgroundCommandInfo | None, width: int) -> Text:
+def _render_modal_preview(info: BackgroundCommandInfo | None, width: int, height: int) -> Text:
     """Compact live output preview block rendered inside ``BackgroundProcessScreen``."""
     if info is None:
         return muted("No command selected.")
@@ -237,9 +237,11 @@ def _render_modal_preview(info: BackgroundCommandInfo | None, width: int) -> Tex
         empty = "(no output yet)" if info.status == "running" else "(no output)"
         out.append(empty, style=SNOW_COLORS["note"])
         return out
-    tail = lines[-_PREVIEW_TAIL_LINES:]
+    # Share the space below the controls and command metadata with the list.
+    limit = min(_PREVIEW_TAIL_LINES, max(1, (height - 10) // 2))
+    tail = lines[-limit:]
     skipped = len(lines) - len(tail)
-    if skipped > 0:
+    if skipped > 0 and height >= 16:
         out.append(f"… {skipped} earlier line(s)\n", style=SNOW_COLORS["divider"])
     for idx, (text, style) in enumerate(tail):
         if idx:
@@ -262,8 +264,8 @@ class BackgroundProcessScreen(InlineCardScreen):
     #bg-preview {
         height: auto;
         border-top: solid $border-blurred;
-        padding-top: 1;
-        margin-top: 1;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
         background: transparent;
     }
     #bg-action-note {
@@ -307,7 +309,7 @@ class BackgroundProcessScreen(InlineCardScreen):
 
     def compose(self) -> ComposeResult:
         status = Static("", id="bg-picker-status", classes="card-count", markup=False)
-        with Vertical(id="bg-picker", classes="inline-card"):
+        with ListCard(id="bg-picker", classes="inline-card"):
             with Horizontal(classes="card-header"):
                 yield Static("Background commands", classes="card-title", markup=False)
                 yield status
@@ -390,8 +392,8 @@ class BackgroundProcessScreen(InlineCardScreen):
             return
         cmd_id = self._selected_id()
         info = self._get_one(cmd_id, include_output=True) if cmd_id else None
-        width = max(16, self.size.width - 8)
-        preview.update(_render_modal_preview(info, width))
+        width = preview.size.width or max(16, self.app.size.width - 8)
+        preview.update(_render_modal_preview(info, width, self.app.size.height))
 
     def on_resize(self) -> None:
         self._update_preview()

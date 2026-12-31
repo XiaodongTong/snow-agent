@@ -7,13 +7,17 @@ from typing import Any
 
 from rich.text import Text
 from textual import events
+from textual.binding import Binding
+from textual.containers import Vertical, VerticalScroll
 from textual.css.query import NoMatches
-from textual.geometry import Region, Size
+from textual.geometry import Offset, Region, Size
+from textual.layout import WidgetPlacement
 from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 from .presentation import fitted_row, heading
+
 
 def inline_input_css(selector: str, *, margin: str = "0") -> str:
     """Restrained underline input style shared by inline pickers and setup forms."""
@@ -42,8 +46,10 @@ def inline_input_css(selector: str, *, margin: str = "0") -> str:
 """
 
 
+# Other cards can load these rules after the model picker. Keep the shared
+# selector less specific than the picker's full-viewport height rule.
 CARD_CSS = """
-Screen.inline-modal {
+.inline-modal {
     height: auto;
     align: center top;
     background: ansi_default;
@@ -57,6 +63,10 @@ Screen.inline-modal {
     border: round $border-blurred;
     padding: 0 1;
     background: transparent;
+    scrollbar-size: 0 0;
+}
+ListCard > PickerList, ListCard > VerticalScroll {
+    height: auto;
     scrollbar-size: 0 0;
 }
 .card-header {
@@ -81,6 +91,42 @@ Screen.inline-modal {
 """ + inline_input_css(".card-field", margin="1 0 0 0")
 
 
+class ListCard(Vertical):
+    """Fit scrollable content between the card's other controls."""
+
+    def get_content_height(self, container: Size, viewport: Size, width: int) -> int:
+        # Include terminal height in the arrangement cache key even when a
+        # fixed-height input would make Textual measure at zero height.
+        return self.arrange(Size(width, viewport.height)).total_region.height
+
+    def process_layout(self, placements: list[WidgetPlacement]) -> list[WidgetPlacement]:
+        # Textual has already measured the wrapped hints, fields and margins.
+        # Take any overflow out of the scrolling body and move the footer up.
+        if not placements:
+            return placements
+        last = placements[-1]
+        height = last.region.bottom + last.margin.bottom + self.styles.gutter.height
+        overflow = height - self.app.size.height
+        if overflow <= 0:
+            return placements
+        for index, placement in enumerate(placements):
+            body = placement.widget
+            if not isinstance(body, (PickerList, VerticalScroll)):
+                continue
+            region = placement.region
+            available = min(region.height, max(1, region.height - overflow))
+            if isinstance(body, PickerList):
+                available = body.visible_height(available)
+            placements[index] = placement._replace(region=region._replace(height=available))
+            placements[index + 1:] = WidgetPlacement.translate(
+                placements[index + 1:], Offset(0, available - region.height)
+            )
+            overflow -= region.height - available
+            if overflow <= 0:
+                break
+        return placements
+
+
 class InlineCardScreen(ModalScreen[Any]):
     """Place the card in the inline region without painting a backdrop."""
 
@@ -101,6 +147,22 @@ class InlineCardScreen(ModalScreen[Any]):
 
     def on_mouse_down(self) -> None:
         self._cancel_exit_window()
+
+
+class ChoiceScreen(InlineCardScreen):
+    """Keep decisions accessible while paging through long explanations."""
+
+    BINDINGS = [
+        Binding("pageup", "details(-1)", "Previous page", priority=True),
+        Binding("pagedown", "details(1)", "Next page", priority=True),
+    ]
+
+    def action_details(self, direction: int) -> None:
+        details = self.query_one(VerticalScroll)
+        if direction < 0:
+            details.scroll_page_up(animate=False)
+        else:
+            details.scroll_page_down(animate=False)
 
 
 class MaskedKeyInput(Input):
@@ -256,6 +318,7 @@ class PickerList(OptionList):
 
     def on_resize(self) -> None:
         self._update_rows()
+        self.scroll_to_highlight()
 
     def _row_lines(self, index: int) -> int:
         prompt = self.get_option_at_index(index).prompt
@@ -264,19 +327,18 @@ class PickerList(OptionList):
             plain = str(prompt)
         return max(1, len(plain.splitlines()))
 
+    def visible_height(self, available: int) -> int:
+        """Keep multi-line entries whole when at least one entry fits."""
+        lines = 0
+        for index in range(self.option_count):
+            row = self._row_lines(index)
+            if lines + row > available:
+                return lines or available
+            lines += row
+        return lines
+
     def get_content_height(self, container: Size, viewport: Size, width: int) -> int:
-        # The auto-height card measures its children before layout. Bound that
-        # measurement while OptionList still scrolls the complete virtual list.
-        # Leave room for the filter, title, hints, and frame on short terminals.
-        # Multi-line rows stay whole: the measured height is a multiple of one row.
-        visible = max(1, min(viewport.height // 2, viewport.height - 9))
-        lines = sum(self._row_lines(index) for index in range(self.option_count))
-        if self.option_count and lines % self.option_count == 0:
-            row = lines // self.option_count
-            if row > 1 and visible > row:
-                snapped = visible - (visible % row)
-                visible = snapped or visible
-        return min(lines, visible)
+        return self.visible_height(viewport.height)
 
     def watch_highlighted(self, highlighted: int | None) -> None:
         if self._marked is not None and self._marked < self.option_count:

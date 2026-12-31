@@ -13,7 +13,7 @@ from rich.style import Style
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal
 from textual.widgets import Input, OptionList, Static
 
 from ...core.agent_projects import (
@@ -25,7 +25,7 @@ from ...core.agent_projects import (
 )
 from ...core.agent_runtime import SessionInfo
 from ...core.errors import SnowError
-from .inline_card import InlineCardScreen, PickerList, PickerOption
+from .inline_card import InlineCardScreen, ListCard, PickerList, PickerOption
 from .palette import SNOW_COLORS
 from .presentation import heading, muted
 from .status import SPINNER_FRAMES, STATUS_TICK_SECONDS, fast_branch, workspace_path_label
@@ -179,7 +179,7 @@ class ProjectPickerScreen(InlineCardScreen):
 
     def compose(self) -> ComposeResult:
         count = Static("", id="project-count", classes="card-count", markup=False)
-        with Vertical(id="project-picker", classes="inline-card"):
+        with ListCard(id="project-picker", classes="inline-card"):
             with Horizontal(classes="card-header"):
                 yield Static("Switch project", classes="card-title", markup=False)
                 yield count

@@ -953,6 +953,12 @@ def test_ctrl_r_search_brings_result_and_esc_keeps_draft(tmp_path: Path) -> None
             assert str(options.options[0].prompt).startswith("❯ multi-line draft ↵ with")
             counter = app.screen.query_one("#history-search-status", Static)
             assert str(counter.content) == "1/33 · matches"
+            await pilot.resize_terminal(80, 48)
+            await pilot.pause()
+            assert options.size.height == options.option_count
+            await pilot.resize_terminal(80, 24)
+            await pilot.pause()
+            assert app.size.height // 2 < options.size.height < options.option_count
             await pilot.press("pagedown")
             await wait_until(lambda: options.scroll_y > 0, pilot)
             assert str(counter.content).endswith("/33 · matches")
@@ -1055,12 +1061,22 @@ def test_slash_menu_scrolls_through_all_commands(tmp_path: Path) -> None:
             await pilot.press("/")
             await pilot.pause()
             menu = app.query_one("#command-menu", Static)
-            assert f"1–4 of {len(CHAT_COMMANDS)}" in str(menu.content)
+            visible = menu.size.height - 1
+            assert 4 < visible < len(CHAT_COMMANDS)
+            assert f"1–{visible} of {len(CHAT_COMMANDS)}" in str(menu.content)
             await pilot.press("up")  # wrap to the last candidate
             await pilot.pause()
             assert "› /quit" in str(menu.content)
-            expected = f"{len(CHAT_COMMANDS) - 3}–{len(CHAT_COMMANDS)} of {len(CHAT_COMMANDS)}"
+            total = len(CHAT_COMMANDS)
+            expected = f"{total - visible + 1}–{total} of {total}"
             assert expected in str(menu.content)
+            await pilot.resize_terminal(80, total + 12)
+            await pilot.pause()
+            assert menu.size.height == total and "› /quit" in str(menu.content)
+            await pilot.resize_terminal(80, 12)
+            await pilot.pause()
+            assert menu.size.height < visible and "› /quit" in str(menu.content)
+            assert app.query_one("#context-row").region.bottom <= app.size.height
             await pilot.press("down")
             await pilot.pause()
             assert "› /help" in str(menu.content)

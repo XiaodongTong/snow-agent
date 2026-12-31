@@ -11,13 +11,13 @@ from typing import Any
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import OptionList, Static
 
 from ...core import services
 from ...core.errors import SnowError
 from ...core.model_selection import list_model_label
-from .inline_card import InlineCardScreen, PickerList, PickerOption
+from .inline_card import InlineCardScreen, ListCard, PickerList, PickerOption
 from .presentation import detail_rows, muted
 
 
@@ -79,7 +79,6 @@ class TaskScreen(InlineCardScreen):
     CSS = (
         InlineCardScreen.CSS
         + """
-    #task-scroll { height: auto; max-height: 60vh; scrollbar-size: 0 0; }
     #task-body { height: auto; }
     #task-title { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
     """
@@ -106,7 +105,7 @@ class TaskScreen(InlineCardScreen):
         self._detail: tuple[str, list[Text]] | None = None
 
     def compose(self) -> ComposeResult:
-        with Vertical(classes="inline-card"):
+        with ListCard(classes="inline-card"):
             with Horizontal(classes="card-header"):
                 yield Static("Tasks", id="task-title", classes="card-title", markup=False)
                 counter = Static("", classes="card-count", markup=False)

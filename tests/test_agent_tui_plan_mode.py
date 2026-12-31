@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from textual.containers import VerticalScroll
 from textual.widgets import Input, OptionList, Static, TextArea
 
 from _agent_tui_harness import (
@@ -245,6 +246,29 @@ def test_the_status_badge_keeps_plan_and_drops_auto_first(
 
 
 # ---- the question card ------------------------------------------------------------
+
+
+def test_long_question_scrolls_without_losing_choices_or_input(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    app = make_app(tmp_path, {first.id: FakeTuiSession(first, [])}, first, second)
+    question = {**ARGS["questions"][0], "question": QUESTION_ONE * 12}
+
+    async def scenario() -> None:
+        async with app.run_test(size=(48, 12)) as pilot:
+            app.push_screen(QuestionScreen([question], app.cancel_exit_window))
+            await pilot.pause()
+            details = app.screen.query_one(VerticalScroll)
+            options = app.screen.query_one(OptionList)
+            await pilot.press("pagedown")
+            assert details.scroll_y > 0 and options.highlighted == 0
+            assert options.region.bottom < app.size.height
+            await pilot.press("up", "enter")
+            field = app.screen.query_one("#choice-field", Input)
+            assert field.has_focus and field.region.bottom < app.size.height
+            await pilot.press("escape")
+            assert options.has_focus and options.region.bottom < app.size.height
+
+    asyncio.run(scenario())
 
 
 def test_question_card_walks_questions_and_takes_its_own_text(tmp_path: Path) -> None:

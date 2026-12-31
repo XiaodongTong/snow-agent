@@ -206,6 +206,31 @@ async def _open(app, pilot):
     return app.screen.query_one(PickerList)
 
 
+def test_project_list_uses_available_space_for_whole_entries(home, monkeypatch):
+    from snow_agent.entrypoints.agent_tui import project_picker
+
+    app = _app(home, home)
+    projects = [home / f"repo-{index}" for index in range(24)]
+    monkeypatch.setattr(project_picker, "load_projects", lambda *a, **kw: (projects, True))
+    monkeypatch.setattr(project_picker, "read_repo_statuses", lambda *_: {})
+
+    async def scenario():
+        async with app.run_test(size=(90, 48)) as pilot:
+            picker = await _open(app, pilot)
+            await wait_until(lambda: picker.option_count >= len(projects), pilot)
+            await pilot.pause()
+            assert picker.size.height > 24 and picker.size.height % 3 == 0
+            await pilot.press("up")
+            await pilot.resize_terminal(90, 17)
+            await pilot.pause()
+            assert picker.size.height % 3 == 0
+            assert picker.highlighted == picker.option_count - 1
+            assert picker.scroll_y + picker.size.height == picker.virtual_size.height
+            assert app.screen.query_one("#project-status").region.bottom < app.size.height
+
+    asyncio.run(scenario())
+
+
 def test_loading_empty_refresh_and_cancel(home, monkeypatch):
     workspace = home / "notes"
     workspace.mkdir()

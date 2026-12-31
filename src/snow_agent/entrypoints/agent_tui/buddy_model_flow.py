@@ -15,12 +15,12 @@ from typing import Any
 from rich.cells import cell_len
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal
 from textual.widgets import Static
 
 from ...core.agent_buddies import BuddyConfig, buddy_by_name, buddy_thinking, set_buddy_model
 from ...core.errors import SnowError
-from .inline_card import InlineCardScreen, PickerList, PickerOption
+from .inline_card import InlineCardScreen, ListCard, PickerList, PickerOption
 from .presentation import SEPARATOR, intensity_label, model_name
 
 
@@ -56,7 +56,7 @@ class BuddyPickerScreen(InlineCardScreen):
 
     def compose(self) -> ComposeResult:
         status = Static("", id="buddy-picker-status", classes="card-count", markup=False)
-        with Vertical(id="buddy-picker", classes="inline-card"):
+        with ListCard(id="buddy-picker", classes="inline-card"):
             with Horizontal(classes="card-header"):
                 yield Static("Buddy model", classes="card-title", markup=False)
                 yield status

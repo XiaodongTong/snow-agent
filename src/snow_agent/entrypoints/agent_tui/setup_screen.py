@@ -42,7 +42,12 @@ def _setup_flow_css(host: str) -> str:
         overflow-y: auto;
     }}
     #setup-body {{
-        height: auto;
+        height: 1fr;
+        overflow-y: auto;
+    }}
+    #setup-body PickerList, #search-body PickerList, #decision-body PickerList {{
+        height: 1fr;
+        min-height: 1;
     }}
     .wizard-title {{
         color: $text-muted;
@@ -154,10 +159,6 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | DecisionOut
         height: 1fr;
         overflow-y: auto;
         scrollbar-size: 0 0;
-    }
-    ProviderSetupScreen #setup-body PickerList {
-        height: 1fr;
-        min-height: 1;
     }
     #search-key-status, #decision-status {
         color: $error;

@@ -455,6 +455,17 @@ def test_bg_modal_rows_keep_status_and_elapsed_readable_at_narrow_widths() -> No
             assert "2:10" in first_row
             assert cell_len(first_row) <= picker.scrollable_content_region.width
 
+            source.items[0] = replace(running, stdout="log line\n" * 20 + "latest")
+            host.screen._refresh_live()
+            await pilot.resize_terminal(44, 12)
+            await pilot.pause()
+            preview = host.screen.query_one("#bg-preview", Static)
+            hint = host.screen.query_one(".card-hint")
+            assert "latest" in str(preview.content)
+            assert picker.size.height > 0
+            assert picker.region.bottom <= preview.region.y
+            assert preview.region.bottom <= hint.region.y < hint.region.bottom <= 12
+
     asyncio.run(scenario())
 
 

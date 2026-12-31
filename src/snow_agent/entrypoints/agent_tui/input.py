@@ -22,7 +22,7 @@ from .palette import SNOW_COLORS
 #: Input height range in display rows: compact when empty, capped growth.
 _INPUT_MIN_HEIGHT = 1
 _INPUT_MAX_HEIGHT = 8
-_MENU_ROWS = 5
+_MENU_MIN_ROWS = 5
 #: Widest command column the slash menu pads to. A longer entry (a long
 #: skill name) is printed unpadded instead of squeezing every description.
 _MENU_COMMAND_WIDTH = 24
@@ -454,11 +454,30 @@ class ChatInput(ImageTextArea):
             self._menu_index = 0
         self._render_menu()
 
+    def resize_menu(self) -> None:
+        if not self.menu_open:
+            return
+        if self._menu.region.height != min(len(self._matches), self._menu_rows()):
+            self._render_menu()
+
+    def _menu_rows(self) -> int:
+        # Use spare terminal rows without pushing the conversation into
+        # scrollback just to show more completions.
+        remaining = self.app.size.height
+        conversation = 0
+        for widget in self.screen.displayed_children:
+            if widget.id == "turn-tail":
+                conversation = widget.region.height
+            elif widget is not self._menu:
+                remaining -= widget.region.height
+        return max(1, min(remaining, max(_MENU_MIN_ROWS, remaining - conversation)))
+
     def _render_menu(self) -> None:
         menu = self._menu
         count = len(self._matches)
-        clipped = count > _MENU_ROWS
-        visible = _MENU_ROWS - 1 if clipped else count
+        rows = self._menu_rows()
+        clipped = count > rows and rows > 1
+        visible = min(count, rows - int(clipped))
         start = min(self._menu_start, self._menu_index, count - visible)
         start = max(start, self._menu_index - visible + 1)
         self._menu_start = start

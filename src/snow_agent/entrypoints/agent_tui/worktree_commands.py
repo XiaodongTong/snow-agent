@@ -11,7 +11,7 @@ from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Static
 
 from ...core.agent_plan import InteractionRequest
@@ -25,7 +25,7 @@ from ...core.agent_worktree import (
     list_worktrees,
 )
 from ...core.errors import SnowError
-from .inline_card import InlineCardScreen, PickerList, PickerOption
+from .inline_card import ChoiceScreen, ListCard, PickerList, PickerOption
 from .palette import SNOW_COLORS
 from .presentation import detail_rows, muted
 
@@ -243,14 +243,14 @@ def handle_worktree_command(app: Any, argument: str) -> None:
         app._writer.post_line(_error_text(err, f"/worktree {sub}"), "error")
 
 
-class WorktreeConfirmScreen(InlineCardScreen):
+class WorktreeConfirmScreen(ChoiceScreen):
     """Render model input literally and require an explicit entry decision."""
 
     APPROVE = "approve"
     REJECT = "reject"
 
     CSS = (
-        InlineCardScreen.CSS
+        ChoiceScreen.CSS
         + """
     #worktree-body, #worktree-warning, #worktree-detail {
         width: 1fr;
@@ -258,10 +258,8 @@ class WorktreeConfirmScreen(InlineCardScreen):
         margin: 1 0 0 0;
     }
     #worktree-warning { color: $warning; }
+    #worktree-body { margin: 0; }
     #worktree-detail { color: $text-muted; }
-    #worktree-hint {
-        margin: 0 0 1 0;
-    }
     """
     )
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
@@ -320,21 +318,22 @@ class WorktreeConfirmScreen(InlineCardScreen):
         counter = Static("", classes="card-count", markup=False)
         self._options = PickerList(id="worktree-options", counter=counter, noun="options")
         self._detail = Static("", id="worktree-detail", markup=False)
-        with Vertical(classes="inline-card"):
+        with ListCard(classes="inline-card"):
             with Horizontal(classes="card-header"):
                 yield Static(self._title_text(), classes="card-title", markup=False)
                 yield counter
-            yield Static(self._body_text(), id="worktree-body", markup=False)
-            if self._dirty_origin:
-                yield Static(
-                    "Note: uncommitted changes in the origin workspace will stay in origin"
-                    " and will NOT be carried into this worktree.",
-                    id="worktree-warning", markup=False,
-                )
+            with VerticalScroll(can_focus=False):
+                yield Static(self._body_text(), id="worktree-body", markup=False)
+                if self._dirty_origin:
+                    yield Static(
+                        "Note: uncommitted changes in the origin workspace will stay in origin"
+                        " and will NOT be carried into this worktree.",
+                        id="worktree-warning", markup=False,
+                    )
+                yield self._detail
             yield self._options
-            yield self._detail
             yield Static(
-                "↑/↓ move · enter select · esc cancel",
+                "↑/↓ move · pgup/pgdn details · enter select · esc cancel",
                 id="worktree-hint", classes="card-hint", markup=False,
             )
 
