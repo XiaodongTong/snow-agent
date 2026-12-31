@@ -48,8 +48,13 @@ from .tool_detail import (
 #: Minimum wall-clock duration (ms) before a normal tool row prints its timing.
 DURATION_DISPLAY_MIN_MS = 100
 
-# The live activity group replaces this single cell on each animation frame.
+# The live page (activity group or standalone row) replaces this single cell
+# on each animation frame.
 TOOL_RUNNING_MARK = "◌"
+
+# A finished call whose result is not a plain success (non-zero exit or a
+# failure envelope). Filled: a hollow circle reads as a call still waiting.
+TOOL_NEGATIVE_MARK = "●"
 
 
 def format_duration(duration_ms: int | None, *, always: bool = False) -> str | None:
@@ -459,9 +464,9 @@ def render_tool_finished(
 
     A tool row states how the call ended and never carries error emphasis:
     that belongs to the turn failing, not to a result the model asked for
-    and handled. A non-zero exit or a failure envelope is a neutral
-    ``○``; only a call that was cut short (timed out, stopped) is pointed
-    out, in the same terms as a cancelled one.
+    and handled. A non-zero exit or a failure envelope is a neutral filled
+    ``●`` (:data:`TOOL_NEGATIVE_MARK`); only a call that was cut short (timed
+    out, stopped) is pointed out, in the same terms as a cancelled one.
     """
     name = str(entry.get("name", ""))
     envelope = entry.get("envelope")
@@ -503,7 +508,7 @@ def render_tool_finished(
     elif interrupted:
         icon, icon_key = "⊘ ", "warning"
     elif negative:
-        icon, icon_key = "○ ", "tool"
+        icon, icon_key = f"{TOOL_NEGATIVE_MARK} ", "tool"
     else:
         icon, icon_key = "✓ ", "tool_ok"
     parts: list[tuple[str, str | Style | None]] = [
@@ -588,7 +593,7 @@ def render_background_completed(
         icon, icon_key = "⊘ ", "warning"
         status_spans = [("timed out", "warning")]
     elif non_zero:
-        icon, icon_key = "○ ", "tool"
+        icon, icon_key = f"{TOOL_NEGATIVE_MARK} ", "tool"
         status_spans = [(f"exit {notification.exit_code}", "detail")]
     else:
         icon, icon_key = "✓ ", "tool_ok"
@@ -1047,6 +1052,7 @@ __all__ = [
     "DURATION_DISPLAY_MIN_MS",
     "MAX_VISIBLE_FILES",
     "TOOL_DETAIL_DISPLAY_BYTES",
+    "TOOL_NEGATIVE_MARK",
     "TOOL_RESULT_DISPLAY_BYTES",
     "clip_utf8",
     "format_duration",

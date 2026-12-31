@@ -578,7 +578,7 @@ def test_tool_rows_ok_failed_and_detail_toggle() -> None:
         ToolCallStarted(name="Read", call_id="c2"),
         ToolCallFinished(name="Read", call_id="c2", ok=False, error_code="invalid_pattern"),
     )
-    assert rec.lines == ["✓ Glob · ok", "○ Read · invalid_pattern"]
+    assert rec.lines == ["✓ Glob · ok", "● Read · invalid_pattern"]
     assert len(rec.chunks) == 2
     rec.chunks.clear()
     writer.tool_detail = True
@@ -628,7 +628,7 @@ def test_tool_detail_summarizes_bash_and_write_results() -> None:
     )
     # a non-zero exit is an outcome like any other; a time limit cut the
     # command short and is pointed out like a cancelled call
-    assert rec.lines[0] == "○ Bash true · exit 3 · truncated"
+    assert rec.lines[0] == "● Bash true · exit 3 · truncated"
     assert "  ├─ note: Output exceeded the 60KiB budget." in rec.lines
     assert "  ╰─ exit 3 · truncated" in rec.lines
     rec.chunks.clear()
@@ -1103,8 +1103,8 @@ def test_tool_outcomes_stay_out_of_the_error_color_and_turn_errors_keep_it() -> 
     )
     tool_text = rec.text
     plain = strip_sgr(tool_text)
-    assert "○ Bash mvn -v · exit 127" in plain
-    assert "○ Read missing.py · not_found" in plain
+    assert "● Bash mvn -v · exit 127" in plain
+    assert "● Read missing.py · not_found" in plain
     assert "error[not_found]: Path 'missing.py' does not exist." in plain
     assert "⊘ Bash sleep 1000 · timed out" in plain
     assert "✗" not in plain and "failed" not in plain
@@ -1620,11 +1620,11 @@ def test_tool_compact_semantics_for_all_tool_categories() -> None:
     assert "✓ Read src/a.py:10-12 · 3 lines · truncated" in lines
     assert "✓ Edit src/a.py · +2 -1" in lines
     assert "✓ Bash pytest -q · exit 0 · 1.4s" in lines
-    assert "○ Bash pytest -q tests/bad.py · exit 1 · 2.1s" in lines
+    assert "● Bash pytest -q tests/bad.py · exit 1 · 2.1s" in lines
     assert "  ╰─ FAILED tests/bad.py::test_x - AssertionError: 1 != 2" in lines
     assert '✓ WebSearch "python difflib" · 1 result (tavily, failover) · 650ms' in lines
     assert "✓ WebFetch https://example.com/guide · Guide · 11 B · 820ms" in lines
-    assert "○ Read missing.py · not_found" in lines
+    assert "● Read missing.py · not_found" in lines
     assert "  ╰─ Path 'missing.py' does not exist." in lines
 
 
@@ -1783,7 +1783,7 @@ def test_bash_expanded_folded_stdout_stderr_and_final_only_failure_visibility() 
     raw = rec.text
     assert not _has_bg_sgr(raw)
     plain = strip_sgr(raw)
-    assert "○ Bash run-tests · exit 1 · 1.3s" in plain
+    assert "● Bash run-tests · exit 1 · 1.3s" in plain
     assert "├─ stdout (30 lines):" in plain
     assert "out-01" in plain and "out-30" in plain
     assert "… 14 lines omitted …" in plain
@@ -1793,7 +1793,7 @@ def test_bash_expanded_folded_stdout_stderr_and_final_only_failure_visibility() 
     assert "224;108;117" in err_line
     # a non-zero exit is a result: the command, its status and footer stay
     # out of the error color, which stderr keeps only as a stream label
-    for marker in ("○ Bash run-tests", "╰─ exit 1"):
+    for marker in ("● Bash run-tests", "╰─ exit 1"):
         line = next(line for line in raw.splitlines() if marker in strip_sgr(line))
         assert "224;108;117" not in line, marker
 

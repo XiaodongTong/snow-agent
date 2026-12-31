@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.text import Text
 from textual.widgets import Static, TextArea
 
 from _agent_tui_harness import (
@@ -29,6 +30,7 @@ from _agent_tui_harness import (
     type_text,
     wait_until,
 )
+from snow_agent.core.agent_goal import CheckOutcome, ReviewVerdict
 from snow_agent.core.agent_loop import (
     TextDelta,
     ThinkingDelta,
@@ -1067,14 +1069,14 @@ def test_failed_turn_prints_error_block_with_next_steps_and_files(tmp_path: Path
             await pilot.pause()
             await _submit(app, pilot, "task")
             lines = transcript_lines(app)
-            assert "○ Glob · invalid_params" in lines
+            assert "● Glob · invalid_params" in lines
             error_index = next(
                 i
                 for i, line in enumerate(lines)
                 if line.startswith("error[model_auth_failed]: The endpoint rejected")
             )
             assert lines[error_index + 1] == "  next: Check the key file."
-            assert lines.index("○ Glob · invalid_params") < error_index
+            assert lines.index("● Glob · invalid_params") < error_index
             assert lines.index("Changed 1 file") > error_index
             assert lines[lines.index("Changed 1 file") + 1] == "  │ M  a.md"
 
@@ -1692,7 +1694,83 @@ def test_live_page_group_keeps_running_between_tool_batches(tmp_path: Path) -> N
     asyncio.run(scenario())
 
 
-def test_live_page_cancelled_tool_converges_without_duplicate(tmp_path: Path) -> None:
+def test_live_page_goal_rows_spin_until_they_settle(tmp_path: Path) -> None:
+    """A Goal check or review row is a running call like any other: its mark turns
+    on the page for as long as the command runs, with the page clock running for
+    it alone, and the settled row takes a fixed icon. A non-zero exit closes with
+    the filled mark, never the hollow circle that reads as a call still waiting."""
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+    clock = _FakeClock()
+    check = "check [1/2] pytest -q"
+
+    def shown() -> str:
+        return "\n".join(page_blocks(app))
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            app._writer.begin_turn("goal")
+            page = app._turn_tail
+
+            # No group and no thinking row: the check row keeps the clock alone.
+            clock.now = 1000.0
+            app._writer.goal_check_started(1, 1, 2, "pytest -q")
+            await pilot.pause()
+            assert page._timer is not None
+            row = page._blocks[-1]
+            row.clock, row.running_since = clock, 1000.0
+            page._tick()
+            await pilot.pause()
+            assert f"\n⠋ {check} …" in shown()
+            clock.now = 1000.12
+            page._tick()
+            await pilot.pause()
+            assert f"\n⠙ {check} …" in shown()
+            # Leaving the page while running keeps the frame it showed.
+            committed = Text.from_ansi(row.commit(100)).plain
+            assert committed.splitlines()[-1].startswith("⠙ ") and "◌" not in committed
+
+            # The result settles the row in place and lets the clock go.
+            app._writer.goal_check_result(
+                1,
+                2,
+                CheckOutcome(
+                    command="pytest -q",
+                    exit_code=1,
+                    timed_out=False,
+                    passed=False,
+                    duration_ms=1200,
+                    stdout_excerpt="",
+                    stderr_excerpt="boom\n",
+                    truncated=False,
+                ),
+            )
+            await pilot.pause()
+            assert page._timer is None
+            assert f"\n✗ {check} · exit 1 · 1.2s" in shown()
+            assert not any(f"\n{frame} " in shown() for frame in SPINNER_FRAMES)
+
+            # The reviewer row spins the same way until its verdict lands.
+            app._writer.goal_review_started(1, "reviewer")
+            await pilot.pause()
+            assert page._timer is not None
+            row = page._blocks[-1]
+            row.clock, row.running_since = clock, 1000.0
+            clock.now = 1000.24
+            page._tick()
+            await pilot.pause()
+            assert "\n⠹ review verifying workspace …" in shown()
+            app._writer.goal_review_verdict(
+                1, ReviewVerdict(verdict="continue", summary="keep going")
+            )
+            await pilot.pause()
+            assert page._timer is None
+            assert "\n● review [continue] · keep going" in shown()
+
+    asyncio.run(scenario())
     """Interrupting a running tool replaces its in-progress row in place with cancelled."""
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(

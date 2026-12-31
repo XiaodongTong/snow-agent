@@ -442,7 +442,7 @@ def test_failed_subagent_renders_duration_and_keeps_single_task_total_time(
                 timeout=5.0,
             )
             assert "Total time:" not in transcript(app)
-            assert "○ Subagent [sub-1] general · 失败分支 · failed · " in transcript(app)
+            assert "● Subagent [sub-1] general · 失败分支 · failed · " in transcript(app)
 
             release_ok.set()
             await wait_until(

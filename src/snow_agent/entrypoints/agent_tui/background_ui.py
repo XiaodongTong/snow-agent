@@ -17,6 +17,7 @@ native to snow-agent's inline TUI:
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from time import monotonic
 from typing import Any
 
 from rich.cells import cell_len
@@ -31,8 +32,9 @@ from ...core.agent_background import BackgroundCommandInfo, SubagentInfo
 from .inline_card import InlineCardScreen, ListCard, PickerList, PickerOption
 from .palette import SNOW_COLORS
 from .presentation import SEPARATOR, detail_rows, muted
+from .status import SPINNER_FRAMES, STATUS_TICK_SECONDS
 from .tool_detail import clip_cells, clip_line_chars, one_line
-from .tool_render import format_duration
+from .tool_render import TOOL_NEGATIVE_MARK, format_duration
 
 #: Refresh cadence (seconds) for live output & elapsed time inside ``/bg``.
 _PREVIEW_TICK_SECONDS = 0.5
@@ -44,15 +46,15 @@ _SHOW_OUTPUT_LINES = 40
 _STRIP_MAX_ROWS = 2
 
 
-def _status_badge(info: BackgroundCommandInfo) -> tuple[str, str, str]:
+def _status_badge(info: BackgroundCommandInfo, *, frame: str | None = None) -> tuple[str, str, str]:
     """Return ``(icon, label, color_key)`` for one background command.
 
     Stated like the transcript row of the same command: a non-zero exit is a
     result the model handled, and only a command the time limit cut short is
-    pointed out.
+    pointed out. A running command shows ``frame`` when the caller animates.
     """
     if info.status == "running":
-        return "⟳", "running", "warning"
+        return frame or "⟳", "running", "warning"
     if info.status == "timed_out":
         return "⊘", "timed out", "warning"
     if info.status == "stopped":
@@ -60,7 +62,7 @@ def _status_badge(info: BackgroundCommandInfo) -> tuple[str, str, str]:
     if info.status == "cancelled":
         return "⊘", "cancelled", "warning"
     if isinstance(info.exit_code, int) and info.exit_code != 0:
-        return "○", f"exit {info.exit_code}", "tool"
+        return TOOL_NEGATIVE_MARK, f"exit {info.exit_code}", "tool"
     return "✓", "exit 0", "success"
 
 
@@ -208,11 +210,19 @@ def _output_preview_rows(
     return rows
 
 
-def _render_modal_preview(info: BackgroundCommandInfo | None, width: int, height: int) -> Text:
+def _lead_with(text: Text, frame: str) -> None:
+    """Replace the status icon a ``/bg`` row starts with, keeping its styles."""
+    if text.plain:
+        text.plain = frame + text.plain[1:]
+
+
+def _render_modal_preview(
+    info: BackgroundCommandInfo | None, width: int, height: int, *, frame: str | None = None
+) -> Text:
     """Compact live output preview block rendered inside ``BackgroundProcessScreen``."""
     if info is None:
         return muted("No command selected.")
-    icon, label, color_key = _status_badge(info)
+    icon, label, color_key = _status_badge(info, frame=frame)
     elapsed = (
         _elapsed_clock(info.elapsed_ms())
         if info.status == "running"
@@ -291,7 +301,13 @@ class BackgroundProcessScreen(InlineCardScreen):
         self._source = source
         self._command_ids: list[str] = []
         self._timer: Any = None
+        self._spin_timer: Any = None
         self._stopping_ids: set[str] = set()
+        #: Options of the commands still running; the preview shows one of them.
+        self._running_rows: list[int] = []
+        self._preview_text: Text | None = None
+        self._preview_running = False
+        self._clock: Callable[[], float] = monotonic
 
     def _list_all(self, *, include_output: bool = False) -> tuple[BackgroundCommandInfo, ...]:
         fn = getattr(self._source, "all_background_commands", None) or self._source.all_commands
@@ -325,12 +341,45 @@ class BackgroundProcessScreen(InlineCardScreen):
     def on_mount(self) -> None:
         self._populate()
         self._timer = self.set_interval(_PREVIEW_TICK_SECONDS, self._refresh_live)
+        self._spin_timer = self.set_interval(STATUS_TICK_SECONDS, self._spin)
         self.call_after_refresh(self.query_one("#bg-picker-options", PickerList).focus)
 
     def on_unmount(self) -> None:
-        if self._timer is not None:
-            self._timer.stop()
-            self._timer = None
+        for timer in (self._timer, self._spin_timer):
+            if timer is not None:
+                timer.stop()
+        self._timer = None
+        self._spin_timer = None
+
+    def _spinner_frame(self) -> str:
+        elapsed = self._clock()
+        return SPINNER_FRAMES[int(elapsed / STATUS_TICK_SECONDS) % len(SPINNER_FRAMES)]
+
+    def _spin(self) -> None:
+        """Turn the icon of every running row and of the preview header.
+
+        Only the first cell changes: the list is not rebuilt and the output
+        preview keeps its own slower refresh.
+        """
+        if not self._running_rows and not self._preview_running:
+            return
+        frame = self._spinner_frame()
+        try:
+            picker = self.query_one("#bg-picker-options", PickerList)
+            preview = self.query_one("#bg-preview", Static)
+        except NoMatches:
+            return
+        width = picker.scrollable_content_region.width or 80
+        for index in self._running_rows:
+            option = picker.get_option_at_index(index)
+            if isinstance(option, PickerOption):
+                _lead_with(option.label, frame)
+                picker.replace_option_prompt_at_index(
+                    index, option.row(width, highlighted=index == picker.highlighted)
+                )
+        if self._preview_running and self._preview_text is not None:
+            _lead_with(self._preview_text, frame)
+            preview.update(self._preview_text)
 
     def _selected_id(self) -> str | None:
         try:
@@ -345,9 +394,13 @@ class BackgroundProcessScreen(InlineCardScreen):
     def _populate(self, *, keep_id: str | None = None) -> None:
         picker = self.query_one("#bg-picker-options", PickerList)
         commands = self._list_all(include_output=False)
+        frame = self._spinner_frame()
         rows: list[tuple[BackgroundCommandInfo, str, str, str, str]] = []
-        for info in commands:
-            icon, label, color_key = _status_badge(info)
+        self._running_rows = []
+        for index, info in enumerate(commands):
+            icon, label, color_key = _status_badge(info, frame=frame)
+            if info.status == "running":
+                self._running_rows.append(index)
             if info.command_id in self._stopping_ids and info.status == "running":
                 label = "stopping…"
             elapsed = (
@@ -393,7 +446,14 @@ class BackgroundProcessScreen(InlineCardScreen):
         cmd_id = self._selected_id()
         info = self._get_one(cmd_id, include_output=True) if cmd_id else None
         width = preview.size.width or max(16, self.app.size.width - 8)
-        preview.update(_render_modal_preview(info, width, self.app.size.height))
+        self._preview_running = info is not None and info.status == "running"
+        self._preview_text = _render_modal_preview(
+            info,
+            width,
+            self.app.size.height,
+            frame=self._spinner_frame() if self._preview_running else None,
+        )
+        preview.update(self._preview_text)
 
     def on_resize(self) -> None:
         self._update_preview()

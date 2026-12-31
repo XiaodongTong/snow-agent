@@ -54,7 +54,7 @@ from snow_agent.entrypoints.agent_tui.background_ui import (
     format_bg_strip,
 )
 from snow_agent.entrypoints.agent_tui.chat_app import AgentTuiApp
-from snow_agent.entrypoints.agent_tui.status import activity_status
+from snow_agent.entrypoints.agent_tui.status import STATUS_TICK_SECONDS, activity_status
 from snow_agent.entrypoints.agent_tui.transcript import TranscriptWriter
 
 
@@ -227,7 +227,7 @@ def test_transcript_background_honors_tool_detail_and_final_only() -> None:
         seq=2,
     )
     writer_detail.show_background_completed(notif_fail)
-    assert any("○ Bash [bg-2] make build · exit 2 · 45.2s" in ln for ln in rec_detail.lines)
+    assert any("● Bash [bg-2] make build · exit 2 · 45.2s" in ln for ln in rec_detail.lines)
     assert any("id: bg-2 (pid 5555)" in ln for ln in rec_detail.lines)
     assert any("error: missing symbol" in ln for ln in rec_detail.lines)
 
@@ -333,9 +333,13 @@ def test_bg_badge_states_a_non_zero_exit_like_the_transcript_does() -> None:
             duration_ms=1000,
         )
 
-    assert _status_badge(info("finished", 2)) == ("○", "exit 2", "tool")
+    assert _status_badge(info("finished", 2)) == ("●", "exit 2", "tool")
     assert _status_badge(info("finished", 0)) == ("✓", "exit 0", "success")
     assert _status_badge(info("timed_out", -15)) == ("⊘", "timed out", "warning")
+    # A running command shows the caller's spinner frame; the static icon only
+    # where nothing animates (the ``/bg list`` snapshot).
+    assert _status_badge(info("running", None)) == ("⟳", "running", "warning")
+    assert _status_badge(info("running", None), frame="⠙") == ("⠙", "running", "warning")
 
 
 def test_bg_modal_rows_keep_status_and_elapsed_readable_at_narrow_widths() -> None:
@@ -437,6 +441,31 @@ def test_bg_modal_rows_keep_status_and_elapsed_readable_at_narrow_widths() -> No
                 pilot,
             )
             await check_rows(host, pilot)
+
+            # The running row and the preview header turn with the spinner;
+            # the rows of finished commands keep their fixed icons.
+            screen = host.screen
+            screen._clock = lambda: 0.0
+            screen._refresh_live()
+            await pilot.pause()
+            picker = screen.query_one(OptionList)
+            preview = screen.query_one("#bg-preview", Static)
+
+            def shown(renderable: Any) -> str:
+                return renderable.plain if isinstance(renderable, Text) else str(renderable)
+
+            # The highlighted row carries its ``❯`` marker ahead of the icon.
+            assert "⠋ bg-1" in shown(picker.get_option_at_index(0).prompt)
+            assert shown(preview.content).startswith("⠋ bg-1")
+            screen._clock = lambda: STATUS_TICK_SECONDS
+            screen._spin()
+            await pilot.pause()
+            assert "⠙ bg-1" in shown(picker.get_option_at_index(0).prompt)
+            assert shown(preview.content).startswith("⠙ bg-1")
+            assert "✓ bg-2" in shown(picker.get_option_at_index(1).prompt)
+            assert "● bg-6" in shown(picker.get_option_at_index(5).prompt)
+            assert "running" in shown(picker.get_option_at_index(0).prompt)
+
             for width in (60, 44, 80):
                 await pilot.resize_terminal(width, 24)
                 await pilot.pause()

@@ -26,6 +26,7 @@ its rows.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from io import StringIO
@@ -36,9 +37,10 @@ from rich.text import Text
 from textual.widget import Widget
 from textual.widgets import Static
 
-from .activity_group import ActivityGroup
+from .activity_group import _SPINNER_FRAMES, _SPINNER_TICK_SECONDS, ActivityGroup
 from .markdown_render import page_width, wrap_styled_cells
 from .thinking_row import ThinkingRow
+from .tool_render import TOOL_RUNNING_MARK
 
 _TICK_SECONDS = 0.04
 
@@ -79,7 +81,12 @@ def _rows_text(rows: list[Text], width: int) -> str:
 
 
 class _Text:
-    """A transcript chunk, or a tool row in its two shapes, as styled rows."""
+    """A transcript chunk, or a tool row in its two shapes, as styled rows.
+
+    A row started with a ``call_id`` is a call still running (a Goal check or
+    review): on the page its running mark turns with the page spinner until
+    the call settles the row.
+    """
 
     thinking = False
 
@@ -90,6 +97,8 @@ class _Text:
         self.call_id = call_id
         self.expanded = False
         self.waiting = _rich_rows(waiting) if waiting is not None else None
+        self.clock: Callable[[], float] = time.monotonic
+        self.running_since = self.clock() if call_id else 0.0
         self._omitted = False
         self._full_shapes: tuple[str, str] = ("", "")
         self._full_opened_rows: list[Text] = []
@@ -117,6 +126,36 @@ class _Text:
     def expandable(self) -> bool:
         return self._full_shapes[0] != self._full_shapes[1]
 
+    def _running_head(self) -> int | None:
+        """Index of the row carrying the running mark; ``None`` when the row is
+        not a running call (settled, or its mark already left the page)."""
+        if not self.call_id:
+            return None
+        rows = self.waiting if self.waiting is not None else self._rich_rows[int(self.expanded)]
+        for index, row in enumerate(rows):
+            if not row.plain:
+                continue  # the leading blank separator of the block
+            return index if row.plain.startswith(TOOL_RUNNING_MARK) else None
+        return None
+
+    @property
+    def spinning(self) -> bool:
+        """Whether the shape shown is a running call still on its running mark."""
+        return self._running_head() is not None
+
+    def _shown_rows(self) -> list[Text]:
+        """The rows of the shown shape, the running mark replaced by its frame."""
+        rows = self.waiting if self.waiting is not None else self._rich_rows[int(self.expanded)]
+        head_at = self._running_head()
+        if head_at is None:
+            return rows
+        # Keep the cached ANSI styles and never replace marks in arguments or output.
+        head = rows[head_at].copy()
+        elapsed = max(0.0, self.clock() - self.running_since)
+        frame = _SPINNER_FRAMES[int(elapsed / _SPINNER_TICK_SECONDS) % len(_SPINNER_FRAMES)]
+        head.plain = frame + head.plain[1:]
+        return [*rows[:head_at], head, *rows[head_at + 1 :]]
+
     def rich_lines(self, width: int) -> list[Text]:
         """Styled rows the block takes on the page, folded when narrower.
 
@@ -125,7 +164,7 @@ class _Text:
         like the live renderer: otherwise the glyph in that cell is cropped
         from every full row.
         """
-        rows = self.waiting if self.waiting is not None else self._rich_rows[int(self.expanded)]
+        rows = self._shown_rows()
         folded = [row for line in rows for row in wrap_styled_cells(line, page_width(width))]
         self._folded_at = width if len(folded) > len(rows) else None
         return folded
@@ -141,6 +180,9 @@ class _Text:
         folded keeps that fold in the scrollback and in the saved transcript,
         so a line never breaks in one place live and in another afterwards.
         """
+        if self.spinning:
+            # A row still running leaves the page with the frame it showed.
+            return _rows_text(self.rich_lines(width), width)
         text = self._shapes[int(self.expanded)]
         text = text if text.endswith("\n") else text + "\n"
         if width != self._folded_at:
@@ -787,24 +829,28 @@ class TurnTail(Static):
             self.screen._refresh_layout()
 
     def _sync_timer(self) -> None:
-        """Run the clock while the open group has a spinner or line replace running."""
+        """Run the clock while the open group or a running row shows a spinner."""
         if self._needs_clock():
             if self._timer is None and self.is_mounted:
                 self._timer = self.set_interval(_TICK_SECONDS, self._tick)
         else:
             self._stop_timer()
 
+    def _spinning_rows(self) -> bool:
+        """Whether a standalone running row on the page still turns its mark."""
+        return any(isinstance(block, _Text) and block.spinning for block in self._blocks)
+
     def _tick(self) -> None:
+        spinning = self._spinning_rows()
         group = self._active_group
         if group is not None:
-            if group.tick():
+            if group.tick() or spinning:
                 self._rebuild()
             self._sync_timer()
             return
-        if self._open is None:  # a tick already queued when the row left
-            self._stop_timer()
-            return
-        if self._open.reel.tick():
+        if spinning:
+            self._rebuild()
+        elif self._open is not None and self._open.reel.tick():
             self._rebuild()
         self._sync_timer()
 
@@ -814,7 +860,9 @@ class TurnTail(Static):
             self._timer = None
 
     def _needs_clock(self) -> bool:
-        """Whether the open group needs the clock (spinner or line replace)."""
+        """Whether the page needs the clock (a spinner or a line replace)."""
+        if self._spinning_rows():
+            return True
         group = self._active_group
         if group is not None and group.concealed:
             return False
