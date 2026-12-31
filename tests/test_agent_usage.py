@@ -913,7 +913,7 @@ def test_format_status_usage_badges() -> None:
         context_source="provider",
     )
     badge = format_status_usage(snapshot)
-    assert badge == ("9%", "18.2k")
+    assert badge == ("12.4k/128k", "18.2k")
 
 
 def test_format_status_usage_marks_estimates() -> None:
@@ -931,10 +931,29 @@ def test_format_status_usage_marks_estimates() -> None:
         context_ratio=4200 / 128000,
         context_source="estimated",
     )
-    assert format_status_usage(snapshot) == ("~3%", "4.2k")
+    assert format_status_usage(snapshot) == ("~4.2k/128k", "4.2k")
 
 
-def test_format_status_usage_without_window_shows_totals_only() -> None:
+def test_format_status_usage_unknown_window_keeps_used_tokens() -> None:
+    snapshot = ContextUsageSnapshot(
+        last_request=None,
+        turn_usage=TokenUsage(),
+        session_usage=TokenUsage(
+            input_tokens=12400, output_tokens=5800, total_tokens=18200, provider_reported=True
+        ),
+        turn_requests=1,
+        session_requests=1,
+        session_turns=1,
+        context_tokens=12400,
+        context_window=None,
+        context_ratio=None,
+        context_source="provider",
+    )
+    # The badge never disappears: the window reads ``?`` until it is configured.
+    assert format_status_usage(snapshot) == ("12.4k/?", "18.2k")
+
+
+def test_format_status_usage_unmeasured_context_shows_totals_only() -> None:
     snapshot = ContextUsageSnapshot(
         last_request=None,
         turn_usage=TokenUsage(),

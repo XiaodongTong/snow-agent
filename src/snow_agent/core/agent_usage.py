@@ -567,14 +567,18 @@ def _comma_count(value: int | None) -> str | None:
 
 
 def format_status_usage(snapshot: ContextUsageSnapshot) -> tuple[str | None, str | None]:
-    """Compact context percentage and cumulative token count for the status bar."""
+    """Compact ``used/window`` context occupancy and cumulative token count for the status bar.
+
+    The occupancy is ``None`` only before any request measured the context.
+    An unknown window shows ``?`` in its place, so the badge never disappears.
+    """
     if snapshot.session_requests == 0:
         return None, None
     shown = None
-    if snapshot.context_ratio is not None:
+    if snapshot.context_tokens is not None:
         prefix = "~" if snapshot.context_source == "estimated" else ""
-        percent = round(snapshot.context_ratio * 100, 12)
-        shown = f"{prefix}{percent:.1f}%" if percent < 1 else f"{prefix}{int(percent)}%"
+        window = _compact_count(snapshot.context_window) if snapshot.context_window else "?"
+        shown = f"{prefix}{_compact_count(snapshot.context_tokens)}/{window}"
     session = snapshot.session_usage
     total = session.total_tokens
     if total is None:

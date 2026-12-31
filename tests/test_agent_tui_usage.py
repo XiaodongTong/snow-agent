@@ -75,7 +75,7 @@ def test_usage_events_feed_the_status_badge(tmp_path: Path) -> None:
             await type_text(pilot, "hello")
             await press_enter_and_finish(app, pilot)
             badge = _status_model(app)
-            assert "ctx ▱▱▱▱▱ 9%" in badge
+            assert "ctx ▱▱▱▱▱ 12.4k/128k" in badge
             assert "tok 18.2k" in badge
             assert app._chat.usage_snapshot == snapshot
 
@@ -90,16 +90,18 @@ def test_context_meter_colors_only_usage_at_warning_thresholds(tmp_path: Path) -
         async with app.run_test(size=(100, 28)) as pilot:
             await pilot.pause()
             widget = app.query_one("#status-model", Static)
-            for ratio, percent, color in (
-                (0.799, "79%", "secondary"),
-                (0.80, "80%", "warning"),
-                (0.949, "94%", "warning"),
-                (0.95, "95%", "error"),
+            for ratio, color in (
+                (0.799, "secondary"),
+                (0.80, "warning"),
+                (0.949, "warning"),
+                (0.95, "error"),
             ):
                 app._chat.usage_snapshot = _snapshot(context_ratio=ratio, context_source="estimated")
                 app._update_status_model()
                 content = widget.content
-                assert f"~{percent}" in content.plain
+                # The text is used/window (``~`` marks an estimate); only the label and the
+                # filled meter take the threshold colour, the numbers stay in the base style.
+                assert "~12.4k/128k" in content.plain
                 assert any(
                     str(span.style) == SNOW_COLORS[color]
                     and content.plain[span.start:span.end].startswith("ctx ")
@@ -138,13 +140,17 @@ def test_status_layout_at_68_columns_preserves_branch_and_usage(
                 assert workspace.region.right <= metadata.region.x < width
                 assert metadata.region.right <= width
                 assert cell_len(str(metadata.content)) <= metadata.region.width
-                assert "95%" in str(metadata.content) and "▰" in str(metadata.content)
-                assert "final" in str(metadata.content) and "detail" in str(metadata.content)
-                # the intensity stays whole on every width; the long name gives way
+                # the occupancy text and the intensity stay whole on every width
+                assert "12.4k/128k" in str(metadata.content)
                 assert "· high" in str(metadata.content)
-                if width == 120:  # only the wide characters of the name give way
-                    assert "very-long-model-name-with-宽" in str(metadata.content)
+                if width == 120:  # only the model name gives way, the totals stay
+                    assert "very-long-model-name" in str(metadata.content)
                     assert "tok 18.2k" in str(metadata.content)
+                    assert "final-only" in str(metadata.content) and "tool-detail" in str(metadata.content)
+                if width == 80:  # the views shorten before the meter gives way
+                    assert "final" in str(metadata.content) and "detail" in str(metadata.content)
+                if width >= 80:
+                    assert "▰" in str(metadata.content)
             subprocess.run(
                 ["git", "-C", str(repo), "symbolic-ref", "HEAD", "refs/heads/feature/updated"],
                 check=True,
@@ -248,6 +254,31 @@ def test_switch_model_refreshes_snapshot_for_new_window(tmp_path: Path) -> None:
             app._update_status_model()
             await pilot.pause()
             assert app._chat.usage_snapshot.context_window == 64000
-            assert "ctx ▰▱▱▱▱ 19%" in _status_model(app)
+            assert "ctx ▰▱▱▱▱ 12.4k/64k" in _status_model(app)
+
+    asyncio.run(scenario())
+
+
+def test_unknown_window_keeps_context_badge_without_meter(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    app = make_app(tmp_path, {first.id: FakeTuiSession(first, [])}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 28)) as pilot:
+            await pilot.pause()
+            app._chat.usage_snapshot = _snapshot(context_window=None, context_ratio=None)
+            app._update_status_model()
+            # An unknown window is stated, not hidden: no meter (an empty bar would
+            # read as 0% used), the used tokens stay and the totals still fit.
+            badge = _status_model(app)
+            assert "ctx 12.4k/?" in badge
+            assert "▰" not in badge and "▱" not in badge
+            assert "tok 18.2k" in badge
+            # Narrow rows drop the totals first; the context badge is the last to go.
+            await pilot.resize_terminal(40, 24)
+            await pilot.pause()
+            badge = _status_model(app)
+            assert "ctx 12.4k/?" in badge
+            assert "tok" not in badge
 
     asyncio.run(scenario())

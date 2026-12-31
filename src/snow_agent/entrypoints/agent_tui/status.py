@@ -250,7 +250,8 @@ def status_metadata(
     the row is narrow the name gives way and the intensity stays whole. The
     session ``mode`` is the first badge: ``plan`` is the last thing to go (it
     marks the session read-only); ``auto``, the quiet default, only appears
-    while the model label keeps its whole name beside it.
+    while the model label keeps its whole name beside it. Context occupancy
+    outranks the cumulative token count, which is the first badge to go.
     """
     separator = SEPARATOR
     gap = 2
@@ -260,8 +261,9 @@ def status_metadata(
     path_floor = min(wt_prefix_len + cell_len(path_tail + branch_suffix) + 3, width // 3)
     model_floor = min(cell_len(model), 10)
     metadata_width = max(0, width - path_floor - gap)
-    percent, total = format_status_usage(usage) if usage is not None else (None, None)
-    ratio = usage.context_ratio if usage is not None and usage.context_ratio is not None else 0
+    occupancy, total = format_status_usage(usage) if usage is not None else (None, None)
+    known = usage is not None and usage.context_ratio is not None
+    ratio = usage.context_ratio if known else 0
     badge = (mode,) if mode else ()
     badge_key = "warning" if mode == "plan" else "note"
     name_cells = cell_len(model) + (cell_len(separator + thinking) if thinking else 0)
@@ -272,12 +274,13 @@ def status_metadata(
     ) -> Text:
         parts = [Text(label, style=SNOW_COLORS[badge_key]) for label in mode_labels]
         parts.extend(Text(view, style=SNOW_COLORS["accent"]) for view in view_labels)
-        if percent:
+        if occupancy:
             context = Text("ctx ", style=context_style(ratio))
-            if slots:
+            # Without a window there is no meter: an empty bar would read as 0% used.
+            if slots and known:
                 context.append_text(context_meter(ratio, slots))
                 context.append(" ")
-            context.append(percent)
+            context.append(occupancy)
             parts.append(context)
         if tokens:
             parts.append(Text(f"tok {tokens}", style=SNOW_COLORS["note"]))
@@ -291,7 +294,7 @@ def status_metadata(
         return badge if name_cells + badge_cost + taken <= metadata_width else ()
 
     short_views = tuple(view.removesuffix("-only").removeprefix("tool-") for view in views)
-    fallback_total = None if percent else total
+    fallback_total = None if occupancy else total
     variants = (
         (views, 5, total),
         (short_views, 5, fallback_total),
