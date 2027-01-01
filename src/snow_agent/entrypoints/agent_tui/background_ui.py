@@ -34,7 +34,7 @@ from .palette import SNOW_COLORS
 from .presentation import SEPARATOR, detail_rows, muted
 from .status import SPINNER_FRAMES, STATUS_TICK_SECONDS
 from .tool_detail import clip_cells, clip_line_chars, one_line
-from .tool_render import TOOL_NEGATIVE_MARK, format_duration
+from .tool_render import TOOL_HANDOFF_MARK, TOOL_NEGATIVE_MARK, format_duration
 
 #: Refresh cadence (seconds) for live output & elapsed time inside ``/bg``.
 _PREVIEW_TICK_SECONDS = 0.5
@@ -54,7 +54,7 @@ def _status_badge(info: BackgroundCommandInfo, *, frame: str | None = None) -> t
     pointed out. A running command shows ``frame`` when the caller animates.
     """
     if info.status == "running":
-        return frame or "⟳", "running", "warning"
+        return frame or TOOL_HANDOFF_MARK, "running", "warning"
     if info.status == "timed_out":
         return "⊘", "timed out", "warning"
     if info.status == "stopped":

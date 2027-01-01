@@ -50,6 +50,7 @@ from .tool_detail import (
     resolve_diff,
 )
 from .tool_render import (
+    TOOL_HANDOFF_MARK,
     TOOL_RUNNING_MARK,
     format_duration,
     has_negative_outcome,
@@ -174,10 +175,17 @@ class ToolActivityItem:
 
     def rows(self, *, expanded: bool, frame: str | None) -> list[Text]:
         rows = self.expanded_rows if expanded else self.compact_rows
-        if self.finished or not frame or not rows or not rows[0].plain.startswith(TOOL_RUNNING_MARK):
+        if not frame or not rows:
             return rows
+        # A call in flight turns its running mark; a call that handed its work
+        # to the background (a command or subagent still running) turns its
+        # handoff mark until the group settles, which the completion does.
         # Keep the cached ANSI styles and never replace markers in arguments or output.
-        head = rows[0].copy()
+        mark = TOOL_HANDOFF_MARK if self.finished else TOOL_RUNNING_MARK
+        head = rows[0]
+        if not head.plain.startswith(mark):
+            return rows
+        head = head.copy()
         head.plain = frame + head.plain[1:]
         return [head, *rows[1:]]
 

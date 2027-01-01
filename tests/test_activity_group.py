@@ -193,6 +193,45 @@ def test_running_rows_animate_together_and_preserve_styled_text() -> None:
     assert group.lines(80)[1:] == ["  │ ⠹ Read ◌.py …", "  │   ╰─ running…", "  │ ✓ Glob ok"]
 
 
+def test_handoff_rows_turn_with_the_run_until_the_group_settles() -> None:
+    """A call that handed its work to the background (the command or subagent is
+    still running) turns its mark while the group runs. The scrollback and the
+    settled group keep the handoff mark; finished rows of other kinds never turn."""
+    clock = _FakeClock()
+    group = ActivityGroup(clock=clock)
+    group.start_tool("b1", "◌ Bash sleep 30 …\n", "◌ Bash sleep 30 …\n", {"name": "Bash"})
+    handoff = "⟳ Bash [bg-1] sleep 30 · backgrounded [bg-1]\n"
+    group.finish_tool(
+        "b1",
+        handoff,
+        handoff,
+        {
+            "name": "Bash",
+            "ok": True,
+            "envelope": {"ok": True, "data": {"backgrounded": True, "command_id": "bg-1"}},
+        },
+    )
+    group.start_tool("r1", "◌ Read a.py …\n", "◌ Read a.py …\n", {"name": "Read"})
+    group.finish_tool(
+        "r1",
+        "✓ Read a.py · 1 line\n",
+        "✓ Read a.py · 1 line\n",
+        {"name": "Read", "ok": True, "envelope": {"ok": True, "data": {"lines": [1]}}},
+    )
+    assert group.lines(80)[1:] == [
+        "  │ ⠋ Bash [bg-1] sleep 30 · backgrounded [bg-1]",
+        "  │ ✓ Read a.py · 1 line",
+    ]
+    clock.now += 0.12
+    assert group.lines(80)[1].startswith("  │ ⠙ Bash [bg-1]")
+    assert "⟳ Bash [bg-1]" in group.commit(80)
+    group.settle()
+    assert group.lines(80)[1:] == [
+        "  │ ⟳ Bash [bg-1] sleep 30 · backgrounded [bg-1]",
+        "  │ ✓ Read a.py · 1 line",
+    ]
+
+
 def test_activity_group_earlier_calls_aggregate_edits_and_surface_warnings() -> None:
     """Multiple edits to one file merge diff counts; colliding basenames disambiguate;
     interrupted Bash calls take priority among earlier calls."""

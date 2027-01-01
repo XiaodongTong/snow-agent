@@ -56,6 +56,10 @@ TOOL_RUNNING_MARK = "◌"
 # failure envelope). Filled: a hollow circle reads as a call still waiting.
 TOOL_NEGATIVE_MARK = "●"
 
+# A call that handed its work to the background (a command still running, a
+# subagent just started). The live group turns this cell while the run goes on.
+TOOL_HANDOFF_MARK = "⟳"
+
 
 def format_duration(duration_ms: int | None, *, always: bool = False) -> str | None:
     """Compact human duration (``240ms``, ``1.2s``, ``1m 5s``, ``2h 3m``) or ``None``."""
@@ -504,7 +508,7 @@ def render_tool_finished(
     )
 
     if backgrounded:
-        icon, icon_key = "⟳ ", "warning"
+        icon, icon_key = f"{TOOL_HANDOFF_MARK} ", "warning"
     elif interrupted:
         icon, icon_key = "⊘ ", "warning"
     elif negative:
@@ -1052,6 +1056,7 @@ __all__ = [
     "DURATION_DISPLAY_MIN_MS",
     "MAX_VISIBLE_FILES",
     "TOOL_DETAIL_DISPLAY_BYTES",
+    "TOOL_HANDOFF_MARK",
     "TOOL_NEGATIVE_MARK",
     "TOOL_RESULT_DISPLAY_BYTES",
     "clip_utf8",

@@ -30,8 +30,10 @@ from _agent_tui_harness import (
     type_text,
     wait_until,
 )
+from snow_agent.core.agent_background import BackgroundNotification
 from snow_agent.core.agent_goal import CheckOutcome, ReviewVerdict
 from snow_agent.core.agent_loop import (
+    BackgroundNotificationDelivered,
     TextDelta,
     ThinkingDelta,
     ToolCallFinished,
@@ -1769,6 +1771,81 @@ def test_live_page_goal_rows_spin_until_they_settle(tmp_path: Path) -> None:
             await pilot.pause()
             assert page._timer is None
             assert "\n● review [continue] · keep going" in shown()
+
+    asyncio.run(scenario())
+
+
+def test_live_page_handoff_row_turns_until_its_command_completes(tmp_path: Path) -> None:
+    """A call that handed its command to the background keeps turning with the run:
+    the command is still running. Its completion row settles the group, so the
+    handoff row goes static with it and the scrollback keeps the handoff mark."""
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+    label = "Bash pytest -q · backgrounded [bg-1]"
+
+    def turning() -> bool:
+        page = str(app._turn_tail.content)
+        return any(f"{frame} {label}" in page for frame in SPINNER_FRAMES)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            app._writer.begin_turn("run tests")
+            await app._writer.show_event(
+                ToolCallStarted(name="Bash", call_id="c1", arguments={"command": "pytest -q"})
+            )
+            await app._writer.show_event(
+                ToolCallFinished(
+                    name="Bash",
+                    call_id="c1",
+                    ok=True,
+                    duration_ms=30000,
+                    result={
+                        "ok": True,
+                        "data": {
+                            "backgrounded": True,
+                            "command_id": "bg-1",
+                            "pid": 4321,
+                            "status": "running",
+                            "stdout": "",
+                            "stderr": "",
+                            "truncated": False,
+                        },
+                    },
+                )
+            )
+            await pilot.pause()
+            # The command runs on: its row turns under the still running header.
+            assert app._turn_tail._timer is not None
+            await wait_until(turning, pilot)
+            assert f"⟳ {label}" not in str(app._turn_tail.content)
+
+            await app._writer.show_event(
+                BackgroundNotificationDelivered(
+                    notifications=(
+                        BackgroundNotification(
+                            command_id="bg-1",
+                            command="pytest -q",
+                            pid=4321,
+                            exit_code=0,
+                            stdout="",
+                            stderr="",
+                            timed_out=False,
+                            truncated=False,
+                            note=None,
+                            duration_ms=62000,
+                            seq=1,
+                        ),
+                    )
+                )
+            )
+            await pilot.pause()
+            page = "\n".join(page_blocks(app))
+            assert f"⟳ {label} · 30.0s" in page
+            assert "\n✓ Bash [bg-1] pytest -q · exit 0 · 1m 2s" in page
+            assert not turning() and app._turn_tail._timer is None
 
     asyncio.run(scenario())
     """Interrupting a running tool replaces its in-progress row in place with cancelled."""
