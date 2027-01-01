@@ -792,12 +792,10 @@ class ActivityGroup:
                         )
                     )
                 elif item.ok and data and data.get("backgrounded"):
-                    cmd_id = data.get("command_id")
-                    tag = f"backgrounded [{cmd_id}]" if isinstance(cmd_id, str) and cmd_id else "backgrounded"
                     entries.append(
                         _HighlightEntry(
                             priority=0,
-                            spans=[(cmd_label, ""), (" (", "detail"), (tag, "warning"), (")", "detail")],
+                            spans=[(cmd_label, ""), (" (running)", "detail")],
                         )
                     )
                 elif has_negative_outcome("Bash", item.ok, item.envelope):

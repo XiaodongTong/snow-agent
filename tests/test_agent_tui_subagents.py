@@ -33,10 +33,10 @@ from snow_agent.core.model_messages import (
     ToolCallPart,
     ToolResultPart,
 )
-from snow_agent.entrypoints.agent_tui.background_ui import format_subagent_strip
 from snow_agent.entrypoints.agent_tui.chat_app import AgentTuiApp
 from snow_agent.entrypoints.agent_tui.session import ChatSession
 from snow_agent.entrypoints.agent_tui.status import activity_status
+from snow_agent.entrypoints.agent_tui.subagent_strip import format_subagent_strip
 
 
 def _install_script(monkeypatch: pytest.MonkeyPatch, script: Any) -> None:
@@ -96,10 +96,9 @@ def test_subagent_strip_shows_only_spinner_id_title_and_elapsed() -> None:
     assert len(lines) == 2
     assert "sub-1" in lines[0] and "主仓库 bug 验证" in lines[0] and "0:42" in lines[0]
     assert "sub-2" in lines[1] and "提案仓库归档" in lines[1] and "0:05" in lines[1]
-    # Minimal info density: role names and /bg hints stay out of the live strip.
+    # The title identifies each subagent without repeating the role.
     assert "general" not in lines[0]
     assert "explore" not in lines[1]
-    assert "/bg" not in rendered.plain
 
 
 def test_parallel_background_subagents_single_total_time_live_strip_and_status(
@@ -216,8 +215,8 @@ def test_parallel_background_subagents_single_total_time_live_strip_and_status(
                 assert "⟳ Subagent [sub-3] general · 视频仓库提交 · started" in mid_text
 
                 # 2. Live strip above composer shows all 3 running subagents minimally.
-                assert app._bg_view.display is True
-                strip_text = _widget_text(app._bg_view)
+                assert app._subagent_view.display is True
+                strip_text = _widget_text(app._subagent_view)
                 assert "sub-1" in strip_text and "主仓库 bug 验证" in strip_text
                 assert "sub-2" in strip_text and "提案仓库归档" in strip_text
                 assert "sub-3" in strip_text and "视频仓库提交" in strip_text
@@ -249,7 +248,7 @@ def test_parallel_background_subagents_single_total_time_live_strip_and_status(
                 assert "Total time:" not in after_one
                 assert "✓ Subagent [sub-3] general · 视频仓库提交 · completed · " in after_one
                 assert app._active_since == pytest.approx(first_active_since)
-                strip_after_one = _widget_text(app._bg_view)
+                strip_after_one = _widget_text(app._subagent_view)
                 assert "sub-3" not in strip_after_one
                 assert "sub-1" in strip_after_one and "sub-2" in strip_after_one
                 assert "waiting for 2 subagents" in _widget_text(app._status_widget)
@@ -284,7 +283,7 @@ def test_parallel_background_subagents_single_total_time_live_strip_and_status(
                 assert len(total_lines) == 1
                 assert "✓ Subagent [sub-1] general · 主仓库 bug 验证 · completed · " in final_text
                 assert "✓ Subagent [sub-2] general · 提案仓库归档 · completed · " in final_text
-                assert app._bg_view.display is False
+                assert app._subagent_view.display is False
                 assert app._status_widget.display is False
                 assert app._active_since is None
                 # Desktop notification fired exactly once, on the final converged reply.
@@ -364,7 +363,7 @@ def test_idle_ctrl_c_cancels_running_subagents_and_settles_total_time(
             assert "⊘ Subagent [sub-1] general · 长时间子任务 · cancelled · " in text
             total_lines = [line for line in text.splitlines() if line.startswith("Total time:")]
             assert len(total_lines) == 1
-            assert app._bg_view.display is False
+            assert app._subagent_view.display is False
 
     try:
         asyncio.run(scenario())
@@ -505,9 +504,9 @@ def test_wire_protocol_and_reattach_preserve_waiting_subagents_and_elapsed(
             assert app._status_class == "status-busy"
             assert "1:15" in status_text
             assert "waiting for 1 subagent" in status_text
-            assert app._bg_view.display is True
-            assert "sub-1" in _widget_text(app._bg_view)
-            assert "归档提案" in _widget_text(app._bg_view)
+            assert app._subagent_view.display is True
+            assert "sub-1" in _widget_text(app._subagent_view)
+            assert "归档提案" in _widget_text(app._subagent_view)
 
     try:
         asyncio.run(scenario())
@@ -515,10 +514,7 @@ def test_wire_protocol_and_reattach_preserve_waiting_subagents_and_elapsed(
         tools.close()
 
 
-def test_background_bash_alone_still_settles_total_time_and_coexists_in_status(
-    tmp_path: Path,
-) -> None:
-    first, _ = make_entries(tmp_path)
+def test_subagent_status_is_independent_of_bash_commands() -> None:
     sub = SubagentInfo("sub-1", "sub-1", "general", "仓库任务", time.monotonic() - 10.0)
 
     class _FakeChat:
@@ -543,5 +539,5 @@ def test_background_bash_alone_still_settles_total_time_and_coexists_in_status(
     text, state = activity_status(_FakeChat(), 80, None)
     assert state == "status-busy"
     assert "waiting for 1 subagent" in text
-    assert "⟳ 2 bg" in text
+    assert "bg" not in text
     assert "ctrl+c stop" in text

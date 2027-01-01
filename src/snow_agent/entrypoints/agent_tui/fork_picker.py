@@ -383,7 +383,6 @@ def format_fork_hint(
     *,
     expanded: bool,
     filtering: bool,
-    running_bg_count: int = 0,
 ) -> Text:
     """Format the 1-row footer hint for list or expanded preview mode."""
     if expanded and selected_turn_no is not None:
@@ -396,14 +395,7 @@ def format_fork_hint(
         )
     else:
         base = "↑/↓ select · esc cancel"
-    hint = Text(base, style=SNOW_COLORS["note"])
-    if running_bg_count > 0:
-        noun = "cmd" if running_bg_count == 1 else "cmds"
-        hint.append(
-            f" · {running_bg_count} bg {noun} will stop",
-            style=SNOW_COLORS["warning"],
-        )
-    return hint
+    return Text(base, style=SNOW_COLORS["note"])
 
 
 class _ForkFilterInput(Input):
@@ -491,15 +483,12 @@ class ForkPickerScreen(ModalScreen[int | None]):
         turns: Sequence[ForkTurnItem | Any],
         current_session_id: str | None,
         cancel_exit_window: Callable[[], None],
-        *,
-        running_bg_count: int = 0,
     ) -> None:
         super().__init__()
         self._turns: list[Any] = list(turns)
         self._matches: list[Any] = list(turns)
         self._session_id = current_session_id or ""
         self._cancel_exit_window = cancel_exit_window
-        self._running_bg_count = max(0, int(running_bg_count))
         self._selected = max(0, len(self._matches) - 1)
         self._scroll_top = 0
         self._expanded = False
@@ -599,7 +588,6 @@ class ForkPickerScreen(ModalScreen[int | None]):
                 selected_no,
                 expanded=self._expanded,
                 filtering=bool(self._filter_value),
-                running_bg_count=self._running_bg_count,
             )
         )
 

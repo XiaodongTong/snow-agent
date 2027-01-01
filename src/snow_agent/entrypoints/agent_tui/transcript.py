@@ -29,7 +29,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from ...core.agent_background import BG_ORPHANED_HEADER_PREFIX
+from ...core.agent_background import BG_COMPLETED_HEADER_PREFIX, BG_ORPHANED_HEADER_PREFIX
 from ...core.agent_events import (
     BackgroundNotificationDelivered,
     CompactionProgress,
@@ -323,6 +323,17 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
             if message.role == "user":
                 body = message.display_text()
                 if body.startswith(BG_ORPHANED_HEADER_PREFIX):
+                    continue
+                if (
+                    message.progress and message.progress.deliveries
+                    and body.startswith(BG_COMPLETED_HEADER_PREFIX)
+                ):
+                    # A delivered tool result occupies a user message in model history.
+                    self._close_thinking()
+                    self._flush_answer()
+                    self._settle_activity()
+                    self.post_line(body.partition("\n")[2], "note")
+                    started = True
                     continue
                 command, separator, _ = body.partition('\n\nSkill "')
                 if separator and command.startswith("/"):

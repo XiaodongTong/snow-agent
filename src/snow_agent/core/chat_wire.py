@@ -34,8 +34,7 @@ COMMANDS = frozenset(
     submit try_submit_skill list_skills promote resume_inbox recall_text set_mode
     respond_interaction switch_model update_entries start_goal pause_goal resume_goal
     clear_goal enqueue_goal_steering recall_goal_steering retry_request cancel_request
-    start_compaction background_commands running_background_commands get_background_command
-    stop_background_command stop_all_background_commands enter_worktree exit_worktree
+    start_compaction enter_worktree exit_worktree
     list_fork_turns fork_session
     stop stop_for_exit clear_outcome
 """.split()
@@ -106,7 +105,8 @@ def pack(value: Any) -> Any:
         ModelEntry: ("api_key", "headers"),
         PendingRequest: ("continuation",),
         rt.TurnCommitted: ("save_transcript",),
-        rt.SessionInfo: ("turns", "unfinished"),
+        rt.SessionInfo: ("turns", "unfinished", "orphaned_background"),
+        rt.RuntimeSnapshot: ("background_commands", "orphaned_background"),
     }.get(type(value), ())
     if isinstance(value, PendingRequest):
         value = replace(value, messages=(), files=(), user_text="")

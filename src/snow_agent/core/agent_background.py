@@ -36,7 +36,7 @@ from .model_messages import NeutralMessage, TextPart, ToolCallPart, ToolResultPa
 #: Hard runtime cap per Bash command (foreground + background combined): 24h.
 MAX_BASH_HARD_TIMEOUT_SECONDS = 24 * 3600
 
-#: Maximum finished/terminated background entries kept in memory for UI inspection.
+#: Bound recent command outcomes used for status lookup and cancellation.
 MAX_BACKGROUND_HISTORY = 50
 
 #: Maximum bytes kept for one notification's header/command summary.
@@ -67,7 +67,7 @@ BackgroundStatus = Literal[
 
 @dataclass(frozen=True)
 class BackgroundCommandInfo:
-    """Immutable view of one backgrounded Bash command for UIs and events."""
+    """Immutable snapshot of one Bash command for runtime events."""
 
     command_id: str
     command: str
@@ -734,14 +734,6 @@ class BackgroundCommandManager:
         with self._lock:
             entries = list(self._running.values())
         return tuple(entry.snapshot_live(include_output=include_output) for entry in entries)
-
-    def all_commands(self, *, include_output: bool = False) -> tuple[BackgroundCommandInfo, ...]:
-        """All commands (running first in start order, then finished newest-first)."""
-        with self._lock:
-            running_entries = list(self._running.values())
-            finished = list(self._finished)
-        live = [entry.snapshot_live(include_output=include_output) for entry in running_entries]
-        return tuple(live + finished)
 
     def get_command(
         self, command_id: str, *, include_output: bool = True

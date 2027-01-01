@@ -102,11 +102,8 @@ def agent_run_task(
         def _report_wait() -> None:
             if runtime.closed or runtime.turn_running:
                 return
-            names = [cmd.command_id for cmd in runtime.running_background_commands()]
-            if runtime.has_running_subagents:
-                names.append("Subagent")
-            if names:
-                report_background_wait("Waiting for background work to finish: " + ", ".join(names))
+            if runtime.has_background_work:
+                report_background_wait("Waiting for results…")
 
         def _track_wait(event: RuntimeEvent) -> None:
             nonlocal wait_notice

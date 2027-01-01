@@ -50,7 +50,6 @@ class Binding:
             self.config = load_models_config(hello["config"])
             self.through = hello["through"]
             self.truncated = hello["truncated"]
-            self.background = hello["background"]
             elapsed = hello.get("turn_elapsed")
             self.turn_started_at: float | None = (
                 time.monotonic() - float(elapsed)
@@ -200,10 +199,6 @@ class ChatConnection:
         return self.binding.info
 
     @property
-    def has_background_support(self):
-        return self.binding.background
-
-    @property
     def replaying(self) -> bool:
         return self.binding.replaying
 
@@ -228,11 +223,6 @@ class ChatConnection:
         self.binding.snapshot = unpack(result["snapshot"])
         self.binding.through = result["through"]
         return unpack(result["result"])
-
-    def running_background_commands(self, *, include_output=False):
-        if not include_output:
-            return self.snapshot().background_commands
-        return self.command("running_background_commands", include_output=True)
 
     def clear_outcome(self):
         if self.snapshot().last_outcome:

@@ -29,22 +29,6 @@ def activity_prefix(elapsed: float, active_elapsed: float) -> str:
     return f"{frame} {minutes}:{seconds:02} · "
 
 
-def _with_bg_badge(
-    text: str, bg_count: int, width: int, *, cmd_hint: bool = False
-) -> str:
-    """Attach ``⟳ N bg`` (and optionally ``/bg``) to ``text`` within ``width``."""
-    if bg_count <= 0:
-        return text
-    badge = f" · ⟳ {bg_count} bg"
-    if cmd_hint and cell_len(text + badge + " · /bg") <= width:
-        return text + badge + " · /bg"
-    if cell_len(text + badge) <= width:
-        return text + badge
-    if width > cell_len(badge) + 2:
-        return clip_cells(text, width - cell_len(badge)) + badge
-    return clip_cells(f"⟳ {bg_count} bg", width)
-
-
 def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> tuple[str, str]:
     """The activity row's text and state class, with the key hints that fit.
 
@@ -52,7 +36,6 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
     """
     if exit_prompt:
         return exit_prompt, "status-exit"
-    bg_count = int(getattr(chat, "background_running_count", 0) or 0)
     sub_count = len(getattr(chat, "running_subagents", ()) or ())
     waiting_sub = bool(getattr(chat, "waiting_for_subagents", False))
     recovery = getattr(chat, "model_wait", None)
@@ -73,32 +56,26 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
         return clip_cells(label, width), "status-paused"
     goal_view = goal_status_view(chat, width=width)
     if goal_view is not None:
-        text, state = goal_view
-        if bg_count > 0:
-            text = _with_bg_badge(text, bg_count, width)
-        return text, state
+        return goal_view
     if chat.stopping:
-        return _with_bg_badge("stopping…", bg_count, width), "status-busy"
+        return "stopping…", "status-busy"
     if chat.turn_running:
         sub_part = (
             f" · {sub_count} subagent"
             if sub_count == 1
             else (f" · {sub_count} subagents" if sub_count > 1 else "")
         )
-        bg_part = f" · ⟳ {bg_count} bg" if bg_count > 0 else ""
-        stop_hint = " · ctrl+c stop"
+        tail = " · ctrl+c stop"
         phase = activity_label(chat.streaming_thinking)
-        if width <= cell_len(bg_part + stop_hint):
-            return clip_cells(f"⟳ {bg_count} bg · ctrl+c stop" if bg_count else "ctrl+c stop", width), "status-busy"
-        tail = bg_part + stop_hint
+        if width <= cell_len(tail):
+            return clip_cells("ctrl+c stop", width), "status-busy"
         if sub_part and cell_len(phase + sub_part + tail) <= width:
             phase += sub_part
         if cell_len(phase + tail + steer_hint) <= width:
             tail += steer_hint
         return clip_cells(phase, width - cell_len(tail)) + tail, "status-busy"
     if waiting_sub:
-        bg_part = f" · ⟳ {bg_count} bg" if bg_count > 0 else ""
-        stop_hint = " · ctrl+c stop"
+        tail = " · ctrl+c stop"
         phase = (
             f"waiting for {sub_count} subagent"
             if sub_count == 1
@@ -108,9 +85,8 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
                 else "waiting for subagent…"
             )
         )
-        tail = bg_part + stop_hint
         if width <= cell_len(tail):
-            return clip_cells(f"⟳ {bg_count} bg · ctrl+c stop" if bg_count else "ctrl+c stop", width), "status-busy"
+            return clip_cells("ctrl+c stop", width), "status-busy"
         return clip_cells(phase, width - cell_len(tail)) + tail, "status-busy"
     pending = ", ".join(
         f"{count} {label}"
@@ -123,8 +99,6 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
         text = f"paused ({pending}) · enter resume"
         if cell_len(text) > width:
             text = "paused · enter resume"
-        if bg_count > 0:
-            text = _with_bg_badge(text, bg_count, width)
         for hint in (" · ↑ edit", " · ctrl+p steer" if not chat.pending_steers else ""):
             if cell_len(text + hint) <= width:
                 text += hint
@@ -133,21 +107,8 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
         label = "Unfinished turn · send a message or /retry to resume · /retry cancel to discard"
         return clip_cells(label, width), "status-paused"
     if chat.last_outcome == "failed":
-        return _with_bg_badge("failed · retry or /model", bg_count, width), "status-error"
-    # Idle has no state label: the row only reports what is still going on
-    # (background commands, pending items) or a stopped turn. Empty text
-    # hides the row.
-    stopped = chat.last_outcome == "cancelled"
-    if bg_count > 0 and not stopped:
-        text = f"⟳ {bg_count} bg"
-        if cell_len(text + " · /bg") <= width:
-            text += " · /bg"
-        if pending and cell_len(text + f" · {pending}") <= width:
-            text += f" · {pending}"
-        return text, "status-idle"
-    text = "stopped" if stopped else ""
-    if bg_count > 0:
-        text = _with_bg_badge(text, bg_count, width, cmd_hint=True)
+        return "failed · retry or /model", "status-error"
+    text = "stopped" if chat.last_outcome == "cancelled" else ""
     if pending:
         text = f"{text} · {pending}" if text else pending
     return text, "status-idle"

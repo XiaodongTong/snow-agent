@@ -200,7 +200,7 @@ def test_handoff_rows_turn_with_the_run_until_the_group_settles() -> None:
     clock = _FakeClock()
     group = ActivityGroup(clock=clock)
     group.start_tool("b1", "◌ Bash sleep 30 …\n", "◌ Bash sleep 30 …\n", {"name": "Bash"})
-    handoff = "⟳ Bash [bg-1] sleep 30 · backgrounded [bg-1]\n"
+    handoff = "⟳ Bash sleep 30 · running\n"
     group.finish_tool(
         "b1",
         handoff,
@@ -219,15 +219,15 @@ def test_handoff_rows_turn_with_the_run_until_the_group_settles() -> None:
         {"name": "Read", "ok": True, "envelope": {"ok": True, "data": {"lines": [1]}}},
     )
     assert group.lines(80)[1:] == [
-        "  │ ⠋ Bash [bg-1] sleep 30 · backgrounded [bg-1]",
+        "  │ ⠋ Bash sleep 30 · running",
         "  │ ✓ Read a.py · 1 line",
     ]
     clock.now += 0.12
-    assert group.lines(80)[1].startswith("  │ ⠙ Bash [bg-1]")
-    assert "⟳ Bash [bg-1]" in group.commit(80)
+    assert group.lines(80)[1].startswith("  │ ⠙ Bash sleep 30")
+    assert "⟳ Bash sleep 30" in group.commit(80)
     group.settle()
     assert group.lines(80)[1:] == [
-        "  │ ⟳ Bash [bg-1] sleep 30 · backgrounded [bg-1]",
+        "  │ ⟳ Bash sleep 30 · running",
         "  │ ✓ Read a.py · 1 line",
     ]
 

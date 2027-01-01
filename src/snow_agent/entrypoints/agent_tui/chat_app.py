@@ -39,7 +39,6 @@ from ...core.agent_runtime import SessionSwitched, TurnCommitted, WorktreeChange
 from ...core.agent_usage import resolve_context_window
 from ...core.errors import SnowError
 from ...core.model_transport import prepare_model_sdk
-from .background_ui import post_orphaned_bg_note, refresh_bg_strip, run_bg_command
 from .buddy_model_flow import BuddyModelFlow
 from .command_output import format_queue_preview, format_usage_detail
 from .commands import CHAT_COMMANDS, side_command
@@ -96,6 +95,7 @@ from .status import (
     status_metadata,
     workspace_path_label,
 )
+from .subagent_strip import format_subagent_strip
 from .task_commands import browse_tasks, submit_task
 from .terminal import build_inline_driver
 from .tool_detail import clip_cells
@@ -151,7 +151,7 @@ class AgentTuiApp(App[None]):
         text-wrap: nowrap;
         background: transparent;
     }
-    #bg-view, #queue-view {
+    #subagent-view, #queue-view {
         height: auto;
         color: $secondary;
         background: transparent;
@@ -193,7 +193,7 @@ class AgentTuiApp(App[None]):
     #input .text-area--placeholder {
         color: $text-muted;
     }
-    #status, #status-model, #workspace, #bg-view, #queue-view, #command-menu {
+    #status, #status-model, #workspace, #subagent-view, #queue-view, #command-menu {
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
@@ -313,10 +313,10 @@ class AgentTuiApp(App[None]):
         self._status_text = ""
         self._status_class = "status-idle"
         self._active_since: float | None = None
-        self._bg_since: float | None = None
+        self._subagent_since: float | None = None
         self._activity_timer: Any = None
         self._sdk_protocol: str | None = None
-        self._bg_view = Static("", id="bg-view", markup=False)
+        self._subagent_view = Static("", id="subagent-view", markup=False)
         self._queue_view = Static("", id="queue-view", markup=False)
         self._command_menu = Static("", id="command-menu", markup=False)
         self._input = ChatInput(self, self._command_menu, id="input")
@@ -477,9 +477,6 @@ class AgentTuiApp(App[None]):
         goal_line = goal_info_line(self._chat)
         if goal_line:
             info.append(("Goal", goal_line))
-        bg_count = self._chat.background_running_count
-        if bg_count:
-            info.append(("Background", f"{bg_count} running (/bg)"))
         return info
 
     # ---- layout -----------------------------------------------------------
@@ -487,7 +484,7 @@ class AgentTuiApp(App[None]):
     def compose(self) -> ComposeResult:
         yield self._turn_tail
         yield self._side.view
-        yield self._bg_view
+        yield self._subagent_view
         yield self._queue_view
         yield self._command_menu
         yield self._composer
@@ -517,7 +514,6 @@ class AgentTuiApp(App[None]):
             )
         for note in self._startup_notes:
             self._writer.post_line(note, "note")
-        post_orphaned_bg_note(self._chat, self._writer)
         self.call_after_refresh(self._preload_model_sdk)
         self._chat.retry_model_request(automatic=True)
 
@@ -631,7 +627,7 @@ class AgentTuiApp(App[None]):
         used = 1  # the context row
         for widget in (
             self._side.view,
-            self._bg_view,
+            self._subagent_view,
             self._queue_view,
             self._command_menu,
             self._composer,
@@ -676,11 +672,11 @@ class AgentTuiApp(App[None]):
             )
         elif not self._chat.task_active:
             self._active_since = None
-        bg_running = self._chat.has_live_strip
-        if bg_running and self._bg_since is None:
-            self._bg_since = monotonic()
-        elif not bg_running:
-            self._bg_since = None
+        subagents_running = bool(self._chat.running_subagents)
+        if subagents_running and self._subagent_since is None:
+            self._subagent_since = monotonic()
+        elif not subagents_running:
+            self._subagent_since = None
         columns = self.size.width if width is None else width
         exit_prompt = self._exit_prompt_text if self._exit_window_open else None
         text, state_class = activity_status(
@@ -691,7 +687,9 @@ class AgentTuiApp(App[None]):
             self._status_widget.add_class(state_class)
             self._status_class = state_class
         self._status_text = text
-        need_timer = (state_class == "status-busy" and self._active_since is not None) or bg_running
+        need_timer = subagents_running or (
+            state_class == "status-busy" and self._active_since is not None
+        )
         if need_timer:
             if self._activity_timer is None:
                 self._activity_timer = self.set_interval(STATUS_TICK_SECONDS, self._render_status)
@@ -717,18 +715,20 @@ class AgentTuiApp(App[None]):
         self._status_widget.update(
             clip_cells(prefix + self._status_text, max(1, columns - 2)), layout=False,
         )
-        if self._bg_since is not None:
-            self._refresh_bg_view(columns)
+        if self._subagent_since is not None:
+            self._refresh_subagent_view(columns)
 
-    def _refresh_bg_view(self, width: int | None = None) -> None:
-        refresh_bg_strip(
-            self._bg_view,
-            self._chat,
+    def _refresh_subagent_view(self, width: int | None = None) -> None:
+        elapsed = monotonic() - self._subagent_since if self._subagent_since is not None else 0
+        text = format_subagent_strip(
+            self._chat.running_subagents,
             width=self.size.width if width is None else width,
-            since=self._bg_since,
-            tick_seconds=STATUS_TICK_SECONDS,
+            frame_index=int(elapsed / STATUS_TICK_SECONDS),
             frames=SPINNER_FRAMES,
         )
+        if text is not None or self._subagent_view.display:
+            self._subagent_view.update(text or "")
+            self._subagent_view.display = text is not None
 
     def _call_from_thread_safe(self, callback: Callable[..., Any], *args: Any) -> None:
         if not self._closed and self._running:
@@ -787,7 +787,7 @@ class AgentTuiApp(App[None]):
         if not self._running or not self._workspace_widget.is_mounted:
             return
         self._preload_model_sdk()
-        self._refresh_bg_view()
+        self._refresh_subagent_view()
         self._refresh_queue_view()
         self.fit_page()
         self._update_status()
@@ -886,7 +886,7 @@ class AgentTuiApp(App[None]):
     def request_exit(self, immediate: bool = False) -> None:
         if self._chat.hosted and not immediate and (
             self.turn_running or self._chat.has_running_subagents
-            or self._chat.background_running_count or self._chat.goal_running or self._side.active
+            or self._chat.goal_running or self._side.active
         ):
             self.push_screen(BackgroundExitScreen(self.cancel_exit_window), self._exit_choice)
             return
@@ -905,8 +905,8 @@ class AgentTuiApp(App[None]):
     # a flow of their own are routed to their module: /model to model_flow,
     # /model-buddy to buddy_model_flow, /connect and /decision-model to
     # connect_flow, and /sessions, /resume,
-    # /new and /clear to session_commands; /goal, /bg and skills likewise go to
-    # goal_commands, background_ui and skill_commands.
+    # /new and /clear to session_commands; /goal and skills likewise go to
+    # goal_commands and skill_commands.
 
     def slash_candidates(self) -> list[dict[str, str]]:
         """The slash menu entries: system commands, then the discovered skills."""
@@ -1023,7 +1023,7 @@ class AgentTuiApp(App[None]):
                 self._writer.finish_turn()
                 self._turn_tail.flush()
                 self._turn_tail.end_capture()
-                self._active_since = self._bg_since = None
+                self._active_since = self._subagent_since = None
                 self._config_path = self._chat.runtime.config_path
                 self._entries = self._chat.runtime.entries
                 self._default_model_id = self._chat.runtime.default_model_id
@@ -1051,10 +1051,6 @@ class AgentTuiApp(App[None]):
     def _command_goal(self, argument: str) -> None:
         self._input.set_draft("")
         run_goal_command(self, argument)
-
-    def _command_bg(self, argument: str) -> None:
-        self._input.set_draft("")
-        run_bg_command(self, argument)
 
     def _command_task(self, argument: str) -> None:
         submit_task(self, argument)

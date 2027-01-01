@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from textual.widgets import OptionList, Static, TextArea
+from textual.widgets import TextArea
 
 from _agent_tui_harness import (
     FakeTuiSession,
@@ -22,7 +22,6 @@ from _agent_tui_harness import (
 from snow_agent.core.agent_loop import TextDelta, TurnFinished
 from snow_agent.core.agent_tools import WorkspaceTools
 from snow_agent.entrypoints import tui
-from snow_agent.entrypoints.agent_tui.background_ui import BackgroundProcessScreen
 from snow_agent.entrypoints.agent_tui.pickers import HelpScreen, ModelPickerScreen
 
 
@@ -156,7 +155,7 @@ def test_resize_wraps_draft_keeps_slash_menu_and_pending_queue(tmp_path: Path) -
 def test_resize_updates_modal_cards_and_cursor_positions(
     tmp_path: Path, snow_config: Path
 ) -> None:
-    """Modal inline cards (/model, HelpScreen, /bg) re-measure card bounds and keep
+    """Modal inline cards (/model, HelpScreen) re-measure card bounds and keep
     app.cursor_position valid on narrow and wide resizes."""
     first, second = make_entries(tmp_path)
     sessions = {
@@ -209,41 +208,6 @@ def test_resize_updates_modal_cards_and_cursor_positions(
             assert_inline_card(app)
             await pilot.press("escape")
             await wait_until(lambda: not isinstance(app.screen, HelpScreen), pilot)
-
-            # 3) /bg interactive BackgroundProcessScreen while a bg task runs
-            bg_res = await asyncio.to_thread(
-                tools.execute,
-                "Bash",
-                {"command": "echo bg-resize-line; sleep 1.8", "timeout": 1},
-            )
-            assert bg_res.get("ok") is True
-            app._refresh_bg_view()
-            await type_text(pilot, "/bg")
-            await pilot.press("enter")
-            await wait_until(
-                lambda: isinstance(app.screen, BackgroundProcessScreen)
-                and bool(screen_query(app, "#bg-preview")),
-                pilot,
-            )
-            assert_inline_card(app)
-
-            await pilot.resize_terminal(44, 16)
-            await pilot.pause()
-            assert_inline_card(app)
-            preview = str(app.screen.query_one("#bg-preview", Static).content)
-            assert "bg-1" in preview
-            assert app.screen.query_one(OptionList).region.width < 44
-            # Cursor stays positioned inside the active card list rather than
-            # drifting into stale coordinates after resize.
-            opt_list = app.screen.query_one(OptionList)
-            assert app.cursor_position.y >= opt_list.region.y
-            assert app.cursor_position.y < opt_list.region.bottom
-
-            await pilot.resize_terminal(96, 26)
-            await pilot.pause()
-            assert_inline_card(app)
-            await pilot.press("escape")
-            await wait_until(lambda: not isinstance(app.screen, BackgroundProcessScreen), pilot)
 
     try:
         asyncio.run(scenario())

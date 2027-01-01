@@ -622,7 +622,7 @@ class InlineResizeCoordinator:
             app._side.refresh()
             app._update_status(width=width)
             app._update_status_model(width=width)
-            app._refresh_bg_view(width=width)
+            app._refresh_subagent_view(width=width)
             app._input.resize_menu()
             app._turn_tail.handle_terminal_resize(width)
             for screen in app._screen_stack:
@@ -649,7 +649,7 @@ class InlineResizeCoordinator:
         app._side.refresh()
         app._update_status(width=width)
         app._update_status_model(width=width)
-        app._refresh_bg_view(width=width)
+        app._refresh_subagent_view(width=width)
         app.call_after_refresh(app._input.resize_menu)
         app.call_after_refresh(app.fit_page)
 

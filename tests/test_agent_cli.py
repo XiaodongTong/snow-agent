@@ -462,7 +462,7 @@ def test_run_timeout_reports_wait_then_delivers_result_to_model(
         "--json", "run a slow task",
     )
     assert code == 0
-    assert err.strip() == "Waiting for background work to finish: bg-1"
+    assert err.strip() == "Waiting for results…"
     result = json.loads(out)
     assert result["ok"] and result["reply"] == "timed out; no retry needed"
     assert len(adapter.requests) == 3

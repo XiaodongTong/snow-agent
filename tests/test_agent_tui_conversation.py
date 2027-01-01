@@ -1782,7 +1782,7 @@ def test_live_page_handoff_row_turns_until_its_command_completes(tmp_path: Path)
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(first, [])
     app = make_app(tmp_path, {first.id: session}, first, second)
-    label = "Bash pytest -q · backgrounded [bg-1]"
+    label = "Bash pytest -q · running"
 
     def turning() -> bool:
         page = str(app._turn_tail.content)
@@ -1844,7 +1844,7 @@ def test_live_page_handoff_row_turns_until_its_command_completes(tmp_path: Path)
             await pilot.pause()
             page = "\n".join(page_blocks(app))
             assert f"⟳ {label} · 30.0s" in page
-            assert "\n✓ Bash [bg-1] pytest -q · exit 0 · 1m 2s" in page
+            assert "\n✓ Bash pytest -q · exit 0 · 1m 2s" in page
             assert not turning() and app._turn_tail._timer is None
 
     asyncio.run(scenario())

@@ -7,7 +7,7 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol
 
-from ...core.agent_background import BackgroundCommandInfo, SubagentInfo
+from ...core.agent_background import SubagentInfo
 from ...core.agent_events import TurnCancelled, TurnEvent, TurnFailed, TurnFinished
 from ...core.agent_goal import (
     GoalBudget,
@@ -279,18 +279,6 @@ class ChatSession:
         self._usage_override = value
 
     @property
-    def orphaned_background(self) -> tuple[tuple[str, str], ...]:
-        return self.runtime.snapshot().orphaned_background
-
-    @property
-    def has_background_support(self) -> bool:
-        return self.runtime.has_background_support
-
-    @property
-    def background_running_count(self) -> int:
-        return self.runtime.snapshot().background_running_count
-
-    @property
     def has_running_subagents(self) -> bool:
         return self.runtime.has_running_subagents
 
@@ -309,10 +297,6 @@ class ChatSession:
     @property
     def task_active(self) -> bool:
         return self.turn_running or self.waiting_for_subagents
-
-    @property
-    def has_live_strip(self) -> bool:
-        return self.background_running_count > 0 or bool(self.running_subagents)
 
     @property
     def goal_snapshot(self) -> GoalSnapshot | None:
@@ -445,29 +429,6 @@ class ChatSession:
 
     def start_compaction(self) -> None:
         self.runtime.start_compaction()
-
-    def all_background_commands(
-        self, *, include_output: bool = False
-    ) -> tuple[BackgroundCommandInfo, ...]:
-        return self.runtime.background_commands(include_output=include_output)
-
-    def running_background_commands(
-        self, *, include_output: bool = False
-    ) -> tuple[BackgroundCommandInfo, ...]:
-        return self.runtime.running_background_commands(include_output=include_output)
-
-    def get_background_command(
-        self, command_id: str, *, include_output: bool = True
-    ) -> BackgroundCommandInfo | None:
-        return self.runtime.get_background_command(command_id, include_output=include_output)
-
-    def stop_background_command(
-        self, command_id: str, *, by_user: bool = True
-    ) -> BackgroundCommandInfo | None:
-        return self.runtime.stop_background_command(command_id, by_user=by_user)
-
-    def stop_all_background_commands(self, *, by_user: bool = True) -> int:
-        return self.runtime.stop_all_background_commands(by_user=by_user)
 
     def check_switch_allowed(self, action: str = "switch sessions") -> None:
         if not self.hosted:

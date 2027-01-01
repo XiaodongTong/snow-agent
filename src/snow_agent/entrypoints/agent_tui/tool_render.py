@@ -326,9 +326,7 @@ def _compact_summary_spans(
 
     if name == "Bash":
         if data.get("backgrounded"):
-            cmd_id = data.get("command_id")
-            label = f"backgrounded [{cmd_id}]" if isinstance(cmd_id, str) and cmd_id else "backgrounded"
-            spans = [(label, "warning")]
+            spans = [("running", "detail")]
             if data.get("truncated"):
                 spans.extend([(" · ", "detail"), ("truncated", "warning")])
             return spans
@@ -587,7 +585,7 @@ def render_background_completed(
     style_for: StyleLookup,
 ) -> tuple[list[RenderedRow], list[RenderedRow]]:
     """Render one append-only background Bash completion in compact & expanded shapes."""
-    label = f"Bash [{notification.command_id}]"
+    label = "Bash"
     duration_text = format_duration(notification.duration_ms, always=True) or "0ms"
     non_zero = isinstance(notification.exit_code, int) and notification.exit_code != 0
     if notification.terminated_by_user:
@@ -641,8 +639,6 @@ def render_background_completed(
         "envelope": {
             "ok": True,
             "data": {
-                "command_id": notification.command_id,
-                "pid": notification.pid,
                 "exit_code": notification.exit_code,
                 "stdout": notification.stdout,
                 "stderr": notification.stderr,
@@ -669,7 +665,7 @@ def render_background_cancelled(
     style_for: StyleLookup,
 ) -> list[RenderedRow]:
     """Render a background command terminated when its spawning turn was cancelled."""
-    label = f"Bash [{info.command_id}]"
+    label = "Bash"
     duration_text = format_duration(info.elapsed_ms(), always=True) or "0ms"
     tail = f" · cancelled · {duration_text}"
     fixed = cell_len(f"⊘ {label} ") + cell_len(tail)

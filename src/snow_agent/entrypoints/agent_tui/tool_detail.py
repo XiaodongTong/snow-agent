@@ -480,11 +480,6 @@ def _render_bash_detail(
     data = data_dict(entry.get("envelope")) or {}
     rows: list[RenderedRow] = []
     backgrounded = bool(data.get("backgrounded"))
-    cmd_id = data.get("command_id")
-    if isinstance(cmd_id, str) and cmd_id:
-        pid = data.get("pid")
-        id_val = f"{cmd_id} (pid {pid})" if isinstance(pid, int) else cmd_id
-        rows.append(kv_row("  ├─ ", "id", id_val, value_key="detail", style_for=style_for))
     command = args.get("command")
     if isinstance(command, str) and command.strip():
         clipped_cmd = clip_label(one_line(command), TOOL_DETAIL_DISPLAY_BYTES)
@@ -506,11 +501,7 @@ def _render_bash_detail(
         rows.append(kv_row("  ├─ ", "note", note_text, value_key="warning", style_for=style_for))
     if backgrounded:
         footer_bits: list[tuple[str, str | Style | None]] = [
-            ("running in background", "warning"),
-            (" · ", "detail"),
-            ("24h limit", "detail"),
-            (" · ", "detail"),
-            ("/bg to inspect", "detail"),
+            ("running", "detail"),
         ]
         if data.get("truncated"):
             footer_bits.extend([(" · ", "detail"), ("truncated", "warning")])

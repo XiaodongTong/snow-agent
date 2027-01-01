@@ -15,7 +15,6 @@ from ...core.agent_runtime import SessionInfo
 from ...core.agent_session_store import ReplayTurn
 from ...core.agent_unfinished import UnfinishedTurn
 from ...core.errors import SnowError
-from .background_ui import post_orphaned_bg_note
 from .fork_picker import ForkPickerScreen
 from .history_replay import build_history_blocks
 from .session_picker import (
@@ -214,7 +213,6 @@ class SessionCommands:
                 turns,
                 self.current_session_id(),
                 self._app.cancel_exit_window,
-                running_bg_count=self._app._chat.background_running_count,
             ),
             lambda picked: self._fork_picked(picked, total_turns=total_turns),
         )
@@ -316,7 +314,6 @@ class SessionCommands:
         self._app._chat.attach_loop()
         for note in info.notes:
             self._app._writer.post_line(note, "note")
-        post_orphaned_bg_note(self._app._chat, self._app._writer)
         self._app._chat.retry_model_request(automatic=True)
 
     def replay(

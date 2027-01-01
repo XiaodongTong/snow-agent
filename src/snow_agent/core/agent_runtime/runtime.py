@@ -936,12 +936,6 @@ class AgentRuntime:
 
     # ---- background inspection & control -------------------------------------------
 
-    def background_commands(
-        self, *, include_output: bool = False
-    ) -> tuple[BackgroundCommandInfo, ...]:
-        mgr = self._state.binding.background_manager()
-        return mgr.all_commands(include_output=include_output) if mgr is not None else ()
-
     def running_background_commands(
         self, *, include_output: bool = False
     ) -> tuple[BackgroundCommandInfo, ...]:
@@ -953,16 +947,6 @@ class AgentRuntime:
     ) -> BackgroundCommandInfo | None:
         mgr = self._state.binding.background_manager()
         return mgr.get_command(command_id, include_output=include_output) if mgr else None
-
-    def stop_background_command(
-        self, command_id: str, *, by_user: bool = True
-    ) -> BackgroundCommandInfo | None:
-        mgr = self._state.binding.background_manager()
-        if mgr is None:
-            return None
-        info = mgr.stop_command(command_id, by_user=by_user)
-        self._emit_state()
-        return info
 
     def stop_all_background_commands(self, *, by_user: bool = True) -> int:
         mgr = self._state.binding.background_manager()

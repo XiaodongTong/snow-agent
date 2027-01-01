@@ -1,6 +1,6 @@
 """``/{skill-name}`` commands: slash menu rows and the direct invocation.
 
-Pure functions with no Textual dependency, like ``/goal`` and ``/bg``: the
+Pure functions with no Textual dependency, like ``/goal``: the
 chat app asks :func:`skill_candidates` for the menu rows and hands a draft
 that names no system command to :func:`run_skill_command`. Snow resolves the
 skill and loads its body for that task; the model has no skill tool.

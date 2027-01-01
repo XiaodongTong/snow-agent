@@ -91,12 +91,10 @@ class _PickerHostApp(App[None]):
         turns: list[FakeForkTurn],
         *,
         session_id: str = "s-abcdef123456",
-        running_bg_count: int = 0,
     ) -> None:
         super().__init__()
         self._turns = turns
         self._session_id = session_id
-        self._running_bg_count = running_bg_count
         self.cancel_window_calls = 0
         self.result: Any = "UNSET"
 
@@ -109,7 +107,6 @@ class _PickerHostApp(App[None]):
                 self._turns,
                 self._session_id,
                 self._cancel_window,
-                running_bg_count=self._running_bg_count,
             ),
             self._record,
         )
@@ -278,18 +275,14 @@ def test_format_fork_expanded_includes_full_text_and_files() -> None:
     assert "tests/test_a.py (created)" in expanded
 
 
-def test_format_fork_hint_variants_and_bg_warning() -> None:
-    normal = format_fork_hint(3, expanded=False, filtering=False, running_bg_count=0).plain
+def test_format_fork_hint_variants() -> None:
+    normal = format_fork_hint(3, expanded=False, filtering=False).plain
     assert normal == "↑/↓ select · space expand · enter fork turns 1–3 · esc cancel"
 
-    typing = format_fork_hint(3, expanded=False, filtering=True, running_bg_count=1).plain
+    typing = format_fork_hint(3, expanded=False, filtering=True).plain
     assert "tab expand" in typing
-    assert "1 bg cmd will stop" in typing
 
-    multi_bg = format_fork_hint(3, expanded=False, filtering=False, running_bg_count=2).plain
-    assert "2 bg cmds will stop" in multi_bg
-
-    expanded = format_fork_hint(3, expanded=True, filtering=False, running_bg_count=0).plain
+    expanded = format_fork_hint(3, expanded=True, filtering=False).plain
     assert expanded == "↑/↓ scroll · space/esc back · enter fork turns 1–3"
 
 
@@ -324,7 +317,7 @@ def test_picker_defaults_to_last_turn_and_enter_forks_immediately() -> None:
 
 def test_picker_navigation_updates_cutoff_and_preview() -> None:
     turns = _sample_turns(5)
-    app = _PickerHostApp(turns, running_bg_count=2)
+    app = _PickerHostApp(turns)
 
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
@@ -355,7 +348,6 @@ def test_picker_navigation_updates_cutoff_and_preview() -> None:
 
             hint_text = screen.query_one("#fork-picker-hint", Static).render().plain
             assert "enter fork turns 1–3" in hint_text
-            assert "2 bg cmds will stop" in hint_text
 
             await pilot.press("enter")
             await pilot.pause()
