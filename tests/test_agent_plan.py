@@ -352,7 +352,9 @@ def test_subagents_of_a_plan_session_stay_read_only(
     assert paired["explore"]["ok"] and paired["reader"]["ok"]
     # explore runs two requests (the refused calls, then its answer), so does reader
     reader = ["Grep", "Read", "WebFetch"]  # workspace order, not the role file order
-    assert child_schemas == [READ_ONLY, READ_ONLY, reader, reader]
+    assert child_schemas.count(READ_ONLY) == 2
+    assert child_schemas.count(reader) == 2
+    assert len(child_schemas) == 4
     assert not (tmp_path / "made.txt").exists()
     # Auto restores every role with its full tools.
     session.set_mode(AUTO)

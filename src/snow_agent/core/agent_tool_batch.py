@@ -1,27 +1,122 @@
-"""Bounded execution of one assistant message's ordered tool calls."""
+"""Concurrent execution of one assistant message's ordered tool calls.
+
+Calls run concurrently with no concurrency cap. Only calls sharing a
+normalized file target (Write/Edit against Read/Write/Edit on the same file),
+exclusive session-state tools (interactive prompts, EnterWorktree, TaskStop),
+duplicate call IDs, or effects behind an unauthorized write wait for earlier
+calls. Results are always paired in original call order.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import os
+import threading
 from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from contextvars import copy_context
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .agent_events import ToolCallStarted
-from .agent_plan import READ_ONLY_TOOLS
+from .agent_plan import INTERACTIVE_TOOLS
 from .agent_request_metrics import RequestTimer
 from .agent_tool_cancel import stop_requested
+from .agent_tool_params import canonical_arguments
 from .agent_tool_results import bounded_tool_result
 from .agent_tool_schemas import HISTORY_SCHEMAS
 from .agent_worktree import ENTER_WORKTREE_TOOL
 from .model_messages import ToolCall, ToolCallInvalid
+from .platform_fs import path_key
 
-MAX_PARALLEL_TOOLS = 4
-_PARALLEL = READ_ONLY_TOOLS.union(HISTORY_SCHEMAS)
+_EXCLUSIVE = INTERACTIVE_TOOLS | frozenset({ENTER_WORKTREE_TOOL, "TaskStop"})
+_FILE_TOOLS = frozenset({"Read", "Write", "Edit"})
 _EFFECTS = frozenset({"Write", "Edit", "Bash", "Subagent"})
 _HOLD = frozenset({"project_instructions_changed", "project_instructions_unavailable"})
 Call = ToolCall | ToolCallInvalid
+
+
+def _is_exclusive(call: Call) -> bool:
+    return isinstance(call, ToolCall) and call.name in _EXCLUSIVE
+
+
+def _resolve_target(call: Call, workspace_root: Path | None) -> Path | None:
+    if not isinstance(call, ToolCall) or call.name not in _FILE_TOOLS:
+        return None
+    if not isinstance(call.arguments, dict):
+        return None
+    args, _ = canonical_arguments(call.name, call.arguments)
+    raw = args.get("file_path")
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        return None
+    given = Path(raw)
+    if given.is_absolute():
+        return given
+    return workspace_root / given if workspace_root is not None else given
+
+
+def _file_access(call: Call, workspace_root: Path | None) -> tuple[str, str] | None:
+    target = _resolve_target(call, workspace_root)
+    if target is None:
+        return None
+    try:
+        key = path_key(target)
+    except OSError:
+        key = os.path.normcase(os.path.abspath(target))
+    mode = "read" if isinstance(call, ToolCall) and call.name == "Read" else "write"
+    return mode, key
+
+
+def _file_conflicts(
+    earlier: tuple[str, str] | None, current: tuple[str, str] | None
+) -> bool:
+    if earlier is None or current is None or earlier[1] != current[1]:
+        return False
+    return earlier[0] == "write" or current[0] == "write"
+
+
+def _needs_effects_gate(call: Call, project: Any, workspace_root: Path | None) -> bool:
+    if project is None or not isinstance(call, ToolCall) or call.name not in ("Write", "Edit"):
+        return False
+    authorize = getattr(project, "authorize", None)
+    if not callable(authorize):
+        return False
+    target = _resolve_target(call, workspace_root)
+    if target is None:
+        return False
+    blocked = authorize(target)
+    return blocked is not None and blocked[0] in _HOLD
+
+
+def _set_result(future: asyncio.Future[Completed | None], value: Completed | None) -> None:
+    if not future.done():
+        future.set_result(value)
+
+
+def _set_exception(future: asyncio.Future[Completed | None], exc: BaseException) -> None:
+    if not future.done():
+        future.set_exception(exc)
+
+
+def _spawn_thread(
+    loop: asyncio.AbstractEventLoop, fn: Callable[[], Completed | None]
+) -> asyncio.Future[Completed | None]:
+    """Run one synchronous tool call on its own thread so executor size never caps concurrency."""
+    future: asyncio.Future[Completed | None] = loop.create_future()
+    ctx = copy_context()
+
+    def target() -> None:
+        try:
+            result = ctx.run(fn)
+        except BaseException as exc:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(_set_exception, future, exc)
+        else:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(_set_result, future, result)
+
+    threading.Thread(target=target, daemon=True).start()
+    return future
 
 
 def _not_executed(code: str) -> dict[str, Any]:
@@ -110,6 +205,12 @@ def execute_tool_call(
     return bounded_tool_result(result, max_bytes, tool=call.name), display
 
 
+def _started_event(call: Call) -> ToolCallStarted:
+    if isinstance(call, ToolCall):
+        return ToolCallStarted(call.name, call.call_id, arguments=call.arguments)
+    return ToolCallStarted(call.name, call.call_id, raw_args=call.raw_args)
+
+
 async def run_batch(
     calls: Sequence[Call],
     *,
@@ -118,15 +219,24 @@ async def run_batch(
     cancelled: asyncio.Event,
     interrupt: Callable[[], None],
     project: Any = None,
+    workspace_root: Path | None = None,
 ) -> AsyncIterator[ToolCallStarted | Completed]:
-    """Admit only a runnable prefix. Never queue the rest on the executor.
+    """Run all non-conflicting calls concurrently with no concurrency cap.
 
-    The consumer closes this iterator even when abandoned at a yielded event.
-    Only it touches history, ordering results by index independently of when
-    the UI receives completion events.
+    Per-file conflicts (Write/Edit against any Read/Write/Edit on the same
+    normalized path), exclusive session-state tools, duplicate call IDs, and
+    effects after an unauthorized write serialize in original call order. The
+    consumer closes this iterator even when abandoned at a yielded event, and
+    orders results by index independently of completion order.
     """
     loop = asyncio.get_running_loop()
-    running: dict[asyncio.Future[Completed | None], str] = {}
+    root = workspace_root
+    if root is None and project is not None:
+        proj_root = getattr(project, "root", None)
+        if isinstance(proj_root, Path):
+            root = proj_root
+    pending: list[int] = list(range(len(calls)))
+    running: dict[asyncio.Future[Completed | None], int] = {}
     stop = asyncio.create_task(cancelled.wait())
 
     def worker(index: int) -> Completed | None:
@@ -150,52 +260,95 @@ async def run_batch(
         result = await subagent(args)
         return Completed(index, result, None, start, RequestTimer.now())
 
+    accesses: dict[int, tuple[str, str] | None] = {}
+    gates: dict[int, bool] = {}
+
+    def access_of(index: int) -> tuple[str, str] | None:
+        if index not in accesses:
+            accesses[index] = _file_access(calls[index], root)
+        return accesses[index]
+
+    def gate_of(index: int) -> bool:
+        if index not in gates:
+            gates[index] = _needs_effects_gate(calls[index], project, root)
+        return gates[index]
+
     try:
-        cursor = 0
-        hold_all: str | None = None
-        hold_effects: str | None = None
-        while cursor < len(calls) or running:
-            while cursor < len(calls) and len(running) < MAX_PARALLEL_TOOLS:
-                if cancelled.is_set():
-                    return
-                call = calls[cursor]
-                skip_code = (
-                    hold_all
-                    if hold_all is not None
-                    else (
-                        hold_effects
-                        if (hold_effects and isinstance(call, ToolCall) and call.name in _EFFECTS)
-                        else None
-                    )
-                )
-                if skip_code is not None:
-                    if isinstance(call, ToolCall):
-                        yield ToolCallStarted(call.name, call.call_id, arguments=call.arguments)
-                        if project is not None:
+        hold_all: tuple[int, str] | None = None
+        hold_effects: tuple[int, str] | None = None
+        while pending or running:
+            running_indices = set(running.values())
+            running_exclusive = any(_is_exclusive(calls[i]) for i in running_indices)
+            running_call_ids = {calls[i].call_id for i in running_indices}
+            accesses.clear()
+            gates.clear()
+
+            if not running_exclusive:
+                for idx in list(pending):
+                    if cancelled.is_set():
+                        return
+                    call = calls[idx]
+                    skip_code: str | None = None
+                    if hold_all is not None and idx > hold_all[0]:
+                        skip_code = hold_all[1]
+                    elif (
+                        hold_effects is not None
+                        and idx > hold_effects[0]
+                        and isinstance(call, ToolCall)
+                        and call.name in _EFFECTS
+                    ):
+                        skip_code = hold_effects[1]
+                    if skip_code is not None:
+                        pending.remove(idx)
+                        yield _started_event(call)
+                        if isinstance(call, ToolCall) and project is not None:
                             project.skip_call(call.name, call.arguments)
+                        now = RequestTimer.now()
+                        yield Completed(idx, _not_executed(skip_code), None, now, now)
+                        continue
+
+                    if _is_exclusive(call):
+                        if running or idx != pending[0]:
+                            break
+                        pending.remove(idx)
+                        yield _started_event(call)
+                        if cancelled.is_set():
+                            return
+                        future = _spawn_thread(loop, lambda i=idx: worker(i))
+                        running[future] = idx
+                        running_indices.add(idx)
+                        running_call_ids.add(call.call_id)
+                        break
+
+                    if call.call_id in running_call_ids:
+                        continue
+                    earlier = [i for i in running_indices if i < idx] + [
+                        i for i in pending if i < idx
+                    ]
+                    if (
+                        isinstance(call, ToolCall)
+                        and call.name in _EFFECTS
+                        and any(gate_of(i) for i in earlier)
+                    ):
+                        continue
+                    curr_access = access_of(idx)
+                    if curr_access is not None and (
+                        any(_file_conflicts(access_of(i), curr_access) for i in earlier)
+                        or any(_file_conflicts(access_of(i), curr_access) for i in running_indices)
+                    ):
+                        continue
+
+                    pending.remove(idx)
+                    yield _started_event(call)
+                    if cancelled.is_set():
+                        return
+                    if subagent and isinstance(call, ToolCall) and call.name == "Subagent":
+                        future = loop.create_task(child(idx, call.arguments))
                     else:
-                        yield ToolCallStarted(call.name, call.call_id, raw_args=call.raw_args)
-                    now = RequestTimer.now()
-                    yield Completed(cursor, _not_executed(skip_code), None, now, now)
-                    cursor += 1
-                    continue
-                parallel = isinstance(call, ToolCall) and call.name in _PARALLEL
-                if running and (not parallel or call.call_id in running.values()):
-                    break
-                if isinstance(call, ToolCall):
-                    yield ToolCallStarted(call.name, call.call_id, arguments=call.arguments)
-                else:
-                    yield ToolCallStarted(call.name, call.call_id, raw_args=call.raw_args)
-                if cancelled.is_set():
-                    return
-                if subagent and isinstance(call, ToolCall) and call.name == "Subagent":
-                    future = loop.create_task(child(cursor, call.arguments))
-                else:
-                    future = loop.run_in_executor(None, copy_context().run, worker, cursor)
-                running[future] = call.call_id
-                cursor += 1
-                if not parallel:
-                    break
+                        future = _spawn_thread(loop, lambda i=idx: worker(i))
+                    running[future] = idx
+                    running_indices.add(idx)
+                    running_call_ids.add(call.call_id)
 
             if not running:
                 continue
@@ -204,7 +357,7 @@ async def run_batch(
                 if cancelled.is_set():
                     return
                 if future in done:
-                    del running[future]
+                    running.pop(future)
                     completed = future.result()
                     if completed is not None:
                         res = completed.result
@@ -217,19 +370,22 @@ async def run_batch(
                                 data = res.get("data")
                                 status = data.get("status") if isinstance(data, dict) else None
                                 if res.get("ok") is True and status == "entered":
-                                    hold_all = "worktree_switched"
+                                    if hold_all is None or completed.index < hold_all[0]:
+                                        hold_all = (completed.index, "worktree_switched")
                                 else:
-                                    hold_effects = "worktree_rejected"
+                                    if hold_effects is None or completed.index < hold_effects[0]:
+                                        hold_effects = (completed.index, "worktree_rejected")
                             else:
                                 error = res.get("error")
                                 code = error.get("code") if isinstance(error, dict) else None
                                 if code in _HOLD:
-                                    hold_effects = code
+                                    if hold_effects is None or completed.index < hold_effects[0]:
+                                        hold_effects = (completed.index, code)
                         yield completed
     finally:
         stop.cancel()
         if running:
-            # Cancelling executor futures detaches their threads. Signal the
-            # actual tools and join them before another turn can reuse them.
+            # Signal running tools and join their worker threads / subagent
+            # tasks before another turn can reuse the toolset.
             interrupt()
         await asyncio.gather(stop, *running, return_exceptions=True)

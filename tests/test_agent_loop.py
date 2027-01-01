@@ -1107,6 +1107,7 @@ def test_cancel_between_tool_executions_skips_remaining(tmp_path, monkeypatch):
     (tmp_path / "out").mkdir()
 
     async def scenario() -> list:
+        # Both writes target the same file so the second waits on the per-file lock.
         first = AdapterToolCall(
             call_id="call_1",
             name="Write",
@@ -1115,7 +1116,7 @@ def test_cancel_between_tool_executions_skips_remaining(tmp_path, monkeypatch):
         second = AdapterToolCall(
             call_id="call_2",
             name="Write",
-            arguments={"file_path": "out/b.md", "content": "b"},
+            arguments={"file_path": "out/a.md", "content": "b"},
         )
         session, _fake, _tools = _make_session(
             tmp_path, monkeypatch, [_tool_request(first, second)]
@@ -1136,8 +1137,7 @@ def test_cancel_between_tool_executions_skips_remaining(tmp_path, monkeypatch):
         TurnCancelled,
     ]
     assert events[-1].files == (FileChange("out/a.md", "created"),)
-    assert (tmp_path / "out" / "a.md").exists()
-    assert not (tmp_path / "out" / "b.md").exists()
+    assert (tmp_path / "out" / "a.md").read_text(encoding="utf-8") == "a"
 
 
 # ---- cancellation during a running Bash command ---------------------------------
@@ -2285,9 +2285,10 @@ def test_chat_length_preserves_complete_sibling_and_rejects_cut_arguments(
     events = _collect(session)
     assert events[-1].reply == "done" and (tmp_path / "good").read_text() == "ok"
     assert not (tmp_path / "bad").exists()
-    assert [e.error_code for e in events if isinstance(e, ToolCallFinished)] == [
-        None, "tool_arguments_truncated",
-    ]
+    assert {e.call_id: e.error_code for e in events if isinstance(e, ToolCallFinished)} == {
+        "a": None,
+        "b": "tool_arguments_truncated",
+    }
     messages = _openai_json(fake.requests[1])["messages"]
     assert [m["role"] for m in messages] == ["user", "assistant", "tool", "tool"]
     assert messages[1]["content"] == "step"
@@ -3599,17 +3600,16 @@ def test_steer_injected_after_tool_batch_pairing(tmp_path, monkeypatch):
         session, tools, monkeypatch, ("focus on notes/", "steer"), ("later task", "queue")
     )
     events = _collect(session)
-    kinds = [type(event) for event in events]
-    assert kinds == [
-        ToolCallStarted,
-        ToolCallFinished,
-        ToolCallStarted,
-        ToolCallFinished,
+    finished = [event for event in events if isinstance(event, ToolCallFinished)]
+    assert {event.call_id for event in finished} == {"call_1", "call_2"}
+    steer_index = next(i for i, e in enumerate(events) if isinstance(e, SteerInjected))
+    assert events.index(finished[-1]) < steer_index
+    assert [type(event) for event in events[steer_index:]] == [
         SteerInjected,
         TextDelta,
         TurnFinished,
     ]
-    injected = events[4]
+    injected = events[steer_index]
     assert injected.texts == ("focus on notes/",)
     assert injected.items[0].delivery == "steer"
     # Second request history: user, assistant(2 calls), tool, tool, user(steer).
@@ -4064,7 +4064,8 @@ def test_turn_files_merge_tools_by_first_change_and_reset_between_turns(tmp_path
     )
     again = AdapterToolCall("c5", "Write", {"file_path": "a", "content": "again"})
     session, _, _ = _make_session(tmp_path, monkeypatch, [
-        _tool_request(create, write, edit, shell), _final("one"),
+        _tool_request(create), _tool_request(write), _tool_request(edit), _tool_request(shell),
+        _final("one"),
         _tool_request(again), _final("two"),
         _tool_request(again), _final("same"),
     ])
@@ -4101,7 +4102,9 @@ def test_workspace_files_filter_ignored_git_symlinks_and_transient_changes(tmp_p
             },
         ),
     ]
-    session, _, _ = _make_session(root, monkeypatch, [_tool_request(*calls), _final("done")])
+    session, _, _ = _make_session(
+        root, monkeypatch, [_tool_request(*calls[:3]), _tool_request(calls[3]), _final("done")]
+    )
     assert _collect(session)[-1].files == (FileChange("sub/.hidden", "created"),)
     assert (tmp_path / "external").read_bytes() == b"changed"
 
@@ -4314,9 +4317,7 @@ def test_git_syncs_and_commits_leave_the_turn_list(tmp_path, monkeypatch):
         event
         for commands, _ in turns
         for event in (
-            _tool_request(*[
-                AdapterToolCall(command, "Bash", {"command": command}) for command in commands
-            ]),
+            *(_tool_request(AdapterToolCall(command, "Bash", {"command": command})) for command in commands),
             _final("done"),
         )
     ])
@@ -4524,9 +4525,9 @@ END"""
         ), _final("done"),
     ], limits=LoopLimits(max_tool_result_bytes=48))
     finished = _collect(session)[-1]
-    assert finished.files == (
+    assert set(finished.files) == {
         FileChange("first file", "created"), FileChange("direct", "created"),
-    )
+    }
     assert finished.files_incomplete
     assert (tmp_path / "second").read_text() == "more\n"
     assert (tmp_path / "foreign").read_text() == "from another window"

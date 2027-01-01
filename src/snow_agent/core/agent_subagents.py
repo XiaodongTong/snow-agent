@@ -31,7 +31,6 @@ from .agent_worktree import (
 from .errors import SnowError
 
 MAX_SUBAGENT_DEPTH = 1
-MAX_CONCURRENT_SUBAGENTS = 4
 MAX_SUBAGENT_CHANGED_FILES = 20
 _BRANCH_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -244,7 +243,7 @@ class _Run:
 
 
 class SubagentTree:
-    """One capacity pool for all descendants, accessed only on the session loop."""
+    """Depth guard and active count for descendants on the session loop."""
 
     def __init__(self) -> None:
         self.running = 0
@@ -253,11 +252,6 @@ class SubagentTree:
         if depth >= MAX_SUBAGENT_DEPTH:
             raise SnowError(
                 "subagent_depth_limit", f"The maximum subagent depth is {MAX_SUBAGENT_DEPTH}."
-            )
-        if self.running >= MAX_CONCURRENT_SUBAGENTS:
-            raise SnowError(
-                "subagent_concurrency_limit",
-                f"At most {MAX_CONCURRENT_SUBAGENTS} subagents can run in this session tree.",
             )
 
 

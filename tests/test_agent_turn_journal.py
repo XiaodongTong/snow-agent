@@ -66,7 +66,11 @@ class Adapter:
         self.requests += 1
         if self.mode == "batch":
             parts = []
-            for i, command in enumerate(("echo first > output; echo ready", "echo last > later")):
+            commands = (
+                "echo first > output; echo ready",
+                f"{sys.executable} -c \"import time; time.sleep(30)\" && echo last > later",
+            )
+            for i, command in enumerate(commands):
                 args = {"command": command}
                 yield ToolCall(str(i), "Bash", args)
                 parts.append(ToolCallPart(str(i), "Bash", args, json.dumps(args)))

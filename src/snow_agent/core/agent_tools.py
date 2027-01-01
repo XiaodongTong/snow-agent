@@ -405,6 +405,7 @@ class WorkspaceTools:
             )
         self._root = root.resolve()
         self._changes: list[FileChange] = []
+        self._changes_lock = threading.Lock()
         self._background = (
             background if background is not None else BackgroundCommandManager()
         )
@@ -505,7 +506,8 @@ class WorkspaceTools:
 
     def changed_files(self) -> tuple[FileChange, ...]:
         """Files changed by Write / Edit so far, in first-change order, no duplicates."""
-        return tuple(self._changes)
+        with self._changes_lock:
+            return tuple(self._changes)
 
     def _set_last_display(self, display: dict[str, Any] | None) -> None:
         self._display.value = display
@@ -536,8 +538,9 @@ class WorkspaceTools:
         The direct tool ledger preserves the first kind across a session.
         TurnChanges reconciles this turn’s attributed paths separately.
         """
-        if all(existing.path != rel for existing in self._changes):
-            self._changes.append(FileChange(rel, change))
+        with self._changes_lock:
+            if all(existing.path != rel for existing in self._changes):
+                self._changes.append(FileChange(rel, change))
 
     # ---- dispatch ---------------------------------------------------------------
 

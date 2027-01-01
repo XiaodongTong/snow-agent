@@ -321,11 +321,11 @@ Anthropic 的多 Agent 系统也踩过完全一样的坑，他们写得很直白
   ④ 并发执行的是只读操作吗？              ── 否 ──▶  写操作串行
 ```
 
-第 ④ 条是工程上的硬约束：**只读操作之间没有顺序语义，可以并行；写操作之间有**。本项目因此把工具分成两类：
+第 ④ 条是工程上的冲突约束：**无关目标可以并行，同一目标的写操作与独占会话切换必须串行**。本项目因此把工具按冲突边界调度：
 
 ```
-  可并发（每会话最多 4 项）：Read / Glob / Grep / WebSearch / WebFetch / HistorySearch…
-  必须串行：Write / Edit / Bash / 交互类（提交方案、问用户）
+  默认并行（无并发上限）：Read / Glob / Grep / WebSearch / WebFetch / HistorySearch / Bash / 不同文件的 Write & Edit / Subagent
+  按冲突串行：同一规范化文件路径的 Write / Edit（含同文件读写冲突）按文件加锁串行；交互类 / EnterWorktree / TaskStop 独占串行
 ```
 
 并且**并发之后必须按原序配对结果**：模型发出 A、B 两个调用，若 B 先完成，回给模型的 `tool_result` 仍必须按 A、B 的顺序对应各自的 `call_id`，否则模型会以为自己要读 A 却拿到了 B 的内容——**这本身就是一种"做错事"的重复**。
@@ -361,7 +361,7 @@ Anthropic 建议收集的指标（可直接借用）：
 | "在提示词里写'不要重复调用'" | 概率性约束，模型会忘 | 结构去重 + 事实记账（L1/L2） |
 | "把上下文窗口开大就不怕忘" | context rot：越长越难准确召回 | 最小高信噪比 + 结构化笔记（L5） |
 | "每次都重新跑一遍测试最保险" | 浪费且可能掩盖"改了什么" | 变更-验证时序：只重跑受影响的检查 |
-| "并发能提速" | 并发引入重复与决策冲突 | 只读并行、写入串行、结果按原序配对 |
+| "并发能提速" | 并发引入同文件竞态与决策冲突 | 无冲突并行、同文件加锁串行、结果按原序配对 |
 | "让模型自己判断做完了没" | 模型会自证完成 | 完成条件用可观察状态判定（L2） |
 | "失败就重来一次" | 可能重复已有副作用 | 先核对执行结果与工作区状态 |
 | "无状态服务更干净" | 恢复时语义缺失 → 重复 | 检查点 + 幂等 + 明确的已执行边界 |
@@ -384,7 +384,7 @@ Anthropic 建议收集的指标（可直接借用）：
 | L4 阻断 | `core/agent_runtime/`、`core/agent_goal_service.py`、`core/agent_goal_verify.py` | `--max-rounds` / `--max-stalls` / `--max-duration` 三道硬护栏 |
 | L5 恢复 | `core/agent_runtime/`、`core/agent_loop.py`、`core/agent_session_codec.py`、`core/agent_recovery.py` | 轮次快照回滚、已配对边界、单点提交、检查点与限额续接、后台进程重启后失效处理 |
 | 上下文 | `core/agent_compaction.py`、`core/agent_history.py` | 请求视图内精简、保留 `msg:N` 编号、`HistoryRead`/`HistorySearch` 回查 |
-| 并发 | `core/agent_tool_batch.py` | 只读最多 4 并行、写入串行、结果按调用顺序配对 |
+| 并发 | `core/agent_tool_batch.py` | 无上限默认并行、同文件加锁串行、独占屏障、结果按调用顺序配对 |
 
 一条贯穿实现的观察：**所有防重复机制都建立在"事实"之上，而不是"模型的话"之上**。模型说"我改好了"不算数；`Write` 返回了 `modified`、随后一次**晚于该变更**的检查返回绿，才算数。
 

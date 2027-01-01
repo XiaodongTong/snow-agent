@@ -156,10 +156,13 @@ def test_concurrent_worktree_subagents_edit_same_file_and_isolate_parent(
 
     parent_results: dict[str, dict[str, Any]] = {}
     child_seen_schemas: list[list[str]] = []
+    entered = 0
+    both_entered = asyncio.Event()
 
-    def handle(
+    async def handle(
         messages: list[NeutralMessage], tools: list[dict[str, Any]]
     ) -> str | list[ToolCall]:
+        nonlocal entered
         res = results(messages)
         if _is_parent(messages):
             if not res:
@@ -173,6 +176,10 @@ def test_concurrent_worktree_subagents_edit_same_file_and_isolate_parent(
         child_seen_schemas.append([t["name"] for t in tools])
         task = _last_user(messages)
         if not res:
+            entered += 1
+            if entered == 2:
+                both_entered.set()
+            await asyncio.wait_for(both_entered.wait(), timeout=5)
             tag = "A" if "edit A" in task else "B"
             return calls(
                 (f"w_{tag}", "Write", {"file_path": "app.py", "content": f"VALUE = '{tag}'\n"}),

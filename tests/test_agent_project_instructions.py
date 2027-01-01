@@ -326,16 +326,22 @@ def test_later_effects_in_the_batch_are_not_executed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = _tree(tmp_path)
+    (repo / "api" / "v2" / "readme.txt").write_text("hi\n", encoding="utf-8")
     calls: list[str] = []
 
     def script(entry, history, schemas):
         del entry, schemas
         if calls:
+            paired = _paired(history)
+            assert paired["w"]["error"]["code"] == "project_instructions_changed"
+            assert paired["b"]["error"]["code"] == "project_instructions_changed"
+            assert paired["r"]["ok"] is True
             return "stopped"
         calls.append("batch")
         return [
             ToolCall("w", "Write", {"file_path": "../../web/new/a.txt", "content": "a\n"}),
             ToolCall("b", "Bash", {"command": "echo ran > ../../web/ran.txt"}),
+            ToolCall("r", "Read", {"file_path": "readme.txt"}),
         ]
 
     install_adapter(monkeypatch, script)
@@ -344,6 +350,42 @@ def test_later_effects_in_the_batch_are_not_executed(
     asyncio.run(_drive(session))
     assert not (repo / "web" / "ran.txt").exists()
     assert not (repo / "web" / "new").exists()
+
+
+def test_authorized_writes_in_same_chain_run_in_parallel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    repo = _tree(tmp_path)
+    barrier = threading.Barrier(2, timeout=5)
+    calls: list[str] = []
+
+    def script(entry, history, schemas):
+        del entry, schemas
+        if calls:
+            paired = _paired(history)
+            assert paired["w1"]["ok"] and paired["w2"]["ok"]
+            return "done"
+        calls.append("batch")
+        return [
+            ToolCall("w1", "Write", {"file_path": "one.txt", "content": "1\n"}),
+            ToolCall("w2", "Write", {"file_path": "two.txt", "content": "2\n"}),
+        ]
+
+    install_adapter(monkeypatch, script)
+    tools = AgentTools(repo / "api" / "v2", config_dir=tmp_path / "config")
+    original_write = tools.workspace._write
+
+    def synced_write(path: str, content: str):
+        barrier.wait()
+        return original_write(path, content)
+
+    monkeypatch.setattr(tools.workspace, "_write", synced_write)
+    session = AgentSession(ENTRY, tools, system_prompt=DEFAULT_SYSTEM_PROMPT)
+    asyncio.run(_drive(session))
+    assert (repo / "api" / "v2" / "one.txt").read_text(encoding="utf-8") == "1\n"
+    assert (repo / "api" / "v2" / "two.txt").read_text(encoding="utf-8") == "2\n"
 
 
 def test_access_order_does_not_reorder_sources(tmp_path: Path) -> None:

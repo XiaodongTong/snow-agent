@@ -948,6 +948,7 @@ class AgentSession:
                     cancelled=self._cancel_event,
                     interrupt=self._stop_batch,
                     project=self._project(),
+                    workspace_root=getattr(self._tools, "root", None),
                 )
                 try:
                     async with aclosing(batch_stream):

@@ -382,9 +382,9 @@ def test_parent_reports_only_subagent_tool_windows(tmp_path, monkeypatch):
     session = AgentSession(ENTRY, AgentTools(ws, config_dir=tmp_path / "config"))
     events = asyncio.run(turn(session, "parent"))
     assert isinstance(events[-1], TurnFinished)
-    assert events[-1].files == (
+    assert set(events[-1].files) == {
         FileChange("inside.txt", "created"), FileChange("written.txt", "created"),
-    )
+    }
     assert sorted(path.name for path in ws.iterdir()) == [
         "inside.txt", "outside.txt", "written.txt",
     ]
@@ -550,49 +550,77 @@ def test_subagents_cannot_spawn_children_and_depth_limit_is_one(tmp_path, monkey
     assert not session.has_running_subagents
 
 
-def test_tree_capacity_and_slot_reuse_with_running_children(tmp_path, monkeypatch):
+def test_parallel_sync_and_background_subagents_have_no_concurrency_cap(tmp_path, monkeypatch):
+    """Sync and background subagents run concurrently with no cap and pair in call order."""
     async def run():
-        release = asyncio.Event()
-        started = 0
-        all_four_started = asyncio.Event()
+        sync_count = 5
+        bg_count = 5
+        sync_started = 0
+        bg_started = 0
+        all_sync_started = asyncio.Event()
+        all_bg_started = asyncio.Event()
+        release_sync = asyncio.Event()
+        release_bg = asyncio.Event()
+        finished_order: list[str] = []
 
         async def script(entry, history, schemas, key, thinking):
-            nonlocal started
+            nonlocal sync_started, bg_started
             paired = results(history)
             if history[0].role == "system":
                 task = next(m["content"] for m in reversed(history) if m.role == "user")
-                if task != "after release":
-                    started += 1
-                    if started == 4:
-                        all_four_started.set()
-                    await release.wait()
-                return "child complete"
+                if task.startswith("sync-"):
+                    sync_started += 1
+                    if sync_started == sync_count:
+                        all_sync_started.set()
+                    await release_sync.wait()
+                    # Stagger finishes in reverse order to verify in-order pairing.
+                    idx = int(task.split("-")[1])
+                    await asyncio.sleep((sync_count - idx) * 0.01)
+                    finished_order.append(task)
+                    return f"done-{task}"
+                bg_started += 1
+                if bg_started == bg_count:
+                    all_bg_started.set()
+                await release_bg.wait()
+                return f"done-{task}"
+
             if not paired:
-                return [
-                    call("leaf1", "first leaf", background=True),
-                    call("leaf2", "second leaf", background=True),
-                    call("leaf3", "third leaf", background=True),
-                    call("leaf4", "fourth leaf", background=True),
+                return [call(f"s{i}", f"sync-{i}") for i in range(sync_count)]
+            if "b0" not in paired:
+                assert [paired[f"s{i}"]["data"]["reply"] for i in range(sync_count)] == [
+                    f"done-sync-{i}" for i in range(sync_count)
                 ]
-            if "overflow" not in paired:
-                await all_four_started.wait()
-                return [call("overflow", "must never start")]
-            if paired["overflow"]["error"]["code"] != "subagent_concurrency_limit":
-                pytest.fail("the session tree failed to enforce its shared capacity")
-            if "retry" not in paired:
-                release.set()
-                while session.has_running_subagents:
-                    await asyncio.sleep(0)
-                return [call("retry", "after release")]
-            assert paired["retry"]["data"]["reply"] == "child complete"
-            return "done"
+                return [call(f"b{i}", f"bg-{i}", background=True) for i in range(bg_count)]
+            await asyncio.wait_for(all_bg_started.wait(), 3)
+            assert all(paired[f"b{i}"]["data"]["status"] == "started" for i in range(bg_count))
+            release_bg.set()
+            while session.has_running_subagents:
+                await asyncio.sleep(0.01)
+            return "all-done"
 
         install_adapter(monkeypatch, script)
         session = AgentSession(ENTRY, AgentTools(tmp_path, config_dir=tmp_path / "config"))
-        events = await asyncio.wait_for(turn(session, "root"), 4)
-        assert events[-1].reply == "done"
-        assert tool_events(events)["overflow"]["error"]["code"] == "subagent_concurrency_limit"
+
+        async def release_when_sync_ready():
+            await asyncio.wait_for(all_sync_started.wait(), 3)
+            release_sync.set()
+
+        releaser = asyncio.create_task(release_when_sync_ready())
+        events = await asyncio.wait_for(turn(session, "root"), 5)
+        await releaser
+        assert events[-1].reply == "all-done"
+        assert sync_started == sync_count
+        assert bg_started == bg_count
+        assert len(finished_order) == sync_count
+        assert not session.has_running_subagents
         assert not session.background.has_running
+        # Verify parent history preserved exact original call order for sync subagents.
+        tool_msgs = [
+            m.parts[0].call_id
+            for m in session.conversation_history
+            if m.role == "tool"
+        ]
+        assert tool_msgs[:sync_count] == [f"s{i}" for i in range(sync_count)]
 
     asyncio.run(run())
 

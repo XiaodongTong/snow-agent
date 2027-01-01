@@ -1032,12 +1032,19 @@ def test_bash_interrupt_stops_command_and_children(workspace: Path) -> None:
     _assert_pid_gone(int((workspace / "child.pid").read_text()))
 
 
-def test_bash_interrupt_during_startup_still_kills(workspace: Path) -> None:
-    """An interrupt that arrives while the command is starting is not lost."""
+def test_bash_interrupt_during_startup_still_kills(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An interrupt that arrives while the command is spawning is not lost."""
     tool = BashTool(workspace.resolve())
-    with tool._lock:
-        tool._starting = True  # execute entered, process not registered yet
-    tool.interrupt()  # must be remembered, not dropped as an idle no-op
+    real_spawn = agent_shell.pp.spawn_managed
+
+    def spawn_with_race(*args: Any, **kwargs: Any) -> Any:
+        proc = real_spawn(*args, **kwargs)
+        tool.interrupt()  # arrives after spawn, before proc is registered
+        return proc
+
+    monkeypatch.setattr(agent_shell.pp, "spawn_managed", spawn_with_race)
     outcome: dict[str, Any] = {}
 
     def run() -> None:
@@ -1050,6 +1057,39 @@ def test_bash_interrupt_during_startup_still_kills(workspace: Path) -> None:
     data = ok(outcome["result"])
     assert data["timed_out"] is False
     assert data["exit_code"] == 1 if WINDOWS else data["exit_code"] < 0
+
+
+def test_bash_concurrent_execution_and_interrupt_stops_all(workspace: Path) -> None:
+    """Multiple foreground Bash calls run concurrently and one interrupt stops every group."""
+    tools = make_tools(workspace)
+    outcomes: dict[int, dict[str, Any]] = {}
+    threads: list[threading.Thread] = []
+    for idx in range(3):
+        cmd = _command(
+            f"echo $$ > p{idx}.pid; sleep 30 & echo $! > c{idx}.pid; wait",
+            powershell_child(f"c{idx}.pid", f"p{idx}.pid") + "$p.WaitForExit()",
+        )
+
+        def run(i: int = idx, command: str = cmd) -> None:
+            outcomes[i] = tools.execute("Bash", {"command": command, "timeout": 30})
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        threads.append(worker)
+
+    for idx in range(3):
+        _wait_for_file(workspace / f"p{idx}.pid")
+        _wait_for_file(workspace / f"c{idx}.pid")
+    tools.interrupt()
+    for worker in threads:
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+    for idx in range(3):
+        data = ok(outcomes[idx])
+        assert data["timed_out"] is False
+        assert data["exit_code"] == 1 if WINDOWS else data["exit_code"] < 0
+        _assert_pid_gone(int((workspace / f"p{idx}.pid").read_text()))
+        _assert_pid_gone(int((workspace / f"c{idx}.pid").read_text()))
 
 
 def test_bash_interrupt_idle_is_harmless(workspace: Path) -> None:

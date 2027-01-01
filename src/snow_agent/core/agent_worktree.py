@@ -7,6 +7,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -61,6 +62,19 @@ from .errors import SnowError
 from .logutil import log_event
 
 WORKTREE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_REPO_LOCKS_GUARD = threading.Lock()
+_REPO_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _repo_lock(common_dir: Path) -> threading.Lock:
+    """Serialize mutating git worktree/branch ops on the same repository within this process."""
+    key = fs.path_key(common_dir)
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_LOCKS[key] = lock
+        return lock
 SESSION_BRANCH_PREFIX = "snow/wt/"
 SUBAGENT_BRANCH_PREFIX = "snow/sub/"
 MAX_REPORTED_CHANGED_FILES = 50
@@ -292,42 +306,43 @@ def ensure_worktree(
     target_branch = validate_branch_name(
         repo.repo_root, branch or default_worktree_branch(slug, owner_kind=owner_kind)
     )
-    dirty_origin = bool(git_status_paths(repo.repo_root))
-    existing = _resolve_target_state(
-        repo, slug, wt_path, meta_file, target_branch,
-        explicit_branch=branch is not None, base_ref=base_ref, must_exist=must_exist,
-    )
-    if existing is not None:
-        meta = (
-            bind_worktree_owner(existing, owner_id, config_dir=cfg)
-            if (owner_id and not existing.owner_id)
-            else existing
+    with _repo_lock(repo.common_dir):
+        dirty_origin = bool(git_status_paths(repo.repo_root))
+        existing = _resolve_target_state(
+            repo, slug, wt_path, meta_file, target_branch,
+            explicit_branch=branch is not None, base_ref=base_ref, must_exist=must_exist,
         )
-        eff_cwd, fallback = _resolve_effective_cwd(wt_path, repo.relative_subpath)
-        return EnsuredWorktree(
-            meta.to_context(managed=True), meta, eff_cwd, False, dirty_origin, fallback
-        )
+        if existing is not None:
+            meta = (
+                bind_worktree_owner(existing, owner_id, config_dir=cfg)
+                if (owner_id and not existing.owner_id)
+                else existing
+            )
+            eff_cwd, fallback = _resolve_effective_cwd(wt_path, repo.relative_subpath)
+            return EnsuredWorktree(
+                meta.to_context(managed=True), meta, eff_cwd, False, dirty_origin, fallback
+            )
 
-    eff_base = base_ref if base_ref is not None else "HEAD"
-    base_commit = resolve_commit(repo.repo_root, eff_base)
-    wt_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    meta_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    target_paths(cfg, repo.repo_key, slug)
+        eff_base = base_ref if base_ref is not None else "HEAD"
+        base_commit = resolve_commit(repo.repo_root, eff_base)
+        wt_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        meta_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        target_paths(cfg, repo.repo_key, slug)
 
-    git(repo.repo_root, "worktree", "add", "-b", target_branch, str(wt_path), base_commit)
-    try:
-        resolved_wt = wt_path.resolve()
-        meta = WorktreeMeta(
-            slug, resolved_wt, target_branch, eff_base, base_commit, repo.repo_root,
-            repo.origin_cwd, repo.relative_subpath, repo.common_dir,
-            owner_kind, owner_id, now_iso(),
-        )
-        _write_meta_atomic(meta_file, meta)
-        copied, skipped = _copy_worktree_includes(repo.repo_root, resolved_wt)
-        eff_cwd, fallback = _resolve_effective_cwd(resolved_wt, repo.relative_subpath)
-    except BaseException:
-        _rollback_created_worktree(repo.repo_root, wt_path, target_branch, meta_file)
-        raise
+        git(repo.repo_root, "worktree", "add", "-b", target_branch, str(wt_path), base_commit)
+        try:
+            resolved_wt = wt_path.resolve()
+            meta = WorktreeMeta(
+                slug, resolved_wt, target_branch, eff_base, base_commit, repo.repo_root,
+                repo.origin_cwd, repo.relative_subpath, repo.common_dir,
+                owner_kind, owner_id, now_iso(),
+            )
+            _write_meta_atomic(meta_file, meta)
+            copied, skipped = _copy_worktree_includes(repo.repo_root, resolved_wt)
+            eff_cwd, fallback = _resolve_effective_cwd(resolved_wt, repo.relative_subpath)
+        except BaseException:
+            _rollback_created_worktree(repo.repo_root, wt_path, target_branch, meta_file)
+            raise
     log_event(
         "agent_worktree_created", name=slug, owner_kind=owner_kind,
         dirty_origin=dirty_origin, copied_includes=len(copied),
@@ -436,21 +451,22 @@ def remove_worktree(
                 "changed_files": list(st.changed_files),
             },
         )
-    if st.exists and meta.worktree_path.resolve() in git_worktrees(repo.repo_root):
-        flags = ("--force",) if force else ()
-        git(repo.repo_root, "worktree", "remove", *flags, str(meta.worktree_path))
-    else:
-        if st.exists:
-            shutil.rmtree(meta.worktree_path)
-        git(repo.repo_root, "worktree", "prune", check=False)
+    with _repo_lock(repo.common_dir):
+        if st.exists and meta.worktree_path.resolve() in git_worktrees(repo.repo_root):
+            flags = ("--force",) if force else ()
+            git(repo.repo_root, "worktree", "remove", *flags, str(meta.worktree_path))
+        else:
+            if st.exists:
+                shutil.rmtree(meta.worktree_path)
+            git(repo.repo_root, "worktree", "prune", check=False)
 
-    tip = branch_tip(repo.repo_root, meta.branch) if delete_branch else None
-    branch_deleted = tip is not None
-    if branch_deleted:
-        flag = "-D" if force or tip == meta.base_commit else "-d"
-        git(repo.repo_root, "branch", flag, meta.branch)
+        tip = branch_tip(repo.repo_root, meta.branch) if delete_branch else None
+        branch_deleted = tip is not None
+        if branch_deleted:
+            flag = "-D" if force or tip == meta.base_commit else "-d"
+            git(repo.repo_root, "branch", flag, meta.branch)
 
-    meta_file.unlink(missing_ok=True)
+        meta_file.unlink(missing_ok=True)
     log_event("agent_worktree_removed", name=slug, force=force, branch_deleted=branch_deleted)
     return {
         "removed": True, "name": slug, "path": str(meta.worktree_path),
@@ -464,20 +480,21 @@ def prune_worktrees(
     """Prune stale git worktree records and orphaned Snow metadata files."""
     repo, cfg = detect_git_repo(origin_cwd), resolve_config_dir(config_dir)
     meta_dir = metadata_dir(cfg, repo.repo_key)
-    git(repo.repo_root, "worktree", "prune")
-    registered = git_worktrees(repo.repo_root)
-    pruned: list[str] = []
-    for entry, meta in metadata_entries(meta_dir, repo):
-        if meta is not None:
-            path = meta.worktree_path
-            live = (
-                path.is_dir() and not fs.is_symlink_or_junction(path)
-                and path.resolve() in registered
-            )
-            if live or _active_session_ids_for_worktree(meta, cfg):
-                continue
-        entry.unlink(missing_ok=True)
-        pruned.append(meta.name if meta else entry.stem)
+    with _repo_lock(repo.common_dir):
+        git(repo.repo_root, "worktree", "prune")
+        registered = git_worktrees(repo.repo_root)
+        pruned: list[str] = []
+        for entry, meta in metadata_entries(meta_dir, repo):
+            if meta is not None:
+                path = meta.worktree_path
+                live = (
+                    path.is_dir() and not fs.is_symlink_or_junction(path)
+                    and path.resolve() in registered
+                )
+                if live or _active_session_ids_for_worktree(meta, cfg):
+                    continue
+            entry.unlink(missing_ok=True)
+            pruned.append(meta.name if meta else entry.stem)
     log_event("agent_worktree_pruned", count=len(pruned))
     return {"pruned": pruned, "count": len(pruned)}
 

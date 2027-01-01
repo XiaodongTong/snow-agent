@@ -520,6 +520,14 @@ def _format_hard_cap(seconds: int) -> str:
     return f"{seconds}s"
 
 
+@dataclass(eq=False)
+class _ActiveBash:
+    """Per-call foreground process state so multiple Bash calls can run concurrently."""
+
+    proc: subprocess.Popen[bytes] | None = None
+    interrupted: bool = False
+
+
 class BashTool:
     """The Bash tool for one workspace root; safely interruptible at any time.
 
@@ -544,10 +552,7 @@ class BashTool:
         self._turn_token: object | None = None
         self._env: dict[str, str | None] | None = None
         self._lock = threading.Lock()
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._starting = False
-        self._interrupt_pending = False
-        self._interrupted = False
+        self._active: set[_ActiveBash] = set()
 
     def set_env(self, env: dict[str, str | None] | None) -> None:
         """Set environment overrides (``None`` values unset inherited keys)."""
@@ -577,22 +582,21 @@ class BashTool:
     # ---- interruption -----------------------------------------------------------
 
     def interrupt(self) -> None:
-        """Terminate the running foreground command and its process group; idle is a no-op.
+        """Terminate all running foreground commands and their process groups; idle is a no-op.
 
-        Safe to call from the event-loop thread while ``execute`` runs on a
-        worker. If the command is still starting (spawned but not yet
-        registered), the kill is remembered and applied the moment it is
-        registered, so a just-started command never escapes.
+        Safe to call from the event-loop thread while ``execute`` runs on
+        worker threads. If a command is still starting (entered ``execute`` but
+        not yet registered its process), the interrupt is remembered on its
+        active entry and applied the moment it spawns, so no command escapes.
         """
         with self._lock:
-            proc = self._proc
-            if proc is None:
-                if self._starting:
-                    self._interrupt_pending = True
-                    self._interrupted = True
-                return
-            self._interrupted = True
-        self._kill_group(proc)
+            procs: list[subprocess.Popen[bytes]] = []
+            for active in self._active:
+                active.interrupted = True
+                if active.proc is not None:
+                    procs.append(active.proc)
+        for proc in procs:
+            self._kill_group(proc)
 
     def _kill_group(self, proc: subprocess.Popen[bytes]) -> None:
         """SIGTERM the group now and arm a watchdog that escalates to SIGKILL."""
@@ -667,17 +671,22 @@ class BashTool:
         timeout = params.get("timeout", DEFAULT_BASH_TIMEOUT_SECONDS)
         if params.get("background"):
             timeout = min(timeout, BACKGROUND_HANDOFF_SECONDS)
+        active = _ActiveBash()
         with self._lock:
             if tool_cancelled():
                 return {"ok": False, "error": {"code": "cancelled", "message": "Command stopped."}}
-            self._starting = True
-            self._interrupted = False
+            self._active.add(active)
         try:
             cwd = self._working_directory(params.get("workdir"))
             limit = None
             if self.run_limits is not None:
                 limit = params.get("background_timeout", self.run_limits.default)
-            return {"ok": True, "data": self._run(command, timeout, cwd, background_timeout=limit)}
+            return {
+                "ok": True,
+                "data": self._run(
+                    command, timeout, cwd, background_timeout=limit, active=active
+                ),
+            }
         except _ShellFailure as failure:
             return {
                 "ok": False,
@@ -685,10 +694,7 @@ class BashTool:
             }
         finally:
             with self._lock:
-                self._starting = False
-                self._proc = None
-                self._interrupt_pending = False
-                self._interrupted = False
+                self._active.discard(active)
 
     def _working_directory(self, workdir: str | None) -> Path:
         """The directory a command runs in.
@@ -754,6 +760,7 @@ class BashTool:
     def _run(
         self, command: str, timeout: int, cwd: Path | None = None, *,
         background_timeout: int | None = None,
+        active: _ActiveBash,
     ) -> dict[str, Any]:
         started_at = time.monotonic()
         try:
@@ -804,9 +811,8 @@ class BashTool:
         for reader in readers:
             reader.start()
         with self._lock:
-            self._proc = proc
-            interrupted_at_start = self._interrupt_pending
-            self._interrupt_pending = False
+            active.proc = proc
+            interrupted_at_start = active.interrupted
         if interrupted_at_start:
             # interrupt() raced with the startup; apply it now.
             self._kill_group(proc)
@@ -828,12 +834,13 @@ class BashTool:
                 effective_timeout = timeout
             else:
                 with self._lock:
-                    was_interrupted = self._interrupted or self._interrupt_pending
+                    was_interrupted = active.interrupted
                     turn_token = self._turn_token
                     if not was_interrupted and handoff:
                         # Hand off ownership atomically before releasing the lock
                         # so a racing interrupt() won't kill an adopted process.
-                        self._proc = None
+                        active.proc = None
+                        self._active.discard(active)
                 if was_interrupted:
                     self._kill_group(proc)
                     timed_out = False
@@ -875,7 +882,7 @@ class BashTool:
             with contextlib.suppress(OSError):
                 stream.close()
         with self._lock:
-            interrupted = self._interrupted
+            interrupted = active.interrupted
         return self._envelope(
             proc,
             out_buffer,
