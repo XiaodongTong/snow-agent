@@ -47,7 +47,7 @@
 
 ## 安装
 
-支持 macOS、Linux 和 Windows。通过 pip 安装需要 Python 3.10 或更高版本。[1.7.4 已发布至 PyPI](https://pypi.org/project/snow-agent/1.7.4/)。
+支持 macOS、Linux 和 Windows。通过 pip 安装需要 Python 3.10 或更高版本。[1.7.5 已发布至 PyPI](https://pypi.org/project/snow-agent/1.7.5/)。
 
 ```bash
 pip install snow-agent
