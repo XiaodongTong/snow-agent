@@ -49,7 +49,7 @@ def env_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pa
 
 
 def _run_args(repo: Path, config: Path, *options: str) -> tuple[str, ...]:
-    return "agent", "run", "--config", str(config), "--cwd", str(repo), *options
+    return "-p", "--config", str(config), "--cwd", str(repo), *options
 
 
 def _write_then_reply(monkeypatch: pytest.MonkeyPatch, path: str, reply: str) -> None:
@@ -65,7 +65,7 @@ def _write_then_reply(monkeypatch: pytest.MonkeyPatch, path: str, reply: str) ->
         ["agent", "worktree", "remove", "--help", "--json"],
         ["agent", "worktree", "prune", "--help", "--json"],
         ["agent", "chat", "--help"],
-        ["agent", "run", "--help"],
+        ["-p", "--help"],
     ],
 )
 def test_worktree_help_keeps_textual_and_sdks_unloaded(argv: list[str]) -> None:
@@ -98,8 +98,8 @@ def test_agent_help_exposes_worktree_subcommand_and_flags(
     code, out, _ = cli(capsys, "agent", "--help")
     assert code == 0 and "worktree" in out
 
-    for sub in ("chat", "run"):
-        code, out, _ = cli(capsys, "agent", sub, "--help")
+    for path in (("agent", "chat"), ("-p",)):
+        code, out, _ = cli(capsys, *path, "--help")
         assert code == 0
         assert "--worktree" in out
         assert "--worktree-base" in out

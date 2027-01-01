@@ -8,7 +8,7 @@ Covers:
 - ctrl+c scoping: terminates only the cancelled turn's background commands while
   leaving earlier completed turns' background commands alive to finish and notify
 - Resumed session detects orphaned background commands and informs the model
-- ``agent run`` waits for background commands, runs follow-up turns, outputs last
+- ``snow -p`` waits for background commands, runs follow-up turns, outputs last
   turn's reply, persists turns, and terminates all background commands on exit/cancel
 - ``GoalRunner`` holds verification until worker's background commands complete,
   while deterministic ``--check`` commands keep strict hard-timeout termination
@@ -503,13 +503,13 @@ async def _collect_turn(session: AgentSession, text: str) -> list[Any]:
     return [ev async for ev in session.run_turn(text, "k")]
 
 
-# ---- agent run integration --------------------------------------------------
+# ---- snow -p integration --------------------------------------------------
 
 
 def test_agent_run_waits_for_background_and_returns_final_reply(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``agent run`` waits for background Bash commands, feeds completion into a
+    """``snow -p`` waits for background Bash commands, feeds completion into a
     follow-up turn, returns the final turn's reply, and leaves no stray PIDs."""
     cfg_dir = tmp_path / "cfg"
     cfg_dir.mkdir()

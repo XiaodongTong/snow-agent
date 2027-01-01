@@ -320,7 +320,7 @@ def test_a_body_without_printable_text_is_dropped(delivered: list[tuple[str, str
     assert delivered == []
 
 
-# ---- agent run ------------------------------------------------------------------
+# ---- snow -p ------------------------------------------------------------------
 
 
 def test_run_finished_needs_a_terminal_stdout(
@@ -426,7 +426,7 @@ def _terminal_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _run_args(models_yaml: Path, workspace: Path, *extra: str) -> tuple[str, ...]:
-    return ("agent", "run", *extra, "--config", str(models_yaml), "--cwd", str(workspace))
+    return ("-p", *extra, "--config", str(models_yaml), "--cwd", str(workspace))
 
 
 def test_agent_run_tells_the_terminal_when_the_task_ends(

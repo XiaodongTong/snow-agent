@@ -1,6 +1,6 @@
 """CLI acceptance tests for the built-in agent commands (plan §1, §5).
 
-``agent run`` is exercised through two seams so no network and no provider
+``snow -p`` is exercised through two seams so no network and no provider
 HTTP call happens: ``snow_agent.core.agent_loop.build_adapter`` is
 patched with a scripted adapter (the real loop and workspace tools still
 run), and ``snow_agent.core.agent_runtime.session.assembly.build_root_session``
@@ -77,7 +77,7 @@ def json_out(capsys, *args: str) -> tuple[int, dict]:
 def models_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A two-entry models.yaml with a key file carrying the fake marker.
 
-    ``agent run`` persists finished turns into the configuration directory's
+    ``snow -p`` persists finished turns into the configuration directory's
     session store, so the fixture also isolates ``SNOW_AGENT_CONFIG_DIR``.
     """
     config_dir = tmp_path / "llm"
@@ -314,14 +314,14 @@ def test_agent_models_invalid_config_returns_envelope(
     assert payload["error"]["code"] == "model_config_invalid"
 
 
-# ---- agent run ----------------------------------------------------------------------
+# ---- snow -p ----------------------------------------------------------------------
 
 
 def test_agent_run_skips_terminal_stdin(monkeypatch, capsys) -> None:
     terminal = io.StringIO("must not be read")
     monkeypatch.setattr(terminal, "isatty", lambda: True)
     monkeypatch.setattr("sys.stdin", terminal)
-    code, payload = json_out(capsys, "agent", "run", "--json")
+    code, payload = json_out(capsys, "-p", "--json")
     assert code == 1 and payload["error"]["code"] == "invalid_arguments"
     assert terminal.tell() == 0
 
@@ -329,7 +329,7 @@ def test_agent_run_skips_terminal_stdin(monkeypatch, capsys) -> None:
 def test_agent_run_invalid_utf8(monkeypatch, capsys) -> None:
     stdin = io.TextIOWrapper(io.BytesIO(b"bad\xff"), encoding="utf-8", errors="surrogateescape")
     monkeypatch.setattr("sys.stdin", stdin)
-    code, payload = json_out(capsys, "agent", "run", "--json")
+    code, payload = json_out(capsys, "-p", "--json")
     assert code == 1 and payload["error"]["code"] == "invalid_task_input"
 
 
@@ -341,7 +341,7 @@ def test_agent_run_prompt_source(
     stdin = io.StringIO("ignored input" if escaped else prompt)
     monkeypatch.setattr("sys.stdin", stdin)
     code, payload = json_out(
-        capsys, "agent", "run", "--config", str(models_yaml), "--cwd", str(workspace),
+        capsys, "-p", "--config", str(models_yaml), "--cwd", str(workspace),
         "--json", *(["--", prompt] if escaped else []),
     )
     assert code == 0 and "goal" not in payload
@@ -369,7 +369,7 @@ def test_agent_run_json_exits_with_committed_reply_and_stops_leftover_bash(
     try:
         env = _chat_env(snow_config, endpoint)
         env["SNOW_AGENT_LOG_LEVEL"] = "INFO"
-        result = run_json(env, workspace, "agent", "run", "start a slow command")
+        result = run_json(env, workspace, "-p", "start a slow command")
         assert result.returncode == 0, result.stderr + result.stdout
         payload = json.loads(result.stdout)
         assert payload["ok"] is True and payload["reply"] == "answer ready"
@@ -417,7 +417,7 @@ def test_agent_run_survives_foreground_and_background_sigkill(workspace, snow_co
     endpoint = Endpoint()
     try:
         env = _chat_env(snow_config, endpoint)
-        result = run_json(env, workspace, "agent", "run", "check signal exits")
+        result = run_json(env, workspace, "-p", "check signal exits")
         assert result.returncode == 0, result.stderr + result.stdout
         payload = json.loads(result.stdout)
         assert payload["ok"] and payload["reply"] == "finished"
@@ -458,7 +458,7 @@ def test_run_timeout_reports_wait_then_delivers_result_to_model(
     monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
     code, out, err = cli(
-        capsys, "agent", "run", "--config", str(models_yaml), "--cwd", str(workspace),
+        capsys, "-p", "--config", str(models_yaml), "--cwd", str(workspace),
         "--json", "run a slow task",
     )
     assert code == 0
@@ -498,7 +498,7 @@ def harbor_run(models_yaml, workspace, monkeypatch, capsys):
         monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: adapter)
         started = time.monotonic()
         code, result = json_out(
-            capsys, "agent", "run", "--config", str(models_yaml), "--cwd", str(workspace),
+            capsys, "-p", "--config", str(models_yaml), "--cwd", str(workspace),
             "--timeout", f"{2.4 * _DEADLINE_SCALE}s", "--json", "run a task",
         )
         assert time.monotonic() - started < external_timeout
@@ -612,14 +612,14 @@ def test_run_deadline_before_first_commit_returns_error(harbor_run):
 
 
 def test_run_timeout_rejects_goal(capsys):
-    code, result = json_out(capsys, "agent", "run", "--timeout", "5s", "--goal", "--json", "task")
+    code, result = json_out(capsys, "-p", "--timeout", "5s", "--goal", "--json", "task")
     assert code == 1 and not result["ok"]
     assert result["error"]["code"] == "invalid_arguments"
 
 
 @pytest.mark.parametrize("duration", ["0s", "-1s", "inf", "nan", "9" * 400 + "s"])
 def test_run_timeout_rejects_invalid_durations(capsys, duration):
-    code, result = json_out(capsys, "agent", "run", "--timeout", duration, "--json", "task")
+    code, result = json_out(capsys, "-p", "--timeout", duration, "--json", "task")
     assert code == 1 and not result["ok"]
     assert result["error"]["code"] == "invalid_duration"
 
@@ -642,7 +642,7 @@ def test_run_deadline_text_mode_prints_reply_without_deadline_note(
     ])
     monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: adapter)
     code, out, err = cli(
-        capsys, "agent", "run", "--config", str(models_yaml), "--cwd", str(workspace),
+        capsys, "-p", "--config", str(models_yaml), "--cwd", str(workspace),
         "--timeout", f"{0.8 * _DEADLINE_SCALE}s", "run a task",
     )
     assert code == 0 and err == ""
@@ -660,7 +660,7 @@ def test_run_deadline_with_resumed_session_before_new_commit_returns_error(
     first_adapter = _ScriptedAdapter([_reply("first turn")])
     monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: first_adapter)
     code, first = json_out(
-        capsys, "agent", "run", "--config", str(models_yaml), "--cwd", str(workspace),
+        capsys, "-p", "--config", str(models_yaml), "--cwd", str(workspace),
         "--json", "first task",
     )
     assert code == 0 and first["ok"]
@@ -671,7 +671,7 @@ def test_run_deadline_with_resumed_session_before_new_commit_returns_error(
     second_adapter = _ScriptedAdapter([stalled_request])
     monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: second_adapter)
     code, second = json_out(
-        capsys, "agent", "run", "--config", str(models_yaml), "--cwd", str(workspace),
+        capsys, "-p", "--config", str(models_yaml), "--cwd", str(workspace),
         "--session", first["session_id"], "--timeout", f"{0.4 * _DEADLINE_SCALE}s",
         "--json", "second task",
     )
@@ -696,7 +696,7 @@ def test_run_json_wait_notice_requires_a_separate_terminal(
     monkeypatch.setattr(sys.stderr, "isatty", lambda: stderr_tty)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: stdout_tty)
     monkeypatch.setattr(services, "agent_run_task", run)
-    code, out, _ = cli(capsys, "agent", "run", "--json", "test")
+    code, out, _ = cli(capsys, "-p", "--json", "test")
     assert code == 0 and json.loads(out)["ok"]
 
 
@@ -708,8 +708,7 @@ def test_agent_run_json_happy_path_creates_file(
 ) -> None:
     code, out, err = cli(
         capsys,
-        "agent",
-        "run",
+        "-p",
         "--config",
         str(models_yaml),
         "--cwd",
@@ -753,8 +752,7 @@ def test_agent_run_text_mode_prints_reply_and_files(
 ) -> None:
     code, out, err = cli(
         capsys,
-        "agent",
-        "run",
+        "-p",
         "--config",
         str(models_yaml),
         "--cwd",
@@ -778,8 +776,7 @@ def test_agent_run_without_files_says_so(
     )
     code, out, _ = cli(
         capsys,
-        "agent",
-        "run",
+        "-p",
         "--config",
         str(models_yaml),
         "--cwd",
@@ -807,8 +804,7 @@ def test_agent_run_turn_failed_envelope_carries_files(
     )
     code, payload = json_out(
         capsys,
-        "agent",
-        "run",
+        "-p",
         "--config",
         str(models_yaml),
         "--cwd",
@@ -838,8 +834,7 @@ def test_agent_run_turn_cancelled_envelope(
     )
     code, payload = json_out(
         capsys,
-        "agent",
-        "run",
+        "-p",
         "--config",
         str(models_yaml),
         "--cwd",
@@ -958,8 +953,7 @@ models:
     monkeypatch.setattr(agent_loop, "build_adapter", factory)
     code, payload = json_out(
         capsys,
-        "agent",
-        "run",
+        "-p",
         "--config",
         str(yaml_path),
         "--model",
@@ -982,8 +976,7 @@ def test_agent_run_unknown_model_returns_model_not_found(
 ) -> None:
     code, payload = json_out(
         capsys,
-        "agent",
-        "run",
+        "-p",
         "--config",
         str(models_yaml),
         "--cwd",
@@ -1006,8 +999,7 @@ def test_agent_run_invalid_workspace(
 ) -> None:
     code, payload = json_out(
         capsys,
-        "agent",
-        "run",
+        "-p",
         "--config",
         str(models_yaml),
         "--cwd",
@@ -1024,8 +1016,7 @@ def test_agent_run_empty_task(
 ) -> None:
     code, payload = json_out(
         capsys,
-        "agent",
-        "run",
+        "-p",
         "--config",
         str(models_yaml),
         "--cwd",
@@ -1045,12 +1036,12 @@ def test_agent_chat_non_interactive_returns_structured_error(capsys) -> None:
     code, out, err = cli(capsys, "agent", "chat")
     assert code == 1
     assert "agent_chat_not_interactive" in err
-    assert "agent run" in err
+    assert "snow -p" in err
 
     code, payload = json_out(capsys, "agent", "chat", "--json")
     assert code == 1
     assert payload["error"]["code"] == "agent_chat_not_interactive"
-    assert any("agent run" in step for step in payload["error"]["next_steps"])
+    assert any("snow -p" in step for step in payload["error"]["next_steps"])
 
     code, out, err = cli(capsys, "agent", "chat", "--no-input")
     assert code == 1
@@ -1060,9 +1051,9 @@ def test_agent_chat_non_interactive_returns_structured_error(capsys) -> None:
 # ---- help contract -------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("path", [(), ("chat",), ("run",)])
+@pytest.mark.parametrize("path", [("agent",), ("agent", "chat"), ("-p",)])
 def test_history_tools_in_help(capsys, path):
-    code, out, _ = cli(capsys, "agent", *path, "--help")
+    code, out, _ = cli(capsys, *path, "--help")
     assert code == 0 and "HistorySearch" in out and "HistoryRead" in out
 
 
@@ -1070,7 +1061,7 @@ def test_agent_group_help_contract(capsys) -> None:
     code, out, _ = cli(capsys, "agent", "--help")
     assert code == 0
     assert "SUBCOMMANDS" in out
-    for name in ("providers", "setup", "models", "rules", "search", "sessions", "chat", "run"):
+    for name in ("providers", "setup", "models", "rules", "search", "sessions", "chat"):
         assert name in out
 
     # A bare group shows the group help.
@@ -1084,7 +1075,7 @@ def test_agent_group_help_contract(capsys) -> None:
 
 
 def test_agent_run_help_contract(capsys) -> None:
-    code, out, _ = cli(capsys, "agent", "run", "--help")
+    code, out, _ = cli(capsys, "-p", "--help")
     assert code == 0
     assert "[PROMPT]" in out and "stdin" in out
     assert "--config PATH" in out and "--model ID" in out and "--cwd PATH" in out
@@ -1103,7 +1094,7 @@ def test_agent_run_help_contract(capsys) -> None:
     assert "agent_sessions.sqlite3" in out
     assert "task list" not in out
 
-    code, payload = json_out(capsys, "help", "agent", "run", "--format", "json")
+    code, payload = json_out(capsys, "help", "-p", "--format", "json")
     assert code == 0
     assert len(payload["arguments"]) == 1
     prompt = payload["arguments"][0]
@@ -1226,7 +1217,7 @@ def test_agent_help_examples_are_executable(
         ("agent", "sessions", "show"),
         ("agent", "sessions", "delete"),
         ("agent", "chat"),
-        ("agent", "run"),
+        ("-p",),
     ):
         decl = find_command(path)
         for example in decl.examples:
@@ -1307,8 +1298,7 @@ def test_key_material_never_reaches_output_or_logs(
     )
     code, out, err = cli(
         capsys,
-        "agent",
-        "run",
+        "-p",
         "--config",
         str(models_yaml),
         "--cwd",
@@ -1337,7 +1327,7 @@ def test_non_interactive_provider_setup_and_run_flow(
     monkeypatch: pytest.MonkeyPatch,
     capsys,
 ) -> None:
-    """Acceptance #5: discover via --help -> agent providers -> agent setup -> agent run."""
+    """Acceptance #5: discover via --help -> agent providers -> agent setup -> snow -p."""
     import types
 
     from snow_agent.cli import app as cli_app
@@ -1457,8 +1447,7 @@ def test_non_interactive_provider_setup_and_run_flow(
     # 5. Run a single-turn task using the saved configuration
     code, run_out, run_err = cli(
         capsys,
-        "agent",
-        "run",
+        "-p",
         "--cwd",
         str(workspace),
         "Write the summary",
@@ -1639,8 +1628,7 @@ def test_non_interactive_setup_and_run_in_headless_subprocess(
                 sys.executable,
                 "-m",
                 "snow_agent",
-                "agent",
-                "run",
+                "-p",
                 "Say hello",
                 "--cwd",
                 str(ws),

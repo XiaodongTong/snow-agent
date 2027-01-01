@@ -51,7 +51,7 @@
 
   | 目标 | 启动（新会话） | 续接 | 取消阶梯 | 探测门槛 |
   | --- | --- | --- | --- | --- |
-  | `snow` | Worker 的 Python 解释器运行 `-m snow_agent agent run --cwd <项目> --json`，从标准输入读取提示词 | 显式 `--session ID`，待恢复请求直接续接，不重复发送任务 | SIGINT→SIGKILL | 本地默认模型配置和密钥可读 |
+  | `snow` | Worker 的 Python 解释器运行 `-m snow_agent snow -p --cwd <项目> --json`，从标准输入读取提示词 | 显式 `--session ID`，待恢复请求直接续接，不重复发送任务 | SIGINT→SIGKILL | 本地默认模型配置和密钥可读 |
   | `codex` | `codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -C <项目> --add-dir <任务目录> -`，提示词走 stdin | `codex exec resume <session-id> --json --skip-git-repo-check -`（拒绝 `-C`/沙盒旗标，继承原会话策略） | SIGTERM→SIGKILL | `codex login status` 已登录 |
   | `opencode` | `opencode run --format json --auto`，提示词走 stdin | `run -s <session-id> --format json --auto` | SIGTERM→SIGKILL，随后经 `opencode api session.interrupt` 中断原生会话 | 有存储凭据（`--auto` 自动批准 ask，不依赖配置白名单） |
   | `claude-code` | `claude -p --output-format stream-json --verbose --permission-mode bypassPermissions`，提示词走 stdin | `-p --resume <session-id>`（沿用同一会话） | SIGTERM→SIGKILL | `claude auth status` loggedIn |
@@ -69,7 +69,7 @@
 
   各目标的实测依据、无人值守风险与凭据形态见 [外部 Agent 委派能力调研](agent-delegation-research/README.md)。
 
-- **委派选模**。显式传入任意选模参数时，整次任务使用调用方的选择。否则按执行端 `task_config.yaml` 中该目标的候选顺序尝试。未配置或列表为空时，沿用目标自身的选择。新提交在执行设备完成幂等检查后，将当前选择和后续候选原子写入任务目录的 `model-selection.json`。Worker 在候选启动失败或轮次失败时记录 `model_fallback` 并按顺序推进，详见[委派模型优先级](cli-usage.md#委派模型优先级)。
+- **委派选模**。显式传入任意选模参数时，整次任务使用调用方的选择。否则按执行端 `config.yaml` 的 `task_config` 段中该目标的候选顺序尝试。未配置或列表为空时，沿用目标自身的选择。新提交在执行设备完成幂等检查后，将当前选择和后续候选原子写入任务目录的 `model-selection.json`。Worker 在候选启动失败或轮次失败时记录 `model_fallback` 并按顺序推进，详见[委派模型优先级](cli-usage.md#委派模型优先级)。
 
 - **ZCode 供应商与模型**。ZCode 优先使用当前账号和套餐下仍可用的桌面模型及思考档位。没有匹配项时，先取 Start Plan 实时可用的第一项，再取已连接的个人或团队 Coding Plan 目录第一项。指定型号时，优先用实际授予该型号的 Start Plan，否则使用已连接的 Coding Plan。目录尚未收录的新 ID 可直接交给已连接的 Coding Plan，由服务端判定。已知型号在当前套餐不可用时返回 `model_unavailable`。两种套餐都不可用或账号不可读时返回可恢复的 `agent_account_unavailable`。Start Plan 的授权模型只来自有效套餐上的 `model:` capabilities，并按生效目录做大小写无关归一；目录尚未收录的授予 ID 保留，显示名不增加模型。`known_models` 只是版本目录候选。目录按数据根、平台、Desktop 版本和端点读取 `~/.zcode/v2/runtime/provider/<platform>/<version>/endpoint-<hash>/zcode-builtin.json`；该文件缺失或无效时回退安装包目录并标注来源，同一 revision 内容冲突时采用安装包。`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 优先于自动定位。`delegate models --agent zcode` 复用同一只读路径（不创建会话、不发送模型请求、不写任务配置）。缺失登录或 `doctor` 无法运行时给出具体诊断。请求凭据在每轮刷新并写入私有临时配置，结束/取消后清理，崩溃残留在下一次启动同任务时清理；每轮把解析到的非敏感凭据到期时间（`credential_expires_at`）记录在 `attempts` 表中供诊断（不保存密钥或令牌本身）。轮次中途因网关凭据过期（`1003 / Authorization Token已过期`）退出时，Worker 立即重新解析新凭据并以 `--resume <session-id>`（已持久化会话）或 `--continue`（未产生信封时续接当前目录最新会话）原地续跑，创建 `credential_recovery` 轮次与 `credential_expired_recovery` 步骤记录，不消耗执行失败重试预算；跨越多次 token 寿命的长任务可持续完成，但新凭据起跑后连续快速同类失败会收敛为 `failed`（`credential_expired`）并附人工处理指引。共享默认配置不变。当前平台依赖完整 macOS Desktop 安装；具体账号、目录及单任务覆盖证据见 [ZCode 选模调研](agent-delegation-research/model-selection.md)。
 
@@ -97,6 +97,6 @@ Daemon 与 Worker 是独立进程；Loop 内嵌于 Worker，Adapter 接口与业
 
 ## 委派代码边界
 
-任务投影和 live/archive 分页由 `core/task_queries.py` 负责，`core/delegation.py` 负责提交、恢复决策和重试状态。停止流程在 `core/task_stop.py` 中按锁、进程身份、停止验证、Git 回滚和状态结算的顺序处理。`core/task_addenda.py` 管理追加指令快照和投递记录，`runtime/worker_addenda.py` 负责轮中投递与补轮，`core/agent_steer.py` 提供 `agent run --steer-socket` 的本机通道。Worker 持锁并控制阶段顺序：`runtime/worker.py` 是阶段机本体，`runtime/worker_pending.py` 承载 preflight 把工作区既有未提交改动交给 Agent 提交的待提交轮次，`runtime/worker_signals.py` 是阶段抛出的停止 / 阻塞信号，`runtime/worker_process.py` 封装文件锁与接管进程组的观察。中断提交的意图匹配由 `core/task_git.py` 提供，IPC 和恢复共用同一校验。
+任务投影和 live/archive 分页由 `core/task_queries.py` 负责，`core/delegation.py` 负责提交、恢复决策和重试状态。停止流程在 `core/task_stop.py` 中按锁、进程身份、停止验证、Git 回滚和状态结算的顺序处理。`core/task_addenda.py` 管理追加指令快照和投递记录，`runtime/worker_addenda.py` 负责轮中投递与补轮，`core/agent_steer.py` 提供 `snow -p --steer-socket` 的本机通道。Worker 持锁并控制阶段顺序：`runtime/worker.py` 是阶段机本体，`runtime/worker_pending.py` 承载 preflight 把工作区既有未提交改动交给 Agent 提交的待提交轮次，`runtime/worker_signals.py` 是阶段抛出的停止 / 阻塞信号，`runtime/worker_process.py` 封装文件锁与接管进程组的观察。中断提交的意图匹配由 `core/task_git.py` 提供，IPC 和恢复共用同一校验。
 
 `core/task_schema.py` 管理 SQLite 定义、版本校验、备份和连续迁移；`TaskStore` 持有连接与业务事务，队列领取、幂等键和序列计数仍在各自的同一事务内更新。

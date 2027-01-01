@@ -1,5 +1,5 @@
 """Declarations of the ``agent search`` commands: list, add, choose and remove
-the WebSearch providers whose credentials live in ``search.yaml``."""
+the WebSearch providers whose credentials live in ``config.yaml`` under ``web_search``."""
 
 from __future__ import annotations
 
@@ -19,8 +19,8 @@ AGENT_SEARCH_LIST = _leaf(
     details=(
         "Lists every connected search provider with its configuration state and"
         " the default marker, plus any configured id this build cannot use."
-        " Reads the search configuration (search.yaml in the configuration"
-        " directory) metadata only: key files are not read and no network access"
+        " Reads web_search metadata in config.yaml only. Key files are"
+        " not read and no network access"
         f" happens. Supported providers: {_SEARCH_IDS}."
     ),
     options=(),
@@ -32,7 +32,7 @@ AGENT_SEARCH_LIST = _leaf(
         " configured, default, key_source}], unrecognized:[{id}]}."
     ),
     errors=(
-        ("search_config_invalid", "The search.yaml is not valid YAML or is malformed."),
+        ("search_config_invalid", "Check the web_search section in config.yaml."),
     ),
     side_effects="None; reads the search configuration file only.",
     next_steps=(_SEARCH_ADD, "snow-agent agent search default ID"),
@@ -47,7 +47,7 @@ AGENT_SEARCH_ADD = _leaf(
         " [--api-key-stdin | --api-key-file PATH]"
     ),
     details=(
-        "Stores the API key of one WebSearch provider in search.yaml"
+        "Stores the API key of one WebSearch provider in the web_search section of config.yaml"
         " (configuration directory, POSIX mode 0600). The key is read from standard"
         " input (--api-key-stdin, saved inline) or referenced from a key file"
         " (--api-key-file PATH, saved as api_key_file); secrets are never"
@@ -103,16 +103,16 @@ AGENT_SEARCH_ADD = _leaf(
             "invalid_arguments",
             "Both --api-key-stdin and --api-key-file were given.",
         ),
-        ("search_config_invalid", "The existing search.yaml could not be parsed for merging."),
+        ("search_config_invalid", "Cannot merge web_search in config.yaml."),
     ),
     side_effects=(
-        "Atomically writes the provider entry to search.yaml (POSIX mode 0600) in the"
+        "Atomically writes the provider entry to the web_search section of config.yaml (POSIX mode 0600) in the"
         " configuration directory."
     ),
     next_steps=(
         "snow-agent agent search list",
         "snow-agent agent search default ID",
-        "snow-agent agent run 'Search the web for the latest httpx release notes'",
+        "snow -p 'Search the web for the latest httpx release notes'",
     ),
 )
 
@@ -122,7 +122,7 @@ AGENT_SEARCH_DEFAULT = _leaf(
     summary="Choose which configured search provider WebSearch tries first.",
     usage="snow-agent agent search default PROVIDER",
     details=(
-        "Records PROVIDER as default_provider in search.yaml. WebSearch tries"
+        "Records PROVIDER as default_provider in the web_search section of config.yaml. WebSearch tries"
         " the default first and, when it fails with a service fault (rate"
         " limit, unreachable, rejected key, exhausted quota, server error),"
         " the remaining configured providers in turn. With a single provider"
@@ -146,9 +146,9 @@ AGENT_SEARCH_DEFAULT = _leaf(
             "search_provider_not_configured",
             "The provider has no stored credential; configure it with 'agent search add'.",
         ),
-        ("search_config_invalid", "The search.yaml could not be parsed for merging."),
+        ("search_config_invalid", "Cannot merge web_search in config.yaml."),
     ),
-    side_effects="Atomically rewrites search.yaml in the configuration directory.",
+    side_effects="Atomically rewrites the web_search section of config.yaml in the configuration directory.",
     next_steps=("snow-agent agent search list",),
 )
 
@@ -158,7 +158,7 @@ AGENT_SEARCH_REMOVE = _leaf(
     summary="Delete a search provider's stored credential.",
     usage="snow-agent agent search remove PROVIDER",
     details=(
-        "Deletes the provider entry from search.yaml. When the removed provider"
+        "Deletes the provider entry from the web_search section of config.yaml. When the removed provider"
         " was the default and exactly one connected provider remains, that one"
         " becomes the default; otherwise the first remaining entry is used"
         " first. The key file of a removed entry is not deleted. No network"
@@ -178,9 +178,9 @@ AGENT_SEARCH_REMOVE = _leaf(
             "search_provider_not_configured",
             "No entry with this id is configured.",
         ),
-        ("search_config_invalid", "The search.yaml could not be parsed for merging."),
+        ("search_config_invalid", "Cannot merge web_search in config.yaml."),
     ),
-    side_effects="Atomically rewrites search.yaml in the configuration directory.",
+    side_effects="Atomically rewrites the web_search section of config.yaml in the configuration directory.",
     next_steps=("snow-agent agent search list",),
 )
 
@@ -191,7 +191,7 @@ AGENT_SEARCH = CommandDecl(
     usage="snow-agent agent search SUBCOMMAND [OPTIONS]",
     details=(
         "The built-in agent's WebSearch tool searches through providers the"
-        " user configures with their own API keys, stored in search.yaml in the"
+        " user configures with their own API keys, stored in the web_search section of config.yaml in the"
         " configuration directory. List the supported providers, add or update"
         " a credential (the key on standard input or in a file), choose the"
         " default provider and remove one. Every command works non-interactively"

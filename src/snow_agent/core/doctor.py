@@ -289,7 +289,7 @@ def _check_config_dir() -> dict[str, Any]:
             "warn",
             f"{root} does not exist yet.",
             details={"path": str(root)},
-            next_steps=("Run 'snow-agent init' to create the configuration directory.",),
+            next_steps=("Snow creates the configuration directory when saving settings.",),
         )
     if pp.WINDOWS and is_symlink_or_junction(root):
         return _check(
@@ -597,7 +597,7 @@ def _check_search() -> list[dict[str, Any]]:
 
     checks: list[dict[str, Any]] = []
     try:
-        config = load_search_config()
+        config = load_search_config(migrate=False)
         broken: SnowError | None = None
     except SnowError as err:
         config = None
@@ -606,28 +606,28 @@ def _check_search() -> list[dict[str, Any]]:
         return [
             _check(
                 "search.config",
-                "search.yaml",
+                "config.yaml / web_search",
                 "fail",
                 broken.message,
                 details={"code": broken.code},
                 next_steps=broken.next_steps,
             ),
-            _check("search.credentials", "Search credentials", "skip", "search.yaml is broken."),
+            _check("search.credentials", "Search credentials", "skip", "Invalid web_search settings."),
         ]
     if not config.entries and not config.unknown_ids:
         missing_note = (
             "No search provider configured."
-            if not config.config_path.is_file()
-            else "search.yaml exists but configures no connected provider."
+            if not config.section_present
+            else "config.yaml / web_search exists but configures no connected provider."
         )
         return [
             _check(
                 "search.config",
-                "search.yaml",
+                "config.yaml / web_search",
                 "warn",
                 missing_note,
                 next_steps=(
-                    "Configure one with 'snow-agent agent search add <provider>';"
+                    "Configure one with 'snow-agent agent search add --provider ID --api-key-stdin';"
                     " WebSearch stays unavailable until then.",
                 ),
             ),
@@ -646,7 +646,7 @@ def _check_search() -> list[dict[str, Any]]:
     checks.append(
         _check(
             "search.config",
-            "search.yaml",
+            "config.yaml / web_search",
             status,
             summary,
             details={"config_path": str(config.config_path)},
@@ -666,7 +666,7 @@ def _check_search() -> list[dict[str, Any]]:
                 "fail",
                 f"Missing key material for: {', '.join(missing_keys)}.",
                 details={"missing": missing_keys},
-                next_steps=("Re-run 'snow-agent agent search add <provider>'.",),
+                next_steps=("Re-run 'snow-agent agent search add --provider ID --api-key-stdin'.",),
             )
         )
     else:

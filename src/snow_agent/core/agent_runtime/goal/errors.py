@@ -30,12 +30,12 @@ def budget_next_steps(stop_reason: str | None) -> tuple[str, ...]:
     if stop_reason == "max_rounds_reached":
         steps.append(
             "Re-run with the same session and a higher budget, e.g."
-            " snow-agent agent run --goal ... --session <id> --max-rounds 16."
+            " snow -p --goal ... --session <id> --max-rounds 16."
         )
     elif stop_reason == "max_duration_reached":
         steps.append(
             "Re-run with the same session and a higher budget, e.g."
-            " snow-agent agent run --goal ... --session <id> --max-duration 1h."
+            " snow -p --goal ... --session <id> --max-duration 1h."
         )
     elif stop_reason == "max_stalls_reached":
         steps.append("Inspect details.goal; stalled rounds repeated the same failure.")

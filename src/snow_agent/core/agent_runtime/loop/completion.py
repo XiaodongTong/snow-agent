@@ -198,7 +198,7 @@ def _evaluate_turn_completion(
     if task.wait_cancelled:
         err = SnowError(
             "turn_cancelled",
-            "The agent run was cancelled while waiting for background work.",
+            "The task was cancelled while waiting for background work.",
             next_steps=("Run the task again, or submit a smaller one.",),
             details={"files": list(task.files)},
         )
@@ -217,7 +217,7 @@ def _evaluate_turn_completion(
     if expired and not task.committed:
         err = SnowError(
             "agent_run_timeout",
-            "The agent run reached its deadline before committing a reply.",
+            "The task reached its deadline before committing a reply.",
             details={"files": list(task.files)},
         )
         attach_requested_usage(err.details, usage)

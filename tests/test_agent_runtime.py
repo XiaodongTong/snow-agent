@@ -323,7 +323,7 @@ def test_same_task_and_skill_parity_across_runtime_cli_and_tui(
     monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: cli_adapter)
     rc = run_cli(
         [
-            "agent", "run", "--config", str(cfg_path), "--cwd", str(ws_cli),
+            "-p", "--config", str(cfg_path), "--cwd", str(ws_cli),
             "/greet world", "--json",
         ]
     )
@@ -349,7 +349,7 @@ def test_same_task_and_skill_parity_across_runtime_cli_and_tui(
     import io
     monkeypatch.setattr(sys, "stdin", io.StringIO("/greet world"))
     rc_stdin = run_cli(
-        ["agent", "run", "--config", str(cfg_path), "--cwd", str(ws_stdin)]
+        ["-p", "--config", str(cfg_path), "--cwd", str(ws_stdin)]
     )
     assert rc_stdin == 0
     out_text = capsys.readouterr().out

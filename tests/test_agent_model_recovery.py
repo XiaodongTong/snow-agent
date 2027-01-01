@@ -445,7 +445,7 @@ def test_cli_budget_block_requires_manual_resume_without_rerunning_the_tool(tmp_
 
     def run(*args: str):
         result = subprocess.run(
-            [sys.executable, "-m", "snow_agent", "agent", "run", *args, "--json"],
+            [sys.executable, "-m", "snow_agent", "-p", *args, "--json"],
             env=env, cwd=tmp_path, stdin=subprocess.DEVNULL, capture_output=True,
             check=False, timeout=15,
         )

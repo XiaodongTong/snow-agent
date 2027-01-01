@@ -1,4 +1,4 @@
-"""CLI handlers for the top-level general commands: ``help``, ``init``,
+"""CLI handlers for the top-level general commands: ``help``,
 ``skill`` and ``upgrade``, plus the help and version rendering the dispatcher
 uses for ``--help`` and ``--version`` at every level."""
 
@@ -43,17 +43,6 @@ def render_help_for(path: tuple[str, ...], options: dict[str, str | bool]) -> in
 def _cmd_help(parsed: ParsedInvocation) -> int:
     words = parsed.arguments.get("PATH") or []
     return render_help_for(tuple(words), parsed.options)
-
-
-def _cmd_init(parsed: ParsedInvocation) -> int:
-    result = services.init_config()
-    if parsed.options.get("--json"):
-        emit_json(success_envelope(result))
-        return 0
-    state = "Initialized" if result["created"] else "Already initialized"
-    print(f"{state}: {result['config_file']}")
-    print("  next: snow-agent daemon start")
-    return 0
 
 
 def _cmd_skill(parsed: ParsedInvocation) -> int:
@@ -118,7 +107,6 @@ def _render_upgrade(result: dict) -> str:
 
 HANDLERS: dict[tuple[str, ...], Callable[[ParsedInvocation], int]] = {
     ("help",): _cmd_help,
-    ("init",): _cmd_init,
     ("skill",): _cmd_skill,
     ("upgrade",): _cmd_upgrade,
 }

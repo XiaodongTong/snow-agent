@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 
 from snow_agent.cli.app import run_cli
-from snow_agent.core.config import ConfigStore
 
 KEY_MARKER = "sk-super-secret-key-material"
 
@@ -46,12 +45,6 @@ def _write_models_yaml(path: Path, *, key_marker: str) -> Path:
     return models
 
 
-def _register_command() -> None:
-    store = ConfigStore()
-    store.init()
-    store.add_command("git", "/usr/bin/git", None)
-
-
 # ---- config path ----------------------------------------------------------------
 
 
@@ -65,7 +58,7 @@ def test_config_path_zero_side_effects_on_empty_dir(
     assert payload["config_dir_source"] == "env:SNOW_AGENT_CONFIG_DIR"
     paths = payload["paths"]
     assert set(paths) >= {
-        "config_file", "models_file", "rules_file", "search_file",
+        "config_file", "models_file", "rules_file",
         "tasks_db", "jobs_db", "catalog_cache", "daemon_pid", "logs_dir", "tasks_dir",
     }
     assert all(info["exists"] is False for info in paths.values())
@@ -79,10 +72,10 @@ def test_config_path_text_mode_marks_existing_files(
     snow_config: Path, capsys: pytest.CaptureFixture
 ) -> None:
     snow_config.mkdir(parents=True)
-    (snow_config / "config.json").write_text("{}", encoding="utf-8")
+    (snow_config / "config.yaml").write_text("{}", encoding="utf-8")
     assert run_cli(["config", "path"]) == 0
     out = capsys.readouterr().out
-    assert "config dir:" in out and "config.json [exists" in out
+    assert "config dir:" in out and "config.yaml [exists" in out
     assert "[missing]" in out  # the rest of the store was never created
 
 
@@ -102,7 +95,7 @@ def test_config_show_full_json_contract(
     snow_config: Path, capsys: pytest.CaptureFixture
 ) -> None:
     snow_config.mkdir(parents=True)
-    _register_command()
+    (snow_config / "config.yaml").write_text("task_config: {snow: [{model: local}]}")
     _write_models_yaml(snow_config, key_marker=KEY_MARKER)
     assert run_cli(["config", "show", "--json"]) == 0
     payload = _json(capsys)
@@ -117,7 +110,7 @@ def test_config_show_full_json_contract(
     }
     effective = payload["effective"]
     assert "hosts" not in effective
-    assert effective["commands"]["count"] == 1
+    assert effective["task_config"]["agents"]["snow"] == [{"model": "local"}]
     models = effective["models"]
     assert models["status"] == "ok"
     assert models["default_model"] == "prov/m-1"
@@ -132,7 +125,7 @@ def test_config_show_full_json_contract(
         "model_count": 1,
         "header_names": ["X-Custom-Token"],
     }
-    assert effective["search"]["status"] == "missing"
+    assert effective["web_search"]["status"] == "missing"
     assert effective["jobs"]["status"] == "missing"
     assert effective["daemon"]["running"] is False
 
@@ -141,7 +134,7 @@ def test_config_show_is_fully_redacted(
     snow_config: Path, capsys: pytest.CaptureFixture
 ) -> None:
     snow_config.mkdir(parents=True)
-    _register_command()
+    (snow_config / "config.yaml").write_text("task_config: {snow: [{model: local}]}")
     _write_models_yaml(snow_config, key_marker=KEY_MARKER)
     # A URL-shaped env value carries userinfo that must be stripped.
     import os
@@ -183,7 +176,7 @@ def test_config_show_survives_broken_models_yaml(
     snow_config: Path, capsys: pytest.CaptureFixture
 ) -> None:
     snow_config.mkdir(parents=True)
-    _register_command()
+    (snow_config / "config.yaml").write_text("task_config: {snow: [{model: local}]}")
     (snow_config / "models.yaml").write_text("{{{ not yaml", encoding="utf-8")
     assert run_cli(["config", "show", "--json"]) == 0
     payload = _json(capsys)
@@ -191,18 +184,18 @@ def test_config_show_survives_broken_models_yaml(
     assert effective["models"]["status"] == "invalid"
     assert effective["models"]["error"]["code"]
     # Every other section still renders.
-    assert effective["commands"]["status"] == "ok"
+    assert effective["task_config"]["status"] == "ok"
     assert effective["daemon"]["running"] is False
 
 
-def test_config_show_reports_broken_config_json_in_commands(
+def test_config_show_reports_broken_main_yaml(
     snow_config: Path, capsys: pytest.CaptureFixture
 ) -> None:
     snow_config.mkdir(parents=True)
-    (snow_config / "config.json").write_text("not json at all", encoding="utf-8")
+    (snow_config / "config.yaml").write_text("bad: [", encoding="utf-8")
     assert run_cli(["config", "show", "--json"]) == 0
     effective = _json(capsys)["effective"]
-    assert effective["commands"]["status"] == "invalid"
+    assert effective["task_config"]["status"] == "invalid"
 
 
 def test_config_show_config_overrides_models_path(

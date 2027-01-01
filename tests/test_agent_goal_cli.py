@@ -1,4 +1,4 @@
-"""CLI acceptance tests for ``agent run --goal``.
+"""CLI acceptance tests for ``snow -p --goal``.
 
 Real agent sessions and workspace tools run with a scripted
 ``build_adapter`` seam (no network): the fixture hands out one scripted
@@ -189,7 +189,7 @@ def adapter_scripts(monkeypatch: pytest.MonkeyPatch):
 
 def test_extra_prompt_rejected_in_goal_mode(models_yaml: Path, capsys) -> None:
     code, payload = json_out(
-        capsys, "agent", "run", "x", "--goal", "y", "--config", str(models_yaml), "--json"
+        capsys, "-p", "x", "--goal", "y", "--config", str(models_yaml), "--json"
     )
     assert code == 1
     assert payload["error"]["code"] == "unexpected_argument"
@@ -197,7 +197,7 @@ def test_extra_prompt_rejected_in_goal_mode(models_yaml: Path, capsys) -> None:
 
 def test_task_with_goal_only_option_rejected(models_yaml: Path, capsys) -> None:
     code, payload = json_out(
-        capsys, "agent", "run", "x", "--check", "true", "--config", str(models_yaml), "--json"
+        capsys, "-p", "x", "--check", "true", "--config", str(models_yaml), "--json"
     )
     assert code == 1
     assert payload["error"]["code"] == "invalid_arguments"
@@ -206,14 +206,14 @@ def test_task_with_goal_only_option_rejected(models_yaml: Path, capsys) -> None:
 @pytest.mark.parametrize("args", [[], ["--goal"], ["--goal", "--continue"]])
 def test_missing_prompt_rejected(args, monkeypatch, capsys) -> None:
     monkeypatch.setattr("sys.stdin", io.StringIO())
-    code, payload = json_out(capsys, "agent", "run", *args, "--json")
+    code, payload = json_out(capsys, "-p", *args, "--json")
     assert code == 1
     assert payload["error"]["code"] == "invalid_arguments"
 
 
 def test_no_review_without_check_rejected(models_yaml: Path, capsys) -> None:
     code, payload = json_out(
-        capsys, "agent", "run", "--goal", "x", "--no-review", "--config", str(models_yaml), "--json"
+        capsys, "-p", "--goal", "x", "--no-review", "--config", str(models_yaml), "--json"
     )
     assert code == 1
     assert payload["error"]["code"] == "invalid_arguments"
@@ -227,7 +227,7 @@ def test_budget_out_of_range_rejected(models_yaml: Path, capsys) -> None:
         ("--check-timeout", "0"),
     ):
         code, payload = json_out(
-            capsys, "agent", "run", "--goal", "x", *extra, "--config", str(models_yaml), "--json"
+            capsys, "-p", "--goal", "x", *extra, "--config", str(models_yaml), "--json"
         )
         assert code == 1, extra
         assert payload["error"]["code"] == "invalid_arguments"
@@ -255,7 +255,7 @@ def test_goal_achieved_with_check_no_review(
     )
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         *([] if redirected else [objective]), "--goal",
         "--check", "test -s summary.md",
         "--no-review",
@@ -299,7 +299,7 @@ def test_goal_two_checks_run_in_declared_order(
     )
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--goal", "create a.md and b.md",
         "--check", "test -s a.md",
         "--check", "test -s b.md",
@@ -333,7 +333,7 @@ def test_goal_retries_after_failed_check(
     )
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--goal", "summary.md must contain FIXED",
         "--check", "grep -q FIXED summary.md",
         "--no-review",
@@ -365,7 +365,7 @@ def test_text_mode_renders_goal_summary(
     )
     code, out, err = cli(
         capsys,
-        "agent", "run",
+        "-p",
         "--goal", "create summary.md",
         "--check", "test -s summary.md",
         "--no-review",
@@ -389,7 +389,7 @@ def test_goal_empty_worker_reply_keeps_stop_details_and_files(
 ) -> None:
     adapter_scripts(lambda e: StepAdapter(e, [("write", "work.txt", "x"), ("say", "  ")]))
     code, payload = json_out(
-        capsys, "agent", "run", "--goal", "task", "--config", str(models_yaml),
+        capsys, "-p", "--goal", "task", "--config", str(models_yaml),
         "--cwd", str(workspace), "--json",
     )
     assert code == 1 and payload["error"]["code"] == "model_empty_response"
@@ -415,7 +415,7 @@ def test_goal_max_rounds_guard(
     )
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--goal", "impossible goal",
         "--check", "echo run-$RANDOM >&2; exit 1",
         "--no-review",
@@ -452,7 +452,7 @@ def test_goal_malformed_budget_values_rejected(models_yaml: Path, capsys) -> Non
     ):
         code, payload = json_out(
             capsys,
-            "agent", "run",
+            "-p",
             "--goal", "x", flag, value, "--config", str(models_yaml), "--json",
         )
         assert code == 1, (flag, value)
@@ -470,7 +470,7 @@ def test_goal_max_stalls_guard(
     )
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--goal", "impossible goal",
         "--check", "echo same-failure >&2; exit 1",
         "--no-review",
@@ -512,7 +512,7 @@ def test_goal_reviewer_achieved_without_checks(
     )
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--goal", "create summary.md",
         "--config", str(models_yaml),
         "--cwd", str(workspace),
@@ -561,7 +561,7 @@ def test_goal_reviewer_continue_then_achieved(
     )
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--goal", "create a.md and b.md",
         "--config", str(models_yaml),
         "--cwd", str(workspace),
@@ -596,7 +596,7 @@ def test_goal_reviewer_blocked_stops_without_extra_round(
     )
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--goal", "ambiguous goal",
         "--config", str(models_yaml),
         "--cwd", str(workspace),
@@ -625,7 +625,7 @@ def test_goal_reviewer_write_attempt_rejected(
     )
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--goal", "create summary.md",
         "--config", str(models_yaml),
         "--cwd", str(workspace),
@@ -647,7 +647,7 @@ def test_goal_reviewer_format_repair_retry(
     )
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--goal", "create summary.md",
         "--config", str(models_yaml),
         "--cwd", str(workspace),
@@ -669,7 +669,7 @@ def test_goal_reviewer_double_parse_failure_fails(
     )
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--goal", "do something",
         "--max-rounds", "4",
         "--config", str(models_yaml),
@@ -687,7 +687,7 @@ def test_goal_reviewer_model_not_found(
 ) -> None:
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--goal", "x",
         "--reviewer-model", "does-not-exist",
         "--config", str(models_yaml),
@@ -714,7 +714,7 @@ def test_worker_finishes_after_repeated_failures_and_keeps_history(
     )
     args = ["--config", str(models_yaml), "--cwd", str(workspace), "--json"]
     task = ["--goal", "draft", "--check", "touch verified"] if goal else ["draft"]
-    code, payload = json_out(capsys, "agent", "run", *task, *args)
+    code, payload = json_out(capsys, "-p", *task, *args)
     assert code == 0, payload
     assert payload["reply"] == steps[-1][1]
     assert made[0].request_no == len(steps)
@@ -731,7 +731,7 @@ def test_worker_finishes_after_repeated_failures_and_keeps_history(
         ["user"] + ["assistant", "tool"] * 13 + ["assistant"]
     )
     assert saved["messages"][-3]["progress"]["repeated_failures"]
-    code, reply = json_out(capsys, "agent", "run", "--session", sid, "new", *args)
+    code, reply = json_out(capsys, "-p", "--session", sid, "new", *args)
     assert code == 0 and reply["reply"] == "continued" and reply["session_id"] == sid
     assert made[-1].request_no == 1
 
@@ -749,7 +749,7 @@ def test_goal_checks_worker_failure_report_and_continues_from_diagnostics(
         lambda e: StepAdapter(e, [("json", ACHIEVED)]),
     )
     code, payload = json_out(
-        capsys, "agent", "run", "--goal", "prepare draft",
+        capsys, "-p", "--goal", "prepare draft",
         "--check", "test -f draft || { echo missing-draft; exit 1; }",
         "--config", str(models_yaml), "--cwd", str(workspace), "--json",
     )

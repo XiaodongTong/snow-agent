@@ -1,7 +1,7 @@
 ---
 name: snow
 description: >-
-  Use for task_config.yaml, default delegation models, plan access and fallback
+  Use for config.yaml, default delegation models, plan access and fallback
   ({{DELEGATION_AGENT_PROSE}}), or explicit requests to delegate work,
   hand off background tasks, manage delegated tasks, or create and inspect
   independent Snow chat sessions.
@@ -34,7 +34,7 @@ Use `snow agent sessions send ID "TEXT"` for an authorized follow-up,
 to interrupt execution. Leaving via `ctrl+d` or `/exit` and pressing `y`
 keeps the chat working in the background.
 
-## Default delegation models (task_config.yaml)
+## Default delegation models (config.yaml)
 
 For questions about task config, model priority or plan access, inspect only.
 Configuration alone does not authorize a task, a daemon start or a test prompt.
@@ -43,13 +43,13 @@ directory as the executor. Substitute the requested harness for `zcode`.
 
 1. `snow-agent delegate config --agent zcode --json` shows `task_config.path`,
    the YAML `key`, ordered `entries`, supported fields and an example. The
-   usual path is `~/.snow-agent/task_config.yaml`. Use the returned path.
+   usual path is `~/.snow-agent/config.yaml`. Use the returned path.
 2. `snow-agent delegate models --agent zcode --json` lists the native catalog.
    Read `catalog.providers[].models[]`. Copy the exact `model` ID. Only set
    `effort` (a `reasoning` level), `fast: true` or `provider` when requested
    and supported. For OpenCode, combine the group and ID as `provider/model`.
    Preserve new IDs the user supplies and flag uncertain support.
-3. When asked to change defaults, read the file and edit only that key, keeping
+3. When asked to change defaults, read the file and edit only that key under `task_config`, keeping
    other entries and comments. Create the file if absent. Order candidates
    first to last. Use `[]` to restore the native default. Rerun step 1 to
    verify the order and syntax. One-task overrides belong on `delegate submit`.
@@ -57,9 +57,10 @@ directory as the executor. Substitute the requested harness for `zcode`.
 Example structure with placeholder IDs:
 
 ```yaml
-opencode:
-  - {model: provider-a/model-a, effort: high}
-  - {model: provider-b/model-b}
+task_config:
+  opencode:
+    - {model: provider-a/model-a, effort: high}
+    - {model: provider-b/model-b}
 ```
 
 For **ZCode**, report each group's `plan` and `availability` separately.
@@ -85,7 +86,7 @@ It can send a ZCode test prompt and consume quota. Use `delegate models` for
 catalog questions.
 
 Omit model options unless the user asks for an override. The execution device
-tries the agent's entries in `task_config.yaml` in order. With an empty or
+tries the agent's `task_config` entries in `config.yaml` in order. With an empty or
 missing list, the agent uses its native default. Any explicit model option
 bypasses the list.
 

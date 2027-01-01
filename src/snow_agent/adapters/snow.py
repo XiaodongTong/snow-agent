@@ -15,7 +15,7 @@ from ..core.model_selection import ModelSelection
 from ..core.runtime_exec import module_command
 from ._process import JsonlProcess, spawn_jsonl_agent
 
-# agent run handles SIGINT by stopping its tool processes, including background Bash.
+# snow -p handles SIGINT by stopping its tool processes, including background Bash.
 APPEND_MODE = "steer"
 STOP_SEQUENCE = ((pp.STOP_INT, 10.0), (pp.STOP_KILL, 5.0))
 
@@ -103,7 +103,7 @@ def selection_args(selection: ModelSelection) -> list[str]:
 
 
 class SnowProcess(JsonlProcess):
-    """agent run emits one multi-line JSON envelope at turn end."""
+    """snow -p emits one multi-line JSON envelope at turn end."""
 
     steer_socket: Path | None = None
 
@@ -133,7 +133,7 @@ class SnowProcess(JsonlProcess):
     def wait(self, timeout: float | None = None) -> int | None:
         rc = super().wait(timeout)
         if code := getattr(self, "_error_code", None):
-            self.stderr_tail = f"agent run: {code}"
+            self.stderr_tail = f"snow -p: {code}"
         return rc
 
 
@@ -149,8 +149,7 @@ class SnowAdapter:
     def _launch(self, spec: AgentStartSpec, session_id: str | None) -> JsonlProcess:
         argv = module_command(
             "snow_agent",
-            "agent",
-            "run",
+            "-p",
             "--cwd",
             str(spec.cwd),
             "--json",

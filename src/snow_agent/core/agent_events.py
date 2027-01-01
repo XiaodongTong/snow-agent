@@ -2,7 +2,7 @@
 
 :class:`~snow_agent.core.agent_loop.AgentSession` yields these frozen
 dataclasses for one user turn; the TUI transcript, the Goal orchestration and
-``agent run`` all consume the same events. The vocabulary lives apart from the
+``snow -p`` all consume the same events. The vocabulary lives apart from the
 loop so those consumers depend on it without importing the loop, and adding an
 event or a field never touches the loop's implementation. ``agent_loop``
 imports and re-exports every name defined here.

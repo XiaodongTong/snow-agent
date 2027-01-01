@@ -9,14 +9,13 @@ instead of spawning the CLI to read help.
 
 from __future__ import annotations
 
-from .command_declarations.agent import AGENT
+from .command_declarations.agent import AGENT, AGENT_RUN
 from .command_declarations.browser import BROWSER
 from .command_declarations.daemon import DAEMON
 from .command_declarations.delegation import DELEGATE, TASK
-from .command_declarations.general import HELP, INIT, SKILL, UPGRADE
+from .command_declarations.general import HELP, SKILL, UPGRADE
 from .command_declarations.job import JOB
 from .command_declarations.ops import CONFIG, DOCTOR
-from .command_declarations.resources import COMMAND, EXEC
 from .command_declarations.types import ArgDecl as ArgDecl
 from .command_declarations.types import CommandDecl as CommandDecl
 from .command_declarations.types import OptDecl as OptDecl
@@ -30,10 +29,10 @@ PLANNED_COMMANDS = (
 ROOT = CommandDecl(
     path=(),
     summary="Local AI agent orchestration, delegation and automation CLI.",
-    usage="snow-agent COMMAND [SUBCOMMAND] [OPTIONS] [-- TARGET ARGV...]",
+    usage="snow -p [PROMPT] [OPTIONS] | snow COMMAND [SUBCOMMAND] [OPTIONS]",
     details=(
         "Snow delegates development work to native coding agents, provides a"
-        " built-in interactive coding agent, manages reusable local commands"
+        " built-in coding agent, manages tasks"
         " and scheduled jobs, and automates browser checks. Every command has"
         " layered help and a machine-readable result; no daemon, network or"
         " login is needed to read help."
@@ -51,6 +50,7 @@ ROOT = CommandDecl(
         ),
     ),
     examples=(
+        "snow -p 'Summarize the project' --json",
         "snow-agent daemon start",
         "snow-agent delegate targets",
         "snow-agent delegate submit --cwd /workspace/repo --agent codex"
@@ -73,11 +73,9 @@ ROOT = CommandDecl(
     ),
     subcommands=(
         HELP,
-        INIT,
+        AGENT_RUN,
         SKILL,
         UPGRADE,
-        COMMAND,
-        EXEC,
         DELEGATE,
         TASK,
         DAEMON,

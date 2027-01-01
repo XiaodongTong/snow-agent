@@ -35,7 +35,7 @@ def test_enter_worktree_exposure_matrix_and_prechecks(tmp_path: Path) -> None:
     non_git.mkdir()
     cfg_dir = tmp_path / "cfg"
 
-    # Non-interactive (agent run): never exposed, execute returns unknown_tool.
+    # Non-interactive (snow -p): never exposed, execute returns unknown_tool.
     run_tools = AgentTools(repo, config_dir=cfg_dir, interactive=False)
     assert ENTER_WORKTREE_TOOL not in [s["name"] for s in run_tools.schemas()]
     assert not run_tools.allows(ENTER_WORKTREE_TOOL)

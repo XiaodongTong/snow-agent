@@ -79,9 +79,9 @@ snow
 不开交互界面也能用：
 
 ```bash
-snow agent run '总结 notes/ 并写入 summary.md'
-snow agent run --goal < goal.md --check 'pytest -q'     # 迭代到检查与评审都通过
-snow agent run --continue '接着刚才的结论继续'
+snow -p '总结 notes/ 并写入 summary.md'
+snow -p --goal < goal.md --check 'pytest -q'     # 迭代到检查与评审都通过
+snow -p --continue '接着刚才的结论继续'
 ```
 
 ## 权限与安全
@@ -127,7 +127,7 @@ snow task list                                          # 进度；task show / a
 - 浏览器自动化：复用日常 Chrome / Edge 的登录态
 - 联网工具 WebFetch / WebSearch，macOS 桌面通知
 - 自动读取项目里的 `AGENTS.md`，也支持自定义聊天规则
-- 定时任务 `job`、常用命令托管 `command`、一键体检 `doctor`
+- 定时任务 `job`、一键体检 `doctor`
 - 对 AI 友好的命令行：别的 Agent 不用装任何插件，靠逐层 `--help` 就能学会用，结果可以输出 JSON
 
 ## 当前边界

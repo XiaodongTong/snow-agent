@@ -194,7 +194,7 @@ def notify_run_finished(
     reply: str = "",
     objective: str = "",
 ) -> bool:
-    """Announce the end of ``agent run`` to the person who launched it.
+    """Announce the end of ``snow -p`` to the person who launched it.
 
     ``error`` is ``None`` when the run succeeded. A finished task shows its
     final ``reply`` abbreviated; a Goal instead names its ``objective`` after

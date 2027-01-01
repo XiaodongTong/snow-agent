@@ -1,17 +1,7 @@
 """Search provider credentials for the built-in agent's WebSearch tool.
 
-One ``search.yaml`` document in the Snow configuration directory (the
-``SNOW_AGENT_CONFIG_DIR`` directory when set, otherwise ``~/.snow-agent``)
-holds the user's search API keys:
-
-.. code-block:: yaml
-
-   default_provider: tavily
-   providers:
-     - id: tavily
-       api_key: tvly-...
-     - id: exa
-       api_key_file: exa.key
+The ``web_search`` section of ``config.yaml`` holds ``default_provider`` and
+a list of ``providers``.
 
 Each provider entry carries exactly one of ``api_key`` (inline) or
 ``api_key_file`` (one plain key string); relative key paths resolve against
@@ -33,16 +23,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import yaml
-
-from .config import ConfigStore
-from .config_yaml import atomic_write_yaml, locked_yaml
+from .config import CONFIG_FILENAME, ConfigStore, edit_config, read_section
 from .errors import SnowError
 from .logutil import log_event
 from .search_providers import SEARCH_PROVIDERS
-
-SEARCH_FILENAME = "search.yaml"
-SEARCH_LOCK_FILENAME = "search.lock"
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -64,7 +48,7 @@ class SearchProviderEntry:
 
 @dataclass(frozen=True)
 class SearchConfig:
-    """A parsed search.yaml document."""
+    """The web_search settings in config.yaml."""
 
     #: Connected and configured providers, in document order.
     entries: tuple[SearchProviderEntry, ...]
@@ -74,41 +58,28 @@ class SearchConfig:
     config_path: Path
     #: Configured ids without a connected component; never used for searching.
     unknown_ids: tuple[str, ...] = ()
+    section_present: bool = True
 
 
 def resolve_search_config_path(path: str | Path | None = None) -> Path:
-    """The search.yaml location: explicit ``path``, else the config directory."""
+    """The config.yaml location: explicit ``path``, else the config directory."""
     if path is not None:
         return Path(path)
-    return ConfigStore().base_dir / SEARCH_FILENAME
+    return ConfigStore().base_dir / CONFIG_FILENAME
 
 
-def load_search_config(path: str | Path | None = None) -> SearchConfig:
+def load_search_config(path: str | Path | None = None, *, migrate: bool = True) -> SearchConfig:
     """Load and validate the search configuration; a missing file is empty.
 
     Key files are not touched here; only metadata is validated so listing
     works offline.
     """
     config_path = resolve_search_config_path(path)
-    if not config_path.is_file():
-        return SearchConfig((), None, config_path)
     try:
-        text = config_path.read_text(encoding="utf-8")
-    except UnicodeDecodeError as err:
-        raise _invalid(
-            config_path,
-            f"The search configuration file {config_path} is not valid UTF-8 text.",
-            "Re-save the file as UTF-8, or remove it and configure a provider"
-            " again with 'snow-agent agent search add'.",
-        ) from err
-    except OSError as err:
-        raise _invalid(
-            config_path,
-            f"The search configuration file {config_path} could not be read.",
-            "Check the file permissions, or remove it and configure a provider"
-            " again with 'snow-agent agent search add'.",
-        ) from err
-    config = _parse_document(text, config_path)
+        data = read_section(config_path, "web_search", migrate=migrate)
+    except (SnowError, OSError) as err:
+        raise _invalid(config_path, "Cannot read web_search.", "Check config.yaml.") from err
+    config = _parse_document(data, config_path)
     log_event(
         "agent_search_config_loaded",
         config_path=str(config_path),
@@ -182,7 +153,7 @@ def save_search_provider(
     api_key: str | None = None,
     api_key_file: str | None = None,
 ) -> Path:
-    """Add or update one provider's credential in search.yaml.
+    """Add or update one provider's credential in config.yaml.
 
     An existing entry with the same id is replaced in place (so the order
     that decides the implicit default does not move); a new one is appended.
@@ -254,8 +225,8 @@ def _provider_list(doc: dict[str, Any], path: Path) -> list[dict[str, Any]]:
     if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
         raise _invalid(
             path,
-            f"The top-level 'providers' in {path} must be a list of provider mappings.",
-            "Rewrite 'providers' as a list of '- id: ...' entries, or remove the file"
+            f"The 'web_search.providers' in {path} must be a list of provider mappings.",
+            "Rewrite 'providers' as a list of '- id: ...' entries, or clear web_search"
             " and configure a provider again with 'snow-agent agent search add'.",
         )
     return raw
@@ -277,64 +248,29 @@ def _default_single(doc: dict[str, Any]) -> None:
 @contextmanager
 def _mutate(path: Path):
     """Read-modify-write the document under an flock; the write is validated."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with locked_yaml(path, SEARCH_LOCK_FILENAME):
-        doc = _read_for_merge(path)
-        yield doc
-        ordered: dict[str, Any] = {}
-        existing_default = doc.get("default_provider")
-        if isinstance(existing_default, str):
-            ordered["default_provider"] = existing_default
-        for key, value in doc.items():
-            if key != "default_provider":
-                ordered[key] = value
-        text = yaml.safe_dump(
-            ordered, sort_keys=False, allow_unicode=True, default_flow_style=False
-        )
-        _parse_document(text, path)  # validate before anything touches the file
-        atomic_write_yaml(path, text)
-
-
-def _read_for_merge(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as err:
-        raise _invalid(
-            path,
-            f"The search configuration file {path} could not be parsed.",
-            "Fix or remove the YAML file, then retry with"
-            " 'snow-agent agent search add'.",
-        ) from err
-    if loaded is None:
-        return {}
-    if not isinstance(loaded, dict):
-        raise _invalid(
-            path,
-            f"The search configuration {path} must be a YAML mapping.",
-            "Start the file with 'providers:' and indent each entry below it.",
-        )
-    return dict(loaded)
+        with edit_config(path, "web_search") as config:
+            doc = config.get("web_search")
+            if doc is None:
+                doc = {}
+            _parse_document(doc, path)
+            yield doc
+            _parse_document(doc, path)
+            config["web_search"] = doc
+    except SnowError as err:
+        if err.code != "config_invalid":
+            raise
+        raise _invalid(path, "Cannot read web_search.", "Check config.yaml.") from err
 
 
-def _parse_document(text: str, config_path: Path) -> SearchConfig:
-    try:
-        doc = yaml.safe_load(text)
-    except yaml.YAMLError as err:
-        raise _invalid(
-            config_path,
-            f"The search configuration file {config_path} is not valid YAML.",
-            "Fix the YAML syntax, or remove the file and configure a provider"
-            " again with 'snow-agent agent search add'.",
-        ) from err
+def _parse_document(doc: Any, config_path: Path) -> SearchConfig:
     if doc is None:
-        return SearchConfig((), None, config_path)
+        return SearchConfig((), None, config_path, section_present=False)
     if not isinstance(doc, dict):
         raise _invalid(
             config_path,
             f"The search configuration {config_path} must be a YAML mapping.",
-            "Start the file with 'providers:' and indent each entry below it.",
+            "Place 'providers:' under 'web_search:'.",
         )
     raw = doc.get("providers")
     if raw is None:
@@ -342,7 +278,7 @@ def _parse_document(text: str, config_path: Path) -> SearchConfig:
     if not isinstance(raw, list):
         raise _invalid(
             config_path,
-            f"The top-level 'providers' in {config_path} must be a list.",
+            f"The 'web_search.providers' in {config_path} must be a list.",
             "Write each provider as one '- id: ...' item of the 'providers' list.",
         )
     entries: list[SearchProviderEntry] = []
@@ -410,7 +346,7 @@ def _parse_entry(
                 "Set 'api_key' to the provider key, or switch to 'api_key_file'.",
                 provider=provider_id,
             )
-        # Inline keys live inside search.yaml itself: the key path points at
+        # Inline keys live inside config.yaml itself: the key path points at
         # the document so key errors can name the right file.
         return SearchProviderEntry(provider_id, config_path, api_key=key)
     key_file = raw["api_key_file"]
@@ -432,7 +368,7 @@ def _parse_default(doc: dict[str, Any], config_path: Path, seen: set[str]) -> st
     if not isinstance(raw_default, str) or not raw_default:
         raise _invalid(
             config_path,
-            f"The top-level 'default_provider' in {config_path} must be a provider id.",
+            f"The 'web_search.default_provider' in {config_path} must be a provider id.",
             "Set 'default_provider' to the 'id' of one configured provider, or remove it.",
         )
     if raw_default not in SEARCH_PROVIDERS:
@@ -502,14 +438,13 @@ def _key_error(entry: SearchProviderEntry, key_path: Path, reason: str) -> SnowE
         f"The search API key of provider {entry.id!r} {reason}.",
         next_steps=(
             f"Fix the inline 'api_key' or the key file {key_path} named by search"
-            f" provider {entry.id!r} in the search.yaml file.",
+            f" provider {entry.id!r} in the config.yaml file.",
         ),
         details={"provider": entry.id},
     )
 
 
 __all__ = [
-    "SEARCH_FILENAME",
     "SearchConfig",
     "SearchProviderEntry",
     "describe_search_providers",

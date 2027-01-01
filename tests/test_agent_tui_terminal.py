@@ -72,7 +72,7 @@ def test_launch_non_tty_returns_1_with_error(capsys) -> None:
     captured = capsys.readouterr()
     assert code == 1
     assert "agent_chat_not_interactive" in captured.err
-    assert "agent run" in captured.err
+    assert "snow -p" in captured.err
 
 
 @pytest.fixture

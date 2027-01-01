@@ -10,7 +10,7 @@ AGENT_SESSIONS_LIST = _leaf(
     usage="snow-agent agent sessions list [--cwd PATH] [--limit N] [--cursor TOKEN]",
     details=(
         "Lists the built-in agent's saved conversation sessions (from"
-        " 'agent chat' and 'agent run') with their workspace, model, title,"
+        " 'agent chat' and 'snow -p') with their workspace, model, title,"
         " summary, turn count and timestamps. These sessions are the built-in"
         " agent's own JSONL histories indexed by agent_sessions.sqlite3"
         " under the configuration directory - delegated-task storage is a"
@@ -251,13 +251,13 @@ AGENT_SESSIONS = CommandDecl(
     usage="snow-agent agent sessions SUBCOMMAND [OPTIONS]",
     details=(
         "The built-in agent persists every finished turn of 'agent chat' and"
-        " 'agent run' in sessions/<id>.jsonl, one message per line,"
+        " 'snow -p' in sessions/<id>.jsonl, one message per line,"
         " indexed by agent_sessions.sqlite3 under the configuration"
         " directory (POSIX mode 0600, entirely separate from delegated-task"
         " storage). List the saved sessions with their workspace, model and"
         " title, inspect one session's turns or full protocol-neutral"
         " messages, resume one with 'agent chat --session ID' or"
-        " 'agent run --session ID', or delete one. A session has"
+        " 'snow -p --session ID', or delete one. A session has"
         " one owning process at a time. Both agent chat and sessions create start"
         " independent interactive hosts. Attach multiple"
         " terminals with agent chat --session ID. Leave a running chat with ctrl+d"

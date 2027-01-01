@@ -1,37 +1,24 @@
-"""User-level configuration: reusable commands.
-
-Stored as a single JSON document with ``schema_version``. Writes are atomic
-(temp file + fsync + rename) and serialised with an flock lock file, so
-concurrent processes never lose updates. The directory is kept owner-only
-(0700) and the config file 0600. ``SNOW_AGENT_CONFIG_DIR`` overrides the
-location (used by tests); the default is ``~/.snow-agent`` for installed
-releases and ``~/.snow-agent-dev`` when running directly from a source
-checkout.
-"""
+"""Snow state directory and section-based user configuration."""
 
 from __future__ import annotations
 
-import json
 import os
-import re
-import tempfile
-from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
+
+import yaml
 
 from . import platform_fs as fs
+from .config_yaml import atomic_write_yaml, locked_yaml
 from .errors import SnowError
-from .platform_locks import (
-    lock_fd,
-    open_lock,
-    unlock_fd,
-)
 
-SCHEMA_VERSION = 2
-CONFIG_FILENAME = "config.json"
-LOCK_FILENAME = "config.lock"
+CONFIG_FILENAME = "config.yaml"
+_LEGACY_FILES = {
+    "task_config": "task_config.yaml",
+    "web_search": "search.yaml",
+    "decision_model": "decision_model.yaml",
+}
 CONFIG_DIR_ENV = "SNOW_AGENT_CONFIG_DIR"
 DEFAULT_CONFIG_DIRNAME = ".snow-agent"
 DEV_CONFIG_DIRNAME = ".snow-agent-dev"
@@ -68,73 +55,8 @@ def ensure_state_layout(base_dir: str | Path) -> None:
     fs.chmod_private(directory, 0o700)
 
 
-_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-
-T = TypeVar("T")
-
-
-@dataclass
-class CommandConfig:
-    """One reusable executable registered on this machine."""
-
-    name: str
-    bin: str
-    cwd: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "bin": self.bin, "cwd": self.cwd}
-
-
-@dataclass
-class ConfigData:
-    """Parsed configuration document."""
-
-    schema_version: int
-    commands: list[CommandConfig] = field(default_factory=list)
-
-
-def _reject_name(kind: str, value: str) -> None:
-    if not value or _CONTROL_RE.search(value) or _NAME_RE.match(value) is None:
-        raise SnowError(
-            f"invalid_{kind}_name",
-            f"Invalid {kind} name {value!r}.",
-            next_steps=(
-                "Use 1-64 characters: letters, digits, '.', '_' or '-',"
-                " starting with a letter or digit.",
-            ),
-        )
-
-
-def validate_command_name(value: str) -> None:
-    _reject_name("command", value)
-
-
-def validate_bin(value: str) -> None:
-    if not value or value.startswith("-") or _CONTROL_RE.search(value):
-        raise SnowError(
-            "invalid_bin",
-            f"Invalid executable {value!r}.",
-            next_steps=(
-                "Use a program name or an absolute path on this machine; "
-                "it must not be empty or start with '-'.",
-            ),
-        )
-
-
-def validate_cwd(value: str) -> None:
-    if not value or not Path(value).is_absolute() or _CONTROL_RE.search(value):
-        raise SnowError(
-            "invalid_cwd",
-            f"Invalid working directory {value!r}.",
-            next_steps=(
-                "--cwd must be an absolute path on this machine.",
-            ),
-        )
-
-
 class ConfigStore:
-    """Reads and writes the user-level configuration document."""
+    """Locate user configuration and prepare private state directories."""
 
     def __init__(self, base_dir: str | Path | None = None) -> None:
         self.base_dir = resolve_config_dir(base_dir)
@@ -143,203 +65,59 @@ class ConfigStore:
     def config_path(self) -> Path:
         return self.base_dir / CONFIG_FILENAME
 
-    # ---- low-level storage -------------------------------------------------
-
     def ensure_layout(self) -> None:
         """Create the config directory if needed and enforce owner-only access."""
         ensure_state_layout(self.base_dir)
 
-    @contextmanager
-    def _locked(self):
-        self.ensure_layout()
-        fd = open_lock(self.base_dir / LOCK_FILENAME)
-        try:
-            lock_fd(fd)
-            yield
-        finally:
-            unlock_fd(fd)
-            os.close(fd)
 
-    def _write(self, data: ConfigData) -> None:
-        payload = json.dumps(
-            {
-                "schema_version": SCHEMA_VERSION,
-                "commands": [cmd.to_dict() for cmd in data.commands],
-            },
-            indent=2,
-            ensure_ascii=False,
-        ) + "\n"
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=CONFIG_FILENAME + ".", suffix=".tmp", dir=self.base_dir
-        )
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(payload.encode("utf-8"))
-                handle.flush()
-                os.fsync(handle.fileno())
-            fs.chmod_private(tmp_name, 0o600)
-            os.replace(tmp_name, self.config_path)
-            fs.sync_directory(self.base_dir)
-        except BaseException:
+def _read_yaml(path: Path) -> Any:
+    try:
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError, yaml.YAMLError) as err:
+        raise SnowError("config_invalid", f"Cannot read YAML from {path}.") from err
+
+
+def _document(path: Path) -> dict[str, Any]:
+    data = _read_yaml(path)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise SnowError("config_invalid", f"Expected a YAML mapping in {path}.")
+    return data
+
+
+@contextmanager
+def edit_config(path: Path, section: str):
+    """Merge missing sections and commit a validated update under one lock."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with locked_yaml(path, "config.lock"):
+        document = _document(path)
+        for key, filename in _LEGACY_FILES.items():
+            if key in document:
+                continue
             try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+                value = _read_yaml(path.parent / filename)
+            except SnowError:
+                if key == section:
+                    raise
+                continue
+            if value is not None:
+                document[key] = value
+        yield document
+        atomic_write_yaml(path, yaml.safe_dump(document, sort_keys=False, allow_unicode=True))
 
-    def _parse(self, raw: bytes) -> ConfigData:
-        try:
-            doc = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as err:
-            raise SnowError(
-                "config_corrupt",
-                f"The configuration file {self.config_path} is not valid JSON.",
-                next_steps=(
-                    "Inspect and repair the file, or remove it and run 'snow-agent init'.",
-                ),
-            ) from err
-        if not isinstance(doc, dict) or not isinstance(doc.get("schema_version"), int):
-            raise SnowError(
-                "config_corrupt",
-                f"The configuration file {self.config_path} has no valid schema_version.",
-                next_steps=(
-                    "Inspect and repair the file, or remove it and run 'snow-agent init'.",
-                ),
-            )
-        version = doc["schema_version"]
-        if version > SCHEMA_VERSION:
-            raise SnowError(
-                "config_version_too_new",
-                f"The configuration uses schema version {version}; this build supports up to "
-                f"{SCHEMA_VERSION}. Writing would break the file, so the operation was refused.",
-                next_steps=(
-                    "Run snow-agent from a build that supports this configuration schema.",
-                ),
-            )
-        if version < 1:
-            raise SnowError(
-                "config_corrupt",
-                f"The configuration uses unknown schema version {version}.",
-                next_steps=(
-                    "Inspect and repair the file, or remove it and run 'snow-agent init'.",
-                ),
-            )
-        data = ConfigData(schema_version=version)
-        for raw_cmd in self._typed_list(doc.get("commands"), "commands"):
-            try:
-                data.commands.append(
-                    CommandConfig(
-                        name=raw_cmd["name"],
-                        bin=raw_cmd["bin"],
-                        cwd=raw_cmd.get("cwd"),
-                    )
-                )
-            except (KeyError, TypeError) as err:
-                raise self._corrupt("a command entry is malformed") from err
-        return data
 
-    @staticmethod
-    def _typed_list(value: object, field_name: str) -> list[Any]:
-        if not isinstance(value, list):
-            raise SnowError(
-                "config_corrupt",
-                f"The configuration field {field_name!r} must be a list.",
-                next_steps=(
-                    "Inspect and repair the file, or remove it and run 'snow-agent init'.",
-                ),
-            )
-        return value
-
-    def _corrupt(self, detail: str) -> SnowError:
-        return SnowError(
-            "config_corrupt",
-            f"The configuration file {self.config_path} is corrupt: {detail}.",
-            next_steps=("Inspect and repair the file, or remove it and run 'snow-agent init'.",),
-        )
-
-    def load(self) -> ConfigData:
-        """Read the configuration; a missing file is an empty configuration."""
-        self.ensure_layout()
-        if not self.config_path.exists():
-            return ConfigData(schema_version=SCHEMA_VERSION)
-        return self._parse(self.config_path.read_bytes())
-
-    def mutate(self, mutator: Callable[[ConfigData], T]) -> T:
-        """Read-modify-write under the lock so concurrent writers never lose updates."""
-        with self._locked():
-            if self.config_path.exists():
-                data = self._parse(self.config_path.read_bytes())
-            else:
-                data = ConfigData(schema_version=SCHEMA_VERSION)
-            result = mutator(data)
-            self._write(data)
-            return result
-
-    # ---- resource operations ----------------------------------------------
-
-    def init(self) -> dict[str, Any]:
-        """Create the configuration file if missing; never overwrites existing data."""
-        with self._locked():
-            created = not self.config_path.exists()
-            if created:
-                self._write(ConfigData(schema_version=SCHEMA_VERSION))
-            return {
-                "config_dir": str(self.base_dir),
-                "config_file": str(self.config_path),
-                "created": created,
-                "schema_version": SCHEMA_VERSION,
-            }
-
-    def add_command(self, name: str, bin_path: str, cwd: str | None) -> dict[str, Any]:
-        validate_command_name(name)
-        validate_bin(bin_path)
-        if cwd is not None:
-            validate_cwd(cwd)
-
-        def op(data: ConfigData) -> dict[str, Any]:
-            if any(cmd.name == name for cmd in data.commands):
-                raise SnowError(
-                    "command_already_exists",
-                    f"Command {name!r} already exists; the existing configuration was kept.",
-                    next_steps=(
-                        f"Inspect it with 'snow-agent command show {name}'.",
-                        f"Replace it with 'snow-agent command remove {name}'"
-                        " followed by 'snow-agent command add'.",
-                    ),
-                )
-            cmd = CommandConfig(name=name, bin=bin_path, cwd=cwd)
-            data.commands.append(cmd)
-            return cmd.to_dict()
-
-        return self.mutate(op)
-
-    def remove_command(self, name: str) -> dict[str, Any]:
-        def op(data: ConfigData) -> dict[str, Any]:
-            found = [cmd for cmd in data.commands if cmd.name == name]
-            if not found:
-                raise SnowError(
-                    "command_not_found",
-                    f"Command {name!r} is not registered.",
-                    next_steps=("Run 'snow-agent command list' to see registered commands.",),
-                )
-            data.commands.remove(found[0])
-            return {"removed": name}
-
-        return self.mutate(op)
-
-    def _find(self, items: list[T], name: str, code: str, label: str) -> T:
-        for item in items:
-            if item.name == name:  # type: ignore[union-attr]
-                return item
-        raise SnowError(
-            code,
-            f"{label} {name!r} is not registered.",
-            next_steps=(f"Run 'snow-agent {label.lower()} list' to see registered entries.",),
-        )
-
-    def show_command(self, name: str) -> dict[str, Any]:
-        cmd = self._find(self.load().commands, name, "command_not_found", "Command")
-        return cmd.to_dict()  # type: ignore[union-attr]
-
-    def list_commands(self) -> list[dict[str, Any]]:
-        return [cmd.to_dict() for cmd in self.load().commands]
+def read_section(path: Path, section: str, *, migrate: bool = True) -> Any:
+    """Read-only inspections can preview settings without writing or locking."""
+    document = _document(path)
+    if section in document:
+        return document[section]
+    source = path.parent / _LEGACY_FILES[section]
+    if not migrate:
+        return _read_yaml(source)
+    if not source.is_file():
+        return None
+    with edit_config(path, section) as merged:
+        return merged.get(section)

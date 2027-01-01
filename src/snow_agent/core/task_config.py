@@ -2,29 +2,13 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
+from .config import CONFIG_FILENAME, read_section
 from .delegation_targets import GROK_BUILD_NAMES
 from .errors import SnowError
 from .model_selection import ModelSelection, optional_config_fields, validate_for_agent
-
-TEMPLATE = """# Ordered model choices for new tasks. Empty lists use the harness default.
-# Example (replace the grok-build entry below to enable it)
-# grok-build:
-#   - {model: auto, effort: high, fast: true}
-#   - {model: grok-4.7}
-#   - {model: composer-2.5}
-# OpenCode accepts provider/model. Snow and Codex also accept a provider field.
-snow: []
-codex: []
-opencode: []
-claude-code: []
-antigravity: []
-grok-build: []
-zcode: []
-"""
 
 
 def _candidate(agent: str, row: object) -> ModelSelection:
@@ -51,51 +35,67 @@ def _candidate(agent: str, row: object) -> ModelSelection:
 
 def task_defaults(base_dir: Path, agent: str) -> tuple[ModelSelection, ...]:
     """Read only the selected harness. An explicit request bypasses this entirely."""
-    return _load(base_dir / "task_config.yaml", agent, create=True)[1]
+    path = base_dir / CONFIG_FILENAME
+    return _parse(path, _read(path, migrate=True), agent)[1]
 
 
 def inspect_task_config(base_dir: Path, agent: str) -> dict[str, Any]:
     """Describe the effective YAML entries without initializing the state directory."""
-    path = base_dir / "task_config.yaml"
-    key, choices = _load(path, agent, create=False)
+    path = base_dir / CONFIG_FILENAME
+    key, choices = _parse(path, _read(path, migrate=False), agent)
+    return {
+        "path": str(path.absolute()),
+        "exists": path.exists(),
+        "key": key,
+        "entries": _entries(choices),
+        "required_fields": ["model"],
+        "optional_fields": optional_config_fields(agent),
+        "example_yaml": (
+            f"task_config:\n  {key}:\n"
+            "    - model: '<first-model-id>'\n    - model: '<fallback-model-id>'"
+        ),
+        "models_command": f"snow-agent delegate models --agent {agent} --json",
+    }
+
+
+def _entries(choices: tuple[ModelSelection, ...]) -> list[dict[str, Any]]:
     entries = []
     for choice in choices:
         entry = choice.to_json()
         if "reasoning" in entry:
             entry["effort"] = entry.pop("reasoning")
         entries.append(entry)
-    return {
-        "path": str(path.absolute()),
-        "exists": path.exists(),
-        "key": key,
-        "entries": entries,
-        "required_fields": ["model"],
-        "optional_fields": optional_config_fields(agent),
-        "example_yaml": f"{key}:\n  - model: '<first-model-id>'\n  - model: '<fallback-model-id>'",
-        "models_command": f"snow-agent delegate models --agent {agent} --json",
-    }
+    return entries
 
 
-def _load(
-    path: Path, agent: str, *, create: bool,
-) -> tuple[str, tuple[ModelSelection, ...]]:
-    import yaml
+def task_config_entries(path: Path, data: Any) -> dict[str, list[dict[str, Any]]]:
+    """Validate and project all targets from a single inspection snapshot."""
+    if not isinstance(data, dict) or not all(isinstance(agent, str) for agent in data):
+        raise SnowError("task_config_invalid", "Expected a mapping of agent names.")
+    return {agent: _entries(_parse(path, data, agent)[1]) for agent in data}
 
-    default_key = "grok-build" if agent in GROK_BUILD_NAMES else agent
-    location = path.name
+
+def _read(path: Path, *, migrate: bool) -> Any:
     try:
-        if not path.exists():
-            if not create:
-                return default_key, ()
-            try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
-                pass
-            else:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(TEMPLATE)
-                return default_key, ()
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return read_section(path, "task_config", migrate=migrate)
+    except (SnowError, OSError) as err:
+        raise _invalid(path, "Cannot read task_config from config.yaml.") from err
+
+
+def _invalid(path: Path, message: str) -> SnowError:
+    return SnowError(
+        "task_config_invalid", message,
+        details={"path": str(path.absolute())},
+        next_steps=("Correct task_config in config.yaml or specify a task model.",),
+    )
+
+
+def _parse(
+    path: Path, data: Any, agent: str,
+) -> tuple[str, tuple[ModelSelection, ...]]:
+    default_key = "grok-build" if agent in GROK_BUILD_NAMES else agent
+    location = f"{path.name} / task_config"
+    try:
         if data is None:
             return default_key, ()
         if not isinstance(data, dict):
@@ -106,23 +106,14 @@ def _load(
             return default_key, ()
         if len(keys) > 1:
             raise ValueError("use only one of grok-build, grok or cursor")
-        location = f"{path.name} / {keys[0]}"
+        location = f"{path.name} / task_config / {keys[0]}"
         rows = data[keys[0]]
         if not isinstance(rows, list):
             raise ValueError("expected a list of models")
         result = []
         for index, row in enumerate(rows, 1):
-            location = f"{path.name} / {keys[0]} entry {index}"
+            location = f"{path.name} / task_config / {keys[0]} entry {index}"
             result.append(_candidate(agent, row))
         return keys[0], tuple(result)
-    except (OSError, UnicodeError, yaml.YAMLError, RecursionError) as exc:
-        problem = "cannot read YAML"
-        if mark := getattr(exc, "problem_mark", None):
-            problem += f" on line {mark.line + 1}"
     except (ValueError, SnowError) as exc:
-        problem = str(exc)
-    raise SnowError(
-        "task_config_invalid", f"{location}: {problem}.",
-        details={} if create else {"path": str(path.absolute())},
-        next_steps=("Correct task_config.yaml on the execution device or specify a task model.",),
-    )
+        raise _invalid(path, f"{location}: {exc}.") from exc

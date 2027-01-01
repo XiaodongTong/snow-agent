@@ -2125,7 +2125,7 @@ def test_decision_tab_lists_directory_providers_and_saves_their_endpoint(
             choice = agent_decisions.load_decision_model()
             assert choice.id == "openrouter/typesafe/jev-1.16"
             assert choice.resolve_endpoint().url == "https://openrouter.ai/api/v1/systemone"
-            saved = yaml.safe_load(agent_decisions.decision_path().read_text(encoding="utf-8"))
+            saved = yaml.safe_load(agent_decisions.decision_path().read_text(encoding="utf-8"))["decision_model"]
             assert saved == {
                 "protocol": "systemone", "provider": "openrouter", "model": "typesafe/jev-1.16",
                 "base_url": "https://openrouter.ai/api/v1", "key_from": "openai-cn/gpt-test",

@@ -1,8 +1,4 @@
-"""Execution request/result contracts shared by every executor and frontend.
-
-Callers (CLI, Command, Job) construct :class:`ExecutionRequest` and receive
-:class:`ExecutionResult`.
-"""
+"""Request and result contracts for local execution."""
 
 from __future__ import annotations
 
@@ -33,7 +29,7 @@ class ExecutionResult:
     ``status`` is ``completed`` / ``failed`` / ``unknown``; ``execution`` is
     ``not_started`` / ``finished`` / ``unknown``. ``exit_code`` is only set
     when a valid target exit was confirmed. ``*_raw`` carries unencoded bytes
-    for text-mode frontends and is never part of the JSON payload.
+    outside the serialized result.
     """
 
     status: str
@@ -79,7 +75,7 @@ def validate_target_argv(argv: Sequence[str]) -> None:
             "invalid_arguments",
             "The target command is empty.",
             next_steps=(
-                "Provide at least the program name after '--', e.g. snow-agent exec -- git status.",
+                "Set argv to a non-empty list starting with the program name.",
             ),
         )
     for part in argv:

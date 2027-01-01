@@ -1,17 +1,14 @@
 """Automation job lifecycle: spec building, validation and CRUD operations.
 
-`job add` accepts a JSON/YAML ``--spec`` file (the unambiguous machine
-contract) or the short terminal parameters; both converge on one validated
-spec shape here before anything is written. Name validation reuses the
-shared resource-name rules; collectors and actions resolve their
-registered commands and agent targets up front so a broken job can
-never enter the store.
+`job add` reads a JSON/YAML ``--spec`` file and validates the collector,
+schedule, filter and action together with any inline options.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import uuid
 from datetime import datetime
 from datetime import timezone as dt_timezone
@@ -20,7 +17,6 @@ from typing import Any
 
 import yaml
 
-from .config import validate_command_name
 from .errors import SnowError
 from .job_filter import validate_filter
 from .job_runner_core import execute_job_run
@@ -91,12 +87,10 @@ def build_spec(
     every: str | None,
     cron: str | None,
     tz: str | None,
-    collect_command: str | None,
     filter_mode: str | None,
     filter_pattern: str | None,
     filter_value: str | None,
     action_kind: str | None,
-    action_command: str | None,
     action_task: str | None,
     action_cwd: str | None,
     action_agent: str | None,
@@ -104,17 +98,8 @@ def build_spec(
     disabled: bool,
 ) -> dict[str, Any]:
     """Validate CLI inputs into one normalized job spec (nothing persisted)."""
-    try:
-        validate_command_name(name)
-    except SnowError as err:
-        raise SnowError(
-            "invalid_job_name",
-            err.message,
-            next_steps=(
-                "Use 1-64 chars: letters, digits, '.', '_' or '-', starting"
-                " with a letter or digit.",
-            ),
-        ) from err
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+        raise _invalid_name()
 
     document = load_spec_file(spec_file) if spec_file else {}
 
@@ -123,7 +108,7 @@ def build_spec(
     if inline_schedule and document.get("schedule"):
         raise SnowError(
             "invalid_job_spec",
-            "Pass either --spec or the inline schedule parameters, not both.",
+            "Define the schedule only once, in the spec or with --every/--cron.",
             next_steps=("Drop --every/--cron or remove 'schedule' from the spec file.",),
         )
     raw_schedule = dict(document.get("schedule") or {})
@@ -150,13 +135,6 @@ def build_spec(
 
     # ---- collector / filter / action ---------------------------------------
     raw_collector = dict(document.get("collector") or {})
-    if collect_command is not None:
-        if raw_collector:
-            raise SnowError(
-                "invalid_job_spec",
-                "Pass either --collect-command or a 'collector' in the spec file, not both.",
-            )
-        raw_collector = {"kind": "command", "name": collect_command}
     collector = _validate_collector(raw_collector)
     raw_filter = dict(document.get("filter") or {})
     if filter_mode is not None:
@@ -180,7 +158,6 @@ def build_spec(
             )
         raw_action = {"kind": action_kind}
         for key, value in (
-            ("name", action_command),
             ("task_template", action_task),
             ("cwd", action_cwd),
             ("agent", action_agent),
@@ -218,28 +195,6 @@ def _coerce_scalar(value: str) -> Any:
 
 def _validate_collector(spec: dict[str, Any]) -> dict[str, Any]:
     kind = spec.get("kind")
-    if kind == "command":
-        from .services import resolve_command
-
-        if not isinstance(spec.get("name"), str) or not spec["name"]:
-            raise SnowError(
-                "invalid_job_spec",
-                "A command collector needs a registered command 'name'.",
-            )
-        cmd = resolve_command(spec["name"])  # command_not_found surfaces here
-        args = spec.get("args", [])
-        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
-            raise SnowError(
-                "invalid_job_spec",
-                "Collector 'args' must be a list of strings.",
-            )
-        timeout = spec.get("timeout_s", 60.0)
-        if not isinstance(timeout, (int, float)) or timeout <= 0:
-            raise SnowError(
-                "invalid_job_spec",
-                "Collector 'timeout_s' must be a positive number.",
-            )
-        return {"kind": "command", "name": cmd.name, "args": args, "timeout_s": timeout}
     if kind == "exec":
         from .models import validate_target_argv
 
@@ -267,28 +222,13 @@ def _validate_collector(spec: dict[str, Any]) -> dict[str, Any]:
         return out
     raise SnowError(
         "invalid_job_spec",
-        f"Unknown collector kind {kind!r}; expected 'command' or 'exec'.",
+        f"Unknown collector kind {kind!r}; expected 'exec'.",
     )
 
 
 def _validate_action(spec: dict[str, Any]) -> dict[str, Any]:
     kind = spec.get("kind")
-    if kind in ("command", "exec"):
-        if kind == "command":
-            from .services import resolve_command
-
-            if not isinstance(spec.get("name"), str) or not spec["name"]:
-                raise SnowError(
-                    "invalid_job_spec",
-                    "A command action needs the registered command 'name'.",
-                )
-            resolve_command(spec["name"])
-            args = spec.get("args", [])
-            if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
-                raise SnowError(
-                    "invalid_job_spec", "Action 'args' must be a list of strings."
-                )
-            return {"kind": "command", "name": spec["name"], "args": args}
+    if kind == "exec":
         from .models import validate_target_argv
 
         argv = spec.get("argv")
@@ -349,7 +289,7 @@ def _validate_action(spec: dict[str, Any]) -> dict[str, Any]:
         return out
     raise SnowError(
         "invalid_job_spec",
-        f"Unknown action kind {kind!r}; expected command, exec, agent or delegate.",
+        f"Unknown action kind {kind!r}; expected exec, agent or delegate.",
     )
 
 

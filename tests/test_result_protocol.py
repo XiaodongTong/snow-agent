@@ -2,18 +2,14 @@
 
 Covers the outcome matrix of the local executor: business exit codes 0 /
 non-0 / 255, preparation failures, binary output, concurrent large output,
-truncation at the capture cap, text-mode stream fidelity and the one-object
-JSON contract on stdout.
+truncation at the capture cap and structured result fields.
 """
 
 from __future__ import annotations
 
 import base64
-import json
 import sys
-from pathlib import Path
 
-from snow_agent.cli.app import run_cli
 from snow_agent.core.local_exec import LocalExecutor
 from snow_agent.core.models import RESULT_SCHEMA_VERSION, ExecutionRequest
 
@@ -130,26 +126,3 @@ def test_concurrent_large_output_does_not_deadlock() -> None:
     assert len(result.stdout.encode("utf-8")) <= 1_048_576
     assert len(result.stderr.encode("utf-8")) <= 1_048_576
     assert result.output_complete is True
-
-
-def test_text_mode_passes_streams_through(tmp_path: Path, snow_config: Path, capsys) -> None:
-    code = run_cli(
-        ["exec", "--", *python("sys.stdout.write('text-out'); sys.stderr.write('text-err')")]
-    )
-    captured = capsys.readouterr()
-    assert code == 0
-    assert captured.out == "text-out"
-    assert captured.err == "text-err"
-
-
-def test_json_mode_stdout_is_exactly_one_object(
-    tmp_path: Path, snow_config: Path, capsys
-) -> None:
-    code = run_cli(["exec", "--json", "--", *python("sys.stdout.write('out')")])
-    captured = capsys.readouterr()
-    assert code == 0
-    # Only one JSON object on stdout, no progress or help mixed in.
-    assert captured.out.lstrip().startswith("{")
-    payload = json.loads(captured.out)
-    assert payload["stdout"] == "out"
-    assert set(RESULT_FIELDS) <= set(payload)

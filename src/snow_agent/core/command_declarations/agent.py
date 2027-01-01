@@ -1,5 +1,5 @@
 """Declarations of the ``agent`` command tree and its model-side commands:
-``providers``, ``setup``, ``models``, ``chat`` and ``run``. The sibling
+``providers``, ``setup``, ``models``, ``chat`` and the top-level ``-p`` entry. The sibling
 modules own rules, Buddies, search and sessions sub-families.
 """
 
@@ -196,7 +196,7 @@ AGENT_SETUP = _leaf(
     ),
     next_steps=(
         "snow-agent agent models",
-        "snow-agent agent run 'Summarize notes/ and write summary.md' --json",
+        "snow -p 'Summarize notes/ and write summary.md' --json",
     ),
 )
 
@@ -237,7 +237,7 @@ AGENT_MODELS = _leaf(
     ),
     side_effects="None; reads the model configuration file only.",
     next_steps=(
-        "snow-agent agent run 'Summarize notes/ and write summary.md' --json",
+        "snow -p 'Summarize notes/ and write summary.md' --json",
         "snow-agent agent chat",
     ),
 )
@@ -255,7 +255,7 @@ AGENT_CHAT = _leaf(
         " and matching directory rules from 'agent rules' into the main chat context."
         " Needs an"
         " interactive terminal; non-interactive callers (or --json /"
-        " --no-input) get a structured error pointing at 'agent run' and"
+        " --no-input) get a structured error pointing at 'snow -p' and"
         " 'agent setup'. The model works in the workspace with the Glob,"
         " Grep, Read, Write and Edit file tools plus Bash shell execution"
         " (commands run with the workspace as the working directory, without"
@@ -327,7 +327,7 @@ AGENT_CHAT = _leaf(
         " [--max-rounds N] [--max-stalls N] [--max-duration DUR] [NOTE...]'"
         " and '/goal clear'): each round is one worker turn followed by the"
         " checks and the same independent read-only reviewer as"
-        " 'agent run --goal', plain text typed while the loop runs becomes"
+        " 'snow -p --goal', plain text typed while the loop runs becomes"
         " steering for the next round, and ctrl+c pauses the loop (all round"
         " progress and budget state kept) instead of losing it."
         " '/help' lists the slash commands and any other"
@@ -452,14 +452,14 @@ AGENT_CHAT = _leaf(
         " catalog) under the configuration directory. The interactive session"
         " itself may write workspace files and run shell commands."
     ),
-    next_steps=("snow-agent agent run 'Summarize notes/ and write summary.md' --json",),
+    next_steps=("snow -p 'Summarize notes/ and write summary.md' --json",),
 )
 
 AGENT_RUN = _leaf(
-    path=("agent", "run"),
+    path=("-p",),
     summary="Run one foreground agent task or goal loop and print the final answer.",
     usage=(
-        "snow-agent agent run [PROMPT] [--goal [--check CMD]...]"
+        "snow -p [PROMPT] [--goal [--check CMD]...]"
         " [--config PATH] [--model ID] [--reasoning LEVEL] [--cwd PATH]"
         " [--worktree NAME [--worktree-base REF]] [--continue | --session ID]"
         " [--steer-socket PATH] [--timeout DURATION]"
@@ -488,14 +488,14 @@ AGENT_RUN = _leaf(
         " background handoff. The model can set background_timeout up to 7200 seconds"
         " or use TaskStop to stop one command. BASH_DEFAULT_TIMEOUT_MS and"
         " BASH_MAX_TIMEOUT_MS can raise these limits. Completion and timeout results"
-        " return to the model before run prints the final reply."
+        " return to the model before Snow prints the final reply."
         " --timeout is a wall-clock budget shared by the whole ordinary run,"
         " including model recovery, background waits and continuation turns."
         " At expiry, Snow starts cleanup and returns the latest committed reply"
         " if available. Leave time for cleanup and output before an external deadline."
-        " With --session ID or --continue alone, run"
+        " With --session ID or --continue alone, Snow"
         " resumes a pending model request while respecting its saved deadline."
-        " For an interrupted turn, run continues from saved tool results and"
+        " For an interrupted turn, Snow continues from saved tool results and"
         " treats an optional prompt as additional instructions."
         " Recovery waits are reported on stderr. --goal opens an iterative goal loop:"
         " each round runs a worker turn and delivers its background results,"
@@ -568,7 +568,7 @@ AGENT_RUN = _leaf(
         _value(
             "--check",
             "CMD",
-            "Deterministic acceptance command run after each worker round (up to"
+            "Run this acceptance command after each worker round (up to"
             " 10); all must exit 0 within --check-timeout for the goal to pass.",
             repeatable=True,
         ),
@@ -639,15 +639,15 @@ AGENT_RUN = _leaf(
         ),
     ),
     examples=(
-        "snow-agent agent run 'Summarize notes/ and write summary.md' --json",
-        "snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna"
+        "snow -p 'Summarize notes/ and write summary.md' --json",
+        "snow -p --config ./llm/models.yaml --model gpt-6-luna"
         " 'List the markdown files under notes/'",
-        "snow-agent agent run --json < task.md",
-        "snow-agent agent run --continue 'Then summarize what you changed' --json",
-        "snow-agent agent run --session s-9a1b2c3d4e5f6071 --json",
-        "snow-agent agent run 'make pytest -q pass for tests/test_new.py' --goal"
+        "snow -p --json < task.md",
+        "snow -p --continue 'Then summarize what you changed' --json",
+        "snow -p --session s-9a1b2c3d4e5f6071 --json",
+        "snow -p 'make pytest -q pass for tests/test_new.py' --goal"
         " --check 'pytest -q tests/test_new.py' --json",
-        "snow-agent agent run --goal --check 'test -s summary.md' --no-review < task.md",
+        "snow -p --goal --check 'test -s summary.md' --no-review < task.md",
     ),
     output=(
         "stdout: the final answer, then 'files:' with '  <path> (<change>)'"
@@ -858,7 +858,7 @@ AGENT = CommandDecl(
         " providers', configure a provider and fetch its models with 'agent"
         " setup --provider ID --api-key-stdin' (passing the key on stdin),"
         " configure WebSearch providers with 'agent search', and"
-        " run tasks with 'agent run'. Running 'snow-agent' with no arguments"
+        " run tasks with 'snow -p'. Running 'snow-agent' with no arguments"
         " opens this agent's TUI in an interactive terminal."
     ),
     subcommands=(
@@ -871,6 +871,5 @@ AGENT = CommandDecl(
         AGENT_SESSIONS,
         AGENT_WORKTREE,
         AGENT_CHAT,
-        AGENT_RUN,
     ),
 )

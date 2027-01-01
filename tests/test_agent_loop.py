@@ -1244,7 +1244,7 @@ def test_cancel_during_running_bash_interrupts_command(tmp_path, monkeypatch):
 
 
 def test_task_cancel_during_running_bash_leaves_no_processes(tmp_path, monkeypatch):
-    """Cancelling the consuming task (the ``agent run`` Ctrl+C path) unwinds
+    """Cancelling the consuming task (the ``snow -p`` Ctrl+C path) unwinds
     the turn: the running command and its children die, nothing lingers."""
     session, _fake, _tools = _make_session(
         tmp_path, monkeypatch, [_tool_request(_bash_with_pid_files(tmp_path))]
@@ -1280,9 +1280,9 @@ def test_task_cancel_during_running_bash_leaves_no_processes(tmp_path, monkeypat
 def test_keyboard_interrupt_during_running_bash_leaves_no_processes(
     tmp_path, monkeypatch
 ):
-    """A KeyboardInterrupt in the loop thread mirrors ``agent run`` + Ctrl+C.
+    """A KeyboardInterrupt in the loop thread mirrors ``snow -p`` + Ctrl+C.
 
-    ``agent run`` reaches Ctrl+C as SIGINT -> KeyboardInterrupt inside
+    ``snow -p`` reaches Ctrl+C as SIGINT -> KeyboardInterrupt inside
     ``asyncio.run`` (the signal may be delivered to any thread, so the test
     raises it deterministically in the loop thread). The unwound turn must
     interrupt the command and its children: no process survives.
@@ -1333,7 +1333,7 @@ def test_generator_close_after_tool_call_restores_and_interrupts_safely(
     suspension point is a yielded event; the handler restores the snapshot
     and a follow-up turn runs normally. (The mid-tool interrupt itself is
     covered by the cancel / task-cancel / SIGINT tests above and by the
-    PTY e2e for ``agent run``.)
+    PTY e2e for ``snow -p``.)
     """
     glob_call = _glob_call("call_1")
     session, fake, tools = _make_session(

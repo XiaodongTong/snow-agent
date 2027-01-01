@@ -36,8 +36,8 @@
 
 ## 场景与验收方向
 
-例如，用户希望外部 Agent 在本机将一批开发方案按顺序委派给已登录的编码 Agent，或把某个常用本机 CLI 注册为命名命令并反复调用。一个不了解 snow-agent 的外部 Agent 应能仅凭顶层及逐级帮助，找到调度器启动、可用目标查询、任务提交、状态追踪以及命令注册与校验所需的操作；读取实际配置后完成设置、验证并执行，再根据结果或错误决定后续动作。重复使用某个命令时，也应能发现和使用相应的可复用配置能力。
+外部 Agent 应能仅凭顶层及逐级帮助发现启动调度器、查询可用目标、提交任务和追踪状态的命令，并根据结构化结果决定下一步操作。
 
 当前命令树、各命令参数与结构化结果契约见 [CLI 命令体系与模块划分](cli-command-architecture.md)，以 `src/snow_agent/core/capabilities.py` 的统一命令声明为权威，帮助文本与 JSON 能力描述均从该声明生成。
 
-内置 Agent Loop（`agent` 命令组）已建立在这些基础能力之上：`agent models` / `agent rules` / `agent search` / `agent chat` / `agent run` 复用同一份命令声明与 Core 实现，从 `models.yaml` 选定模型并在工作区内驱动 Glob/Grep/Read/Write/Edit/Bash 工具循环，另经 WebFetch / WebSearch 联网（搜索凭据以 `agent search` 或会话内 `/connect` 的 Web Search 选项卡配置，与模型凭据同一套保护规则），并用 HistorySearch / HistoryRead 回读本会话的历史证据（含已被摘要覆盖的记录）；`agent chat` 可经 shift+tab 切入只读的 Plan 会话模式，只向模型开放探索工具、联网工具、历史召回工具、只读子 Agent 与向用户提问（`AskUserQuestion`）、提交方案（`SubmitPlan`）两个专属工具；完整用法见 [CLI 使用指南](cli-usage.md)，模块契约见 [CLI 命令体系与模块划分](cli-command-architecture.md)。基础 CLI 的可发现性和可操作性不依赖它。
+内置 Agent Loop 已建立在这些基础能力之上：`agent models` / `agent rules` / `agent search` / `agent chat` / `snow -p` 复用同一份命令声明与 Core 实现，从 `models.yaml` 选定模型并在工作区内驱动 Glob/Grep/Read/Write/Edit/Bash 工具循环，另经 WebFetch / WebSearch 联网（搜索凭据以 `agent search` 或会话内 `/connect` 的 Web Search 选项卡配置，与模型凭据同一套保护规则），并用 HistorySearch / HistoryRead 回读本会话的历史证据（含已被摘要覆盖的记录）；`agent chat` 可经 shift+tab 切入只读的 Plan 会话模式，只向模型开放探索工具、联网工具、历史召回工具、只读子 Agent 与向用户提问（`AskUserQuestion`）、提交方案（`SubmitPlan`）两个专属工具；完整用法见 [CLI 使用指南](cli-usage.md)，模块契约见 [CLI 命令体系与模块划分](cli-command-architecture.md)。基础 CLI 的可发现性和可操作性不依赖它。

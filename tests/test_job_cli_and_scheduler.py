@@ -1,8 +1,7 @@
 """Job CLI lifecycle and scheduler integration tests.
 
 Everything runs against an isolated SNOW_AGENT_CONFIG_DIR: job definitions
-land in that directory's jobs.sqlite3, registered commands come from the
-same directory's config.json, and delegate actions drop into the local
+land in that directory's jobs.sqlite3, and delegate actions drop into the local
 tasks.sqlite3 through the standard submission path. The scheduler is
 exercised in-process with a controllable spawn seam plus one real
 subprocess round via the actual runner entry point.
@@ -20,7 +19,6 @@ from typing import Any
 import pytest
 
 from snow_agent.cli.app import run_cli
-from snow_agent.core.config import ConfigStore
 from snow_agent.core.job_scheduler import recover_dead_runs, tick
 from snow_agent.core.job_store import JobStore
 from snow_agent.core.task_store import TaskStore
@@ -29,10 +27,6 @@ from snow_agent.core.task_store import TaskStore
 @pytest.fixture
 def store(snow_config: Path) -> JobStore:
     return JobStore()
-
-
-def _register_command(name: str = "echo-cmd") -> None:
-    ConfigStore().add_command(name, "hostname" if os.name == "nt" else "/bin/echo", None)
 
 
 def _collect(text: str) -> list[str]:
@@ -61,7 +55,7 @@ def _spec(
 
 
 ECHO_COLLECTOR = {"kind": "exec", "argv": _collect("hi"), "timeout_s": 20}
-ECHO_ACTION = {"kind": "command", "name": "echo-cmd"}
+ECHO_ACTION = {"kind": "exec", "argv": [sys.executable, "-c", "import sys; print(sys.stdin.read())"]}
 
 
 def _add_simple_job(
@@ -70,7 +64,6 @@ def _add_simple_job(
     *,
     every: str = "1h",
 ) -> dict[str, Any]:
-    _register_command()
     return job_add(store, _spec(name, collector=ECHO_COLLECTOR, action=ECHO_ACTION, every=every))
 
 
@@ -91,12 +84,11 @@ def job_add(store: JobStore, spec: dict[str, Any]) -> dict[str, Any]:
 def test_job_add_list_show_enable_disable_remove_lifecycle(
     snow_config: Path, capsys: pytest.CaptureFixture, store: JobStore
 ) -> None:
-    _register_command()
-    code = run_cli([
-        "job", "add", "demo", "--every", "30m", "--collect-command", "echo-cmd",
-        "--filter-mode", "stdout_nonempty", "--action-kind", "command",
-        "--action-command", "echo-cmd", "--json",
-    ])
+    path = snow_config.parent / "job.json"
+    path.write_text(json.dumps({"collector": ECHO_COLLECTOR, "action": ECHO_ACTION}))
+    args = ["job", "add", "demo", "--every", "30m", "--spec", str(path),
+            "--filter-mode", "stdout_nonempty", "--json"]
+    code = run_cli(args)
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
     job = payload["job"]
@@ -107,9 +99,7 @@ def test_job_add_list_show_enable_disable_remove_lifecycle(
     assert job["running"] is False
 
     # duplicate name fails structurally
-    code = run_cli(["job", "add", "demo", "--every", "1h", "--collect-command",
-                    "echo-cmd", "--action-kind", "command",
-                    "--action-command", "echo-cmd", "--json"])
+    code = run_cli(args)
     assert code == 1
     error = json.loads(capsys.readouterr().out)["error"]
     assert error["code"] == "job_already_exists"
@@ -142,27 +132,19 @@ def test_job_add_list_show_enable_disable_remove_lifecycle(
 def test_job_add_validates_name_schedule_and_references(
     snow_config: Path, capsys: pytest.CaptureFixture, store: JobStore
 ) -> None:
-    _register_command()
+    path = snow_config.parent / "job.json"
+    path.write_text(json.dumps({"collector": ECHO_COLLECTOR}))
     cases = [
-        (["job", "add", "bad name!", "--every", "1h", "--collect-command", "echo-cmd",
-          "--action-kind", "command", "--action-command", "echo-cmd"], "invalid_job_name"),
-        (["job", "add", "ok-name", "--every", "5s", "--collect-command", "echo-cmd",
-          "--action-kind", "command", "--action-command", "echo-cmd"], "invalid_schedule"),
-        (["job", "add", "ok-name", "--cron", "61 * * * *", "--collect-command", "echo-cmd",
-          "--action-kind", "command", "--action-command", "echo-cmd"], "invalid_schedule"),
-        (["job", "add", "ok-name", "--every", "1h", "--collect-command", "no-such-cmd",
-          "--action-kind", "command", "--action-command", "echo-cmd"], "command_not_found"),
-        (["job", "add", "ok-name", "--every", "1h", "--collect-command", "echo-cmd",
-          "--action-kind", "command", "--action-command", "no-such-cmd"], "command_not_found"),
-        (["job", "add", "ok-name", "--every", "1h", "--collect-command", "echo-cmd",
-          "--action-kind", "delegate", "--action-agent", "ghost",
+        (["bad name!", "--every", "1h"], "invalid_job_name"),
+        (["ok-name", "--every", "5s"], "invalid_schedule"),
+        (["ok-name", "--cron", "61 * * * *"], "invalid_schedule"),
+        (["ok-name", "--every", "1h", "--action-kind", "delegate", "--action-agent", "ghost",
           "--action-task", "do it", "--action-cwd", "/tmp"], "unknown_agent"),
-        (["job", "add", "ok-name", "--every", "1h", "--collect-command", "echo-cmd",
-          "--filter-mode", "regex", "--filter-pattern", "(",
-          "--action-kind", "command", "--action-command", "echo-cmd"], "invalid_job_spec"),
+        (["ok-name", "--every", "1h", "--filter-mode", "regex", "--filter-pattern", "("],
+         "invalid_job_spec"),
     ]
     for argv, expected_code in cases:
-        code = run_cli([*argv, "--json"])
+        code = run_cli(["job", "add", *argv, "--spec", str(path), "--json"])
         assert code == 1, argv
         payload = json.loads(capsys.readouterr().out)
         assert payload["error"]["code"] == expected_code, argv
@@ -172,7 +154,6 @@ def test_job_add_validates_name_schedule_and_references(
 def test_job_add_spec_file_yaml_and_json(
     snow_config: Path, capsys: pytest.CaptureFixture, store: JobStore, tmp_path: Path
 ) -> None:
-    _register_command()
     spec_path = tmp_path / "job.yaml"
     spec_path.write_text(
         "schedule:\n"
@@ -188,8 +169,8 @@ def test_job_add_spec_file_yaml_and_json(
         "  path: unread\n"
         "  op: nonempty\n"
         "action:\n"
-        "  kind: command\n"
-        "  name: echo-cmd\n"
+        "  kind: exec\n"
+        "  argv: [cat]\n"
         "overlap_policy: skip\n",
         encoding="utf-8",
     )
@@ -210,16 +191,15 @@ def test_job_add_spec_file_yaml_and_json(
 def test_job_run_now_exec_collector_and_json_path_action(
     snow_config: Path, capsys: pytest.CaptureFixture, store: JobStore
 ) -> None:
-    _register_command()
     # The collector exits 0 with JSON; the json_path filter matches; the
-    # command action receives the collector stdout on stdin.
+    # The exec action receives the collector stdout on stdin.
     job = job_add(
         store,
         _spec(
             "matched",
             collector={"kind": "exec", "argv": _collect('{"unread": 7}'), "timeout_s": 20},
             filter_spec={"mode": "json_path", "path": "unread", "op": "gt", "value": 3},
-            action={"kind": "command", "name": "echo-cmd"},
+            action=ECHO_ACTION,
         ),
     )
     assert job["name"] == "matched"
@@ -230,7 +210,7 @@ def test_job_run_now_exec_collector_and_json_path_action(
     assert run_row["filter_matched"] is True
     assert run_row["trigger"] == "manual"
     assert run_row["collector_exit_code"] == 0
-    assert run_row["action_kind"] == "command"
+    assert run_row["action_kind"] == "exec"
     assert run_row["action_result"]["exit_code"] == 0
 
     # A filter non-match records 'filtered' and never runs the action.
@@ -240,7 +220,7 @@ def test_job_run_now_exec_collector_and_json_path_action(
             "quiet",
             collector={"kind": "exec", "argv": _collect('{"unread": 0}'), "timeout_s": 20},
             filter_spec={"mode": "json_path", "path": "unread", "op": "gt", "value": 3},
-            action={"kind": "command", "name": "echo-cmd"},
+            action=ECHO_ACTION,
         ),
     )
     code = run_cli(["job", "run-now", "quiet", "--json"])
@@ -308,7 +288,6 @@ def test_job_delegate_action_lands_in_task_fifo(
 
     if agent != "snow":
         request.getfixturevalue("fake_codex_bin" if agent == "codex" else "fake_grok_bin")
-    _register_command()
     workspace = snow_config.parent / "ws"
     workspace.mkdir(exist_ok=True)
     job_add(
@@ -361,7 +340,6 @@ def test_job_delegate_action_lands_in_task_fifo(
 def test_job_delegate_without_daemon_fails_structurally(
     snow_config: Path, capsys: pytest.CaptureFixture, store: JobStore
 ) -> None:
-    _register_command()
     workspace = snow_config.parent / "ws"
     workspace.mkdir(exist_ok=True)
     job_add(
@@ -437,8 +415,8 @@ def test_scheduler_spawns_due_jobs_and_recomputes_next_run(
 def test_scheduler_skips_running_and_disabled_jobs(snow_config: Path, store: JobStore) -> None:
     _add_simple_job(store, "enabled-job", every="10s")
     job_add(store, _spec(
-        "disabled-job", collector={"kind": "command", "name": "echo-cmd"},
-        action={"kind": "command", "name": "echo-cmd"}, every="10s", enabled=False,
+        "disabled-job", collector=ECHO_COLLECTOR,
+        action=ECHO_ACTION, every="10s", enabled=False,
     ))
     # Overlap: a live run blocks the second spawn of the same job.
     _force_due(store, "enabled-job")

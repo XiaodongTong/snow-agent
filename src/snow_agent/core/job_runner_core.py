@@ -80,23 +80,18 @@ def _collector_outcome(
     spec: dict[str, Any], job_name: str, run_id: str, trigger: str
 ) -> dict[str, Any]:
     from .execution import execute
-    from .services import resolve_command
 
     kind = spec.get("kind")
     timeout_s = spec.get("timeout_s", 60.0)
     try:
-        if kind == "command":
-            cmd = resolve_command(spec["name"])
-            argv: tuple[str, ...] = (cmd.bin, *(spec.get("args") or ()))
-            cwd = cmd.cwd
-        elif kind == "exec":
+        if kind == "exec":
             argv = tuple(spec.get("argv") or ())
             validate_target_argv(argv)
             cwd = spec.get("cwd")
         else:
             raise SnowError(
                 "invalid_job_spec",
-                f"Unknown collector kind {kind!r}; expected 'command' or 'exec'.",
+                f"Unknown collector kind {kind!r}; expected 'exec'.",
             )
         stdin = b"" if spec.get("stdin") is None else spec["stdin"]
         with _job_env(job_name, run_id, trigger):
@@ -181,9 +176,7 @@ def _run_action(
     kind = action.get("kind")
     fields: dict[str, Any] = {"action_kind": kind}
     try:
-        if kind == "command":
-            fields["action_result"] = _action_command(action, job, run_id, trigger, collector)
-        elif kind == "exec":
+        if kind == "exec":
             fields["action_result"] = _action_exec(action, job, run_id, trigger, collector)
         elif kind == "agent":
             fields["action_result"] = _action_agent(action, collector)
@@ -208,35 +201,6 @@ def _stdin_for(action: dict[str, Any], collector: dict[str, Any]) -> bytes | Non
     if action.get("pass_collector_stdin", True) is False:
         return None
     return collector["stdout"].encode("utf-8")
-
-
-def _action_command(
-    action: dict[str, Any],
-    job: dict[str, Any],
-    run_id: str,
-    trigger: str,
-    collector: dict[str, Any],
-) -> dict[str, Any]:
-    from .execution import execute
-    from .services import resolve_command
-
-    cmd = resolve_command(action["name"])
-    argv = (cmd.bin, *(action.get("args") or ()))
-    with _job_env(job["name"], run_id, trigger):
-        result = execute(
-            ExecutionRequest(
-                argv=argv,
-                cwd=action.get("cwd") or cmd.cwd,
-                stdin=_stdin_for(action, collector),
-                timeout=action.get("timeout_s", 60.0),
-            ),
-            capture=True,
-        )
-    return {
-        "exit_code": result.exit_code,
-        "status": result.status,
-        "error": result.error,
-    }
 
 
 def _action_exec(

@@ -1,10 +1,4 @@
-"""Shared acceptance-test fixtures.
-
-``argvdump`` is a test double for a "business" program: it writes its argv
-byte-exactly to a dump file (delimited by 0x1e/0x1f) and appends one line to a
-counter file per run, so tests can prove what the target received and how
-often it ran.
-"""
+"""Shared acceptance-test fixtures."""
 
 from __future__ import annotations
 
@@ -46,30 +40,6 @@ async def _keystroke_settle(min_sleep: float = 0, max_sleep: float = 1) -> None:
 textual._wait.wait_for_idle = _keystroke_settle
 textual.app.wait_for_idle = _keystroke_settle
 
-ARG_DUMP_DELIM_START = b"\x1e"
-ARG_DUMP_DELIM_END = b"\x1f"
-ARG_DUMP_END = b"\x1e\x1fEND"
-
-ARGV_DUMP = """\
-#!{python}
-import os, sys
-
-dump_path = {dump!r}
-counter_path = {counter!r}
-
-with open(dump_path, "wb") as fh:
-    for arg in sys.argv[1:]:
-        fh.write(b"\\x1e")
-        fh.write(os.fsencode(arg))
-        fh.write(b"\\x1f")
-    fh.write(b"\\x1e\\x1fEND")
-
-if counter_path:
-    with open(counter_path, "a", encoding="utf-8") as fh:
-        fh.write("run\\n")
-sys.exit(0)
-"""
-
 
 def install_executable(directory: Path, name: str, text: str) -> Path:
     """Write an executable script into ``directory`` (created on demand)."""
@@ -86,20 +56,6 @@ def install_executable(directory: Path, name: str, text: str) -> Path:
         stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH
     )
     return path
-
-
-def parse_arg_dump(raw: bytes) -> list[bytes]:
-    """Split an argvdump payload back into the exact argument bytes."""
-    assert raw.endswith(ARG_DUMP_END), raw[-32:]
-    body = raw[: -len(ARG_DUMP_END)]
-    args = []
-    index = 0
-    while index < len(body):
-        assert body[index : index + 1] == ARG_DUMP_DELIM_START
-        end = body.index(ARG_DUMP_DELIM_END, index)
-        args.append(body[index + 1 : end])
-        index = end + 1
-    return args
 
 
 @pytest.fixture(autouse=True)
@@ -552,29 +508,6 @@ def fake_codex_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return bin_dir
 
 
-def make_argvdump(tmp_path: Path, counter: Path | None = None) -> Path:
-    """Create the argv-dumping target program and return its path."""
-    return install_executable(
-        tmp_path / "targets",
-        "argvdump",
-        ARGV_DUMP.format(
-            python=sys.executable,
-            dump=str(tmp_path / "argv-dump.bin"),
-            counter=str(counter) if counter else None,
-        ),
-    )
-
-
-def read_arg_dump(tmp_path: Path) -> list[bytes]:
-    return parse_arg_dump((tmp_path / "argv-dump.bin").read_bytes())
-
-
-def read_counter(counter: Path) -> int:
-    if not counter.exists():
-        return 0
-    return len([line for line in counter.read_text().splitlines() if line])
-
-
 # ---- delegation harness: fake jsonl agents (opencode / claude / agy / zcode) ----
 #
 # The four JSONL execution targets share one behaviour core (projects keyed
@@ -838,7 +771,7 @@ def handle_probe(argv):
 def read_prompt(argv):
     """`agy -p` takes the prompt as the argv value after -p; stdin stays unread."""
     if "-p" in argv:
-        return argv[argv.index("-p") + 1]
+        return argv[argv.index("-p",) + 1]
     return ""
 
 

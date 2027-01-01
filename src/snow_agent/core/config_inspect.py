@@ -1,8 +1,6 @@
 """Read-only configuration inspection for ``config path`` / ``config show``.
 
-Zero side effects: this module never calls :meth:`ConfigStore.load` (it
-creates the directory layout), never touches a mutator, and never opens a
-SQLite database for writing. Files are parsed directly; a broken file
+Files are parsed directly; a broken file
 degrades its own section to ``status="invalid"`` with sanitized recovery
 steps while every other section still renders. No key material or custom
 header value ever appears in the output — custom headers are reported by
@@ -19,7 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from .config import CONFIG_FILENAME, ConfigStore, is_dev_runtime, resolve_config_dir
+from .config import CONFIG_FILENAME, ConfigStore, is_dev_runtime, read_section, resolve_config_dir
 from .errors import SnowError
 from .util import process_alive
 
@@ -40,9 +38,10 @@ _SECTIONS = (
     "all",
     "paths",
     "env",
-    "commands",
+    "task_config",
+    "decision_model",
     "models",
-    "search",
+    "web_search",
     "jobs",
     "daemon",
 )
@@ -105,7 +104,6 @@ def inspect_paths(base_dir: Path | None = None) -> dict[str, Any]:
         "config_file": _entry(root / CONFIG_FILENAME),
         "models_file": _entry(root / "models.yaml"),
         "rules_file": _entry(root / "rules.yaml"),
-        "search_file": _entry(root / "search.yaml"),
         "tasks_db": _entry(root / "tasks.sqlite3"),
         "agent_sessions_db": _entry(root / "agent_sessions.sqlite3"),
         "sessions_dir": _entry(root / "sessions", kind_hint="dir"),
@@ -165,21 +163,17 @@ def inspect_config(
         out["env"] = _env_section()
     if _subsection("paths", section):
         out["paths"] = inspect_paths()["paths"]
-    if _subsection("commands", section):
-        out["effective"] = out.get("effective") or {}
-        out["effective"]["commands"] = _commands_section()
+    for key in ("task_config", "decision_model"):
+        if _subsection(key, section):
+            out.setdefault("effective", {})[key] = _settings_section(key)
     if _subsection("models", section):
-        out["effective"] = out.get("effective") or {}
-        out["effective"]["models"] = _models_section(models_config_path)
-    if _subsection("search", section):
-        out["effective"] = out.get("effective") or {}
-        out["effective"]["search"] = _search_section()
+        out.setdefault("effective", {})["models"] = _models_section(models_config_path)
+    if _subsection("web_search", section):
+        out.setdefault("effective", {})["web_search"] = _search_section()
     if _subsection("jobs", section):
-        out["effective"] = out.get("effective") or {}
-        out["effective"]["jobs"] = _jobs_section()
+        out.setdefault("effective", {})["jobs"] = _jobs_section()
     if _subsection("daemon", section):
-        out["effective"] = out.get("effective") or {}
-        out["effective"]["daemon"] = _daemon_section()
+        out.setdefault("effective", {})["daemon"] = _daemon_section()
     return out
 
 
@@ -189,27 +183,27 @@ def _runtime_version() -> str:
     return __version__
 
 
-def _commands_section() -> dict[str, Any]:
-    store = ConfigStore()
-    section: dict[str, Any] = {"status": "ok"}
-    config_path = store.config_path
-    if not config_path.exists():
-        section["status"] = "missing"
-        section["count"] = 0
-        section["items"] = []
-        return section
+def _settings_section(name: str) -> dict[str, Any]:
+    from .agent_decisions import load_decision_model
+    from .task_config import task_config_entries
+
+    path = ConfigStore().config_path
+    result: dict[str, Any] = {"status": "missing", "config_path": str(path)}
     try:
-        data = store._parse(config_path.read_bytes())
+        if name == "decision_model":
+            choice = load_decision_model(migrate=False)
+            if choice is not None:
+                result.update(
+                    status="ok", provider=choice.provider, model=choice.model,
+                    key_source="reference" if choice.key.key_from else "inline",
+                )
+        else:
+            data = read_section(path, name, migrate=False)
+            if data is not None:
+                result.update(status="ok", agents=task_config_entries(path, data))
     except SnowError as err:
-        section["status"] = "invalid"
-        section["error"] = err.to_dict()
-        return section
-    section["count"] = len(data.commands)
-    section["items"] = [
-        {"name": cmd.name, "bin": cmd.bin, "cwd": cmd.cwd}
-        for cmd in data.commands
-    ]
-    return section
+        result.update(status="invalid", error=err.to_dict())
+    return result
 
 
 def _models_section(models_config_path: str | None) -> dict[str, Any]:
@@ -262,19 +256,18 @@ def _search_section() -> dict[str, Any]:
     from .search_config import describe_search_providers, load_search_config
 
     try:
-        config = load_search_config()
+        config = load_search_config(migrate=False)
     except SnowError as err:
         return {
             "status": "invalid",
             "config_path": str(getattr(err, "details", {}).get("config_path", "")),
             "error": err.to_dict(),
         }
-    exists = config.config_path.is_file()
     default = config.default_id or (
         config.entries[0].id if config.entries else None
     )
     return {
-        "status": "ok" if exists else "missing",
+        "status": "ok" if config.section_present else "missing",
         "config_path": str(config.config_path),
         "default_provider": default,
         "providers": describe_search_providers(config),

@@ -28,7 +28,7 @@ DELEGATE_SUBMIT = _leaf(
         " deliverables that are not code changes, such as running the tests"
         " to produce a report or doing research. The daemon must be running."
         " Explicit selection options apply to this task only."
-        " Otherwise Snow tries the agent's task_config.yaml entries"
+        " Otherwise Snow tries the agent's task_config entries in config.yaml"
         " in order on model rejection or failed agent rounds. With no entries, use"
         " the harness's last selection. Snow follows /model and ZCode follows the"
         " available Desktop choice. Successful choices persist across rounds."
@@ -96,7 +96,7 @@ DELEGATE_SUBMIT = _leaf(
             "--model",
             "MODEL",
             "Model id (OpenCode accepts provider/model). Any explicit model,"
-            " provider, reasoning or fast option bypasses task_config.yaml."
+            " provider, reasoning or fast option bypasses task_config in config.yaml."
             " Otherwise Snow tries its configured list in order"
             " and uses the harness default when no list is configured.",
         ),
@@ -187,7 +187,7 @@ DELEGATE_SUBMIT = _leaf(
         ),
         (
             "task_config_invalid",
-            "Correct task_config.yaml or specify a model.",
+            "Correct task_config in config.yaml or specify a model.",
         ),
     ),
     side_effects=(
@@ -220,11 +220,11 @@ DELEGATE_TARGETS = _leaf(
 
 DELEGATE_CONFIG = _leaf(
     path=("delegate", "config"),
-    summary="Inspect task_config.yaml and check one harness's default model order.",
+    summary="Inspect task_config in config.yaml and check one harness's default model order.",
     usage="snow-agent delegate config --agent AGENT",
     details=(
         "Read task_config.path and edit only"
-        " task_config.key. Its YAML list is tried in order for new tasks without"
+        " the indicated key under task_config. Its YAML list is tried in order for new tasks without"
         " explicit model options. An empty list uses the harness default."
         " Each entry needs a model ID. Use the models_command catalog to find"
         " model IDs, reasoning levels (effort), provider and fast support."
@@ -272,7 +272,7 @@ DELEGATE_MODELS = _leaf(
         " claude-code publishes no headless catalog (static --model/--effort"
         " surface only). zcode groups its catalog by Start Plan (live grants)"
         " and Coding Plan (connected plan plus the effective catalog)."
-        " The catalog describes native defaults before task_config.yaml overrides."
+        " The catalog describes native defaults before task_config overrides in config.yaml."
         " For ZCode, check providers[].plan and availability. Use Start Plan models"
         " only when available and usable is not false. known_models contains"
         " candidates only. A connected individual or team Coding Plan lists"
@@ -700,7 +700,7 @@ TASK_REPORT = _leaf(
 
 DELEGATE = CommandDecl(
     path=("delegate",),
-    summary="Delegate tasks and inspect models and task_config.yaml defaults.",
+    summary="Delegate tasks and inspect models and task_config defaults in config.yaml.",
     usage="snow-agent delegate SUBCOMMAND [OPTIONS]",
     details=(
         "Delegation runs a task on the device that owns the project. --workflow"

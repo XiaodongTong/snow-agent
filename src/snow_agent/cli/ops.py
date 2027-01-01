@@ -27,7 +27,7 @@ def _cmd_config_path(parsed: ParsedInvocation) -> int:
     return 0
 
 
-_SECTION_ORDER = ("commands", "models", "search", "jobs", "daemon")
+_SECTION_ORDER = ("task_config", "models", "web_search", "decision_model", "jobs", "daemon")
 
 
 def _cmd_config_show(parsed: ParsedInvocation) -> int:
@@ -68,15 +68,14 @@ def _render_config_text(result: dict[str, Any]) -> None:
             print(f"  {line}")
 
 
-def _render_commands(section: dict[str, Any]) -> list[str]:
-    lines = [f"status: {section['status']}"]
-    if section["status"] == "invalid":
-        error = section.get("error") or {}
-        lines.append(f"error: {error.get('code')} - {error.get('message')}")
-        return lines
-    lines.append(f"count: {section['count']}")
-    for item in section.get("items") or []:
-        lines.append(f"command {item['name']}: bin {item['bin']}")
+def _render_settings(section: dict[str, Any]) -> list[str]:
+    lines = [f"status: {section['status']}", f"config: {section['config_path']}"]
+    if "error" in section:
+        lines.append(f"error: {section['error']['message']}")
+    if "model" in section:
+        lines.append(f"model: {section['provider']}/{section['model']} ({section['key_source']})")
+    for agent, entries in section.get("agents", {}).items():
+        lines.append(f"{agent}: {entries}")
     return lines
 
 
@@ -136,9 +135,10 @@ def _render_daemon(section: dict[str, Any]) -> list[str]:
 
 
 _SECTION_RENDERERS = {
-    "commands": _render_commands,
+    "task_config": _render_settings,
+    "decision_model": _render_settings,
     "models": _render_models,
-    "search": _render_search,
+    "web_search": _render_search,
     "jobs": _render_jobs,
     "daemon": _render_daemon,
 }

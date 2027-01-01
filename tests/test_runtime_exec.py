@@ -11,12 +11,11 @@ from snow_agent.entrypoints import cli
 def test_module_command_non_frozen(monkeypatch) -> None:
     monkeypatch.delattr(sys, "frozen", raising=False)
     assert runtime_exec.is_frozen() is False
-    assert runtime_exec.module_command("snow_agent", "agent", "run") == [
+    assert runtime_exec.module_command("snow_agent", "-p") == [
         sys.executable,
         "-m",
         "snow_agent",
-        "agent",
-        "run",
+        "-p",
     ]
     assert runtime_exec.module_command("snow_agent.runtime.daemon", "--run") == [
         sys.executable,
@@ -29,10 +28,9 @@ def test_module_command_non_frozen(monkeypatch) -> None:
 def test_module_command_frozen(monkeypatch) -> None:
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     assert runtime_exec.is_frozen() is True
-    assert runtime_exec.module_command("snow_agent", "agent", "run", "--json") == [
+    assert runtime_exec.module_command("snow_agent", "-p", "--json") == [
         sys.executable,
-        "agent",
-        "run",
+        "-p",
         "--json",
     ]
     assert runtime_exec.module_command("snow_agent.runtime.worker", "t-1") == [

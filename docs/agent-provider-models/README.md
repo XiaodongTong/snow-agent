@@ -2,7 +2,7 @@
 
 实测环境为本机 macOS arm64，各 CLI 版本和验证日期见分篇。
 
-显式传入任意选模参数时，整次任务使用调用方的选择。否则按执行端 `task_config.yaml` 中该目标的候选顺序尝试。未配置或列表为空时，沿用目标自身的选择。详见[委派模型优先级](../cli-usage.md#委派模型优先级)。
+显式传入任意选模参数时，整次任务使用调用方的选择。否则按执行端 `config.yaml` 的 `task_config` 段中该目标的候选顺序尝试。未配置或列表为空时，沿用目标自身的选择。详见[委派模型优先级](../cli-usage.md#委派模型优先级)。
 
 ## 查询表：能查到哪些可用组合
 
@@ -20,7 +20,7 @@
 
 | 目标 | provider | model | reasoning | fast | 续接语义 | 关键限制 |
 | --- | --- | --- | --- | --- | --- | --- |
-| Snow | 可选，须与模型一起指定 | 配置 ID，可含供应商前缀 | `--reasoning LEVEL` | 不支持 | `agent run --session ID` | 任务覆盖不改写默认值 |
+| Snow | 可选，须与模型一起指定 | 配置 ID，可含供应商前缀 | `--reasoning LEVEL` | 不支持 | `snow -p --session ID` | 任务覆盖不改写默认值 |
 | Codex | `-c model_provider='<id>'`（键已验证识别；未知 provider 原生报错） | `exec -m <slug>`，rollout `turn_context.model` 实证 | `-c model_reasoning_effort='<level>'`，`turn_context.effort` 实证 | `-c service_tier='priority'`（键已验证识别，实际提速待验证） | `exec resume` 接受同一组 `-m/-c` | 目录可读时提交值先经 Snow 校验；不可读时透传由原生报错 |
 | OpenCode | `-m provider/model` 复合（必须成组），server log `llm.runtime selected` 实证 | 同左 | 2.x 为 `-m provider/model#variant`，会话导出的 `model.variant` 实证；CLI 的 `run --help` 仍列出 `--variant` 时（2.x 之前）改用 `--variant <key>`，仅 help 与目录佐证 | 不支持 | `run -s <id>` 接受同一组 `-m` | provider 不在目录时透传（可能是 config 自定义 provider）；2.x 对不存在的档位返回 `provider.no-route` 并以退出码 1 结束 |
 | Claude Code | 不接受 | `--model <别名或全名>`，回执 `modelUsage` 实证（别名经中转映射为实际模型） | `--effort <level>`，接受已验证，实际档位效果无法与账号侧区分 | 不接受 | `--resume` 轮同样附加（help 层面；真实续接未复测） | 目录不可枚举，值透传；`modelUsage` 是唯一生效证据 |

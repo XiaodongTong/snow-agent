@@ -1,4 +1,4 @@
-"""WebSearch provider services: the provider credentials in ``search.yaml``.
+"""WebSearch provider services: the provider credentials in ``config.yaml`` under ``web_search``.
 
 Every operation is offline; it reads and writes configuration metadata only.
 """
@@ -49,7 +49,7 @@ def agent_search_list() -> dict[str, Any]:
     """
     from ..search_config import describe_search_providers, effective_default, load_search_config
 
-    config = load_search_config()
+    config = load_search_config(migrate=False)
     return {
         "config_path": str(config.config_path),
         "default_provider": effective_default(config),
@@ -64,7 +64,7 @@ def agent_search_add(
     api_key_stdin: str | None = None,
     api_key_file: str | None = None,
 ) -> dict[str, Any]:
-    """Add or update one provider's credential in search.yaml; no network access.
+    """Add or update one provider's credential in the web_search section of config.yaml; no network access.
 
     The key comes from standard input (stored inline) or from a file (stored
     as a reference to that file); it is read once and never appears in the

@@ -1,15 +1,15 @@
 # snow-agent 使用指南
 
-snow-agent 在本机执行一次性与可复用命令，并把开发方案委派给本机原生编码 Agent（Snow / Codex / OpenCode / Claude Code / Antigravity CLI / ZCode / Cursor）持久执行：同一交付分支的任务串行排队，Agent 独立实现并自测，通过 CLI 受控提交 Git。内置 Agent Loop（`agent` 命令组）直接与配置的模型对话并驱动工作区文件工具，无需 daemon。
+snow-agent 管理定时任务，并把开发方案委派给本机原生编码 Agent（Snow / Codex / OpenCode / Claude Code / Antigravity CLI / ZCode / Cursor）持久执行：同一交付分支的任务串行排队，Agent 独立实现并自测，通过 CLI 受控提交 Git。内置 Agent Loop 直接与配置的模型对话并驱动工作区文件工具，无需 daemon。
 
 所有命令都有离线分层 `--help`，`--json` 输出机器可读结果。本指南按工作流展开：先跑通命令，再看字段和错误处理。
 
 ## 通用约定
 
-- **命令名**：安装后 `snow` 与 `snow-agent` 指向同一 CLI（帮助与示例统一写 `snow-agent`，可互换）。
+- **命令名**：安装后 `snow` 与 `snow-agent` 指向同一 CLI。
 - **帮助**：任何层级 `--help`，如 `snow-agent delegate submit --help`；加 `--json` 输出机器可读的能力对象（`snow-agent delegate submit --help --json`）。帮助离线可用。
 - **结构化结果**：子命令支持 `--json`（放在子命令路径后），stdout 输出恰好一个 JSON 对象，成功为 `{"schema_version":1,"ok":true,...}`，失败为 `{"schema_version":1,"ok":false,"error":{"code","message","next_steps"}}`。
-- **退出码**：确认的业务退出码原样保留；Snow 自身失败为 1；超时或中断等结果不确定为 2。
+- **退出码**：成功为 0。普通任务失败时返回 1，具体原因见错误码。
 - **配置**：正式安装默认存储在 `~/.snow-agent/`，从源码仓库直接运行（开发态）默认存储在 `~/.snow-agent-dev/`（POSIX 目录 0700、文件 0600，Windows 沿用用户目录 ACL），均可用环境变量 `SNOW_AGENT_CONFIG_DIR` 覆盖。
 
 ### Windows
@@ -20,10 +20,10 @@ snow-agent 在本机执行一次性与可复用命令，并把开发方案委派
 py -m pip install snow-agent
 snow doctor --only env --json
 snow agent chat
-snow exec -- python -c "print(123)"
+snow -p "概括当前项目的目录结构" --json
 ```
 
-聊天、`agent run`、Goal 验收命令与子 Agent 的 `Bash` 工具优先使用 `pwsh`，缺失时使用 `powershell.exe`。命令采用 PowerShell 语法，例如 `Get-ChildItem -Force` 和 `Get-Content -LiteralPath '.\说明.txt' -Encoding UTF8`。工具不加载个人配置，按 UTF-8 读写管道。工作区隔离和 coding 委派需要 Git for Windows。第三方 Agent 的安装、登录和系统依赖按各产品要求配置，可用 `snow doctor --only adapters --json` 检查。
+聊天、`snow -p`、Goal 验收命令与子 Agent 的 `Bash` 工具优先使用 `pwsh`，缺失时使用 `powershell.exe`。命令采用 PowerShell 语法，例如 `Get-ChildItem -Force` 和 `Get-Content -LiteralPath '.\说明.txt' -Encoding UTF8`。工具不加载个人配置，按 UTF-8 读写管道。工作区隔离和 coding 委派需要 Git for Windows。第三方 Agent 的安装、登录和系统依赖按各产品要求配置，可用 `snow doctor --only adapters --json` 检查。
 
 本地会话与 Steer 使用私有文件记录回环端点，包含鉴权令牌，不能分享或上传。停止 Daemon 用 `snow daemon stop`，已执行的 Worker 可以继续完成任务。
 
@@ -46,12 +46,6 @@ snow upgrade --check --json
 - 源码 editable、本地路径或 VCS 安装不会被 PyPI 包覆盖。`uvx` / `uv tool run` 没有持久安装；发现新版本时返回 `upgrade_ephemeral`，下一步是 `uvx --refresh snow-agent`，或先 `uv tool install snow-agent`。
 - 安装成功后当前进程仍是旧版本，需要新开一条命令。daemon 正在运行时，先 `daemon stop` 再 `daemon start`，调度器才会用新代码；已经在跑的 Worker 会把当前轮次跑完。
 - `--json` 成功对象包含 `version`、`latest_version`、`installed_version`、`update_available`、`updated`、`installer`、`can_upgrade`、`blocker`、`checked_only`、`restart_required`、`daemon_running`、`next_steps`。有新版本但不能自动替换时，`--check` 仍成功退出，`can_upgrade` 为 false，`blocker` 为 `upgrade_editable`、`upgrade_unmanaged`、`upgrade_ephemeral`、`upgrade_not_installed` 或 `upgrade_tool_missing`。
-
-## 初始化
-
-```bash
-snow-agent init              # 创建用户级配置（已存在则跳过）
-```
 
 ## 可选：向各 Agent 安装 snow Skill
 
@@ -84,23 +78,6 @@ Installed snow Skill into 8 agent(s):
 ```
 
 实际输出还包含其余六个名字的路径与状态，以及 next 指引。Skill 正文仍列出全部可委派目标。重复执行覆盖同名 `SKILL.md`（文件已存在时状态为 `updated`）。未知 Agent 在任何写入前失败。
-
-## 一次性执行与可复用命令
-
-`exec` 与 `command` 在本机同步执行命令：
-
-```bash
-# 本地执行，无需任何配置；-- 后面的 argv 原样传递，不走 shell
-snow-agent exec -- git status
-snow-agent exec --cwd /workspace/repo --timeout 30s --json -- git status
-
-# 反复调用的 CLI 注册后复用
-snow-agent command add meishi --bin /opt/homebrew/bin/meishi
-snow-agent command check meishi                    # 只做本机解析与可执行性检查
-snow-agent command run meishi -- unread            # 按注册配置执行
-```
-
-`--json` 时 stdout 只有一个结果对象（含 exit_code、stdout/stderr、truncation 标记与 error）。
 
 ## 委派：把开发方案交给原生 Agent 持久执行
 
@@ -187,7 +164,7 @@ snow-agent delegate submit --cwd /workspace/repo --agent codex \
 
 1. `snow delegate config --agent zcode --json` 离线定位文件。看 `task_config.path`、实际键名 `key`、按优先级排列的 `entries`、可选字段 `optional_fields` 和示例 `example_yaml`。文件不存在时也能查询。源码运行默认使用 `~/.snow-agent-dev`，`SNOW_AGENT_CONFIG_DIR` 可覆盖默认目录。
 2. 按返回的 `models_command` 运行 `snow delegate models --agent zcode --json`。从 `catalog.providers[]` 分组读取 `models[].model` 和思考档位 `reasoning`。套餐和优惠会变化，按查询时的账号状态回答，保留用户明确指定的新 ID。查询目录无需运行可能消耗额度的 `delegate targets`。
-3. 用户要求修改时，只编辑指定键的列表，保留其他配置和注释。再次运行第一步核对顺序和格式。检查通过只说明该目标的配置可解析，模型可用性由执行端在运行时决定。
+3. 用户要求修改时，只编辑 `task_config` 下指定键的列表，保留其他配置和注释。再次运行第一步核对顺序和格式。检查通过只说明该目标的配置可解析，模型可用性由执行端在运行时决定。
 
 | ZCode 套餐 | 如何读目录 |
 | --- | --- |
@@ -196,24 +173,25 @@ snow-agent delegate submit --cwd /workspace/repo --agent codex \
 
 各组的 `known_models` 仅供了解目录候选。ZCode 配置只需 `model` 与可选的 `effort`。同一型号可能使用不同套餐，模型顺序无法保证只用体验额度。
 
-显式传入任意选模参数时，整次任务使用调用方的选择。否则按执行端 `task_config.yaml` 中该目标的候选顺序尝试。未配置或列表为空时，沿用目标自身的选择。
+显式传入任意选模参数时，整次任务使用调用方的选择。否则按执行端 `config.yaml` 的 `task_config` 段中该目标的候选顺序尝试。未配置或列表为空时，沿用目标自身的选择。
 
-首次收到没有选模参数的新任务时会创建 `~/.snow-agent/task_config.yaml`，使用自定义配置目录时文件也跟随该目录。初始列表均为空。修改后对下一次新提交生效，聊天 `/task`、CLI 与定时委派共用同一规则。
+在 `config.yaml` 的 `task_config` 下按目标填写候选列表。修改后对下一次新提交生效，聊天 `/task`、CLI 与定时委派共用同一规则。
 
 ```yaml
-grok-build:
-  - {model: auto, effort: high, fast: true}
-  - {model: grok-4.7}
-  - {model: composer-2.5}
-opencode:
-  - {model: provider-a/model-a, effort: high}
-  - {model: provider-b/model-b}
-  - {provider: provider-c, model: model-c}
-snow: []
-codex: []
-claude-code: []
-antigravity: []
-zcode: []
+task_config:
+  grok-build:
+    - {model: auto, effort: high, fast: true}
+    - {model: grok-4.7}
+    - {model: composer-2.5}
+  opencode:
+    - {model: provider-a/model-a, effort: high}
+    - {model: provider-b/model-b}
+    - {provider: provider-c, model: model-c}
+  snow: []
+  codex: []
+  claude-code: []
+  antigravity: []
+  zcode: []
 ```
 
 - 只有 `model` 必填。可选的 `effort` 对应 `--reasoning`，`fast: true` 对应 `--fast`。缺省时沿用目标默认值。含特殊字符或形似布尔值的 ID 和档位用引号包围。支持供应商的目标也可填 `provider`。`cursor`、`grok` 与 `grok-build` 共用一个列表，只写一个名称。示例中的 ID、档位和 Fast 能否使用由执行端决定。
@@ -419,14 +397,13 @@ snow-agent daemon stop                # 停止调度；运行中的任务 Worker
 | `task_ipc_unreachable` | 证据文件上报时指定的端点已失效或无法访问 | 用 `task show TASK_ID` 核对当前轮次，在该轮的环境中重新上报，并确保与 Worker 共享同一 `/tmp` |
 | `pending_commit_mismatch` | preflight 预提交轮次中 Agent 改动了既有变更内容、分支或非祖先历史 | 检查仓库历史与工作区；Snow 不 reset 或改写历史，恢复预期状态后 `task resume`（直接 `failed`，不消耗重试预算） |
 | `credential_expired` | ZCode 凭据刷新后仍连续快速以网关凭据过期终止，自动恢复收敛停止 | 检查 ZCode Desktop 登录态、Coding Plan 权益与本机时钟（可结合 `credential_recovery` / `error.details.credential_expires_at` 定位），处理后 `task resume`（直接 `failed`，不消耗重试预算） |
-| `timeout` | 同步 exec 超时 | 确认命令是否仍在运行 |
 | `session_not_found` / `session_in_use` / `session_cwd_mismatch` / `session_corrupt` / `session_store_version_too_new` / `session_persist_failed` | 内置 Agent 持久化会话的恢复、占用与存储错误（详见「持久化会话」） | 按 `next_steps` 处理：列会话后用 `--session` 重试、关闭占用进程或换新会话、升级 snow-agent、检查配置目录磁盘与权限 |
 
 每个错误都带 `next_steps` 建议；`--json` 模式下结构化返回，适合外部 Agent 自行恢复。
 
 ## 内置 Agent Loop：与配置的模型直接对话
 
-`agent` 命令组驱动内置 Agent Loop：从 `models.yaml` 选定一个模型，在工作区内循环调用文件工具与联网工具，直到给出最终答案。不需要 daemon；会话从第一条输入开始自动保存到配置目录的独立会话库（见「持久化会话」），与委派任务存储（`tasks.sqlite3`、`task` 命令）完全隔离，两者不共用数据库、ID、锁目录或错误码。交互式终端（stdin 与 stdout 均为 TTY）直接运行 `snow-agent`（无参数）即启动该 Agent TUI，等价于 `snow-agent agent chat` 的默认参数；非交互终端无参数调用输出根帮助。没有可用模型配置时，TUI 先进入引导式供应商配置（见下），完成后自动进入对话。
+`snow agent chat` 和 `snow -p` 驱动内置 Agent Loop：从 `models.yaml` 选定一个模型，在工作区内循环调用文件工具与联网工具，直到给出最终答案。不需要 daemon；会话从第一条输入开始自动保存到配置目录的独立会话库（见「持久化会话」），与委派任务存储（`tasks.sqlite3`、`task` 命令）完全隔离，两者不共用数据库、ID、锁目录或错误码。交互式终端（stdin 与 stdout 均为 TTY）直接运行 `snow-agent`（无参数）即启动该 Agent TUI，等价于 `snow-agent agent chat` 的默认参数；非交互终端无参数调用输出根帮助。没有可用模型配置时，TUI 先进入引导式供应商配置（见下），完成后自动进入对话。
 
 OpenAI 与 Anthropic 协议分别经官方 `openai` 与 `anthropic` Python SDK 传输（共用单一 `httpx2` 传输栈，只设 600s 停顿超时、不限制单次响应总时长，重试关闭以保持轮次自身的取消语义）；供应商与模型元数据来自 models.dev，运行时容错拉取并缓存（7 天内的缓存离线直读、不访问网络，过期缓存携带缓存中的 ETag 发起一次条件刷新，`304` 仅续期缓存年龄、`200` 重写文档与 ETag，刷新失败回退旧缓存并在 1 小时内不再尝试联网）；第一方供应商的 base URL 是唯一例外，由随包端点表兜底，目录带 api 时以目录为准；随包端点以 `wire_api` 标注请求 API，OpenAI 第一方端点（`https://api.openai.com/v1`）经 Responses API 服务，其余 openai 协议端点走 Chat Completions；思考强度的参数名与形状按随包发布的 `thinking_mappings.yaml` 数据表与 `models.yaml` 用户覆盖翻译。
 
@@ -551,7 +528,7 @@ snow agent rules remove ID
 - 新增时省略 `--path` 即全局生效。指定目录后，工作区是该目录本身或其子目录时生效。保存时展开 `~`，相对路径按运行命令的目录解析为绝对路径，并解析符号链接。匹配依据是聊天工作区（包括 `--cwd` 或恢复会话绑定的目录），与工具访问的文件无关。
 - 同一范围可添加多条。先发送全局规则，再由父目录到子目录逐级发送，同一范围按添加顺序。模型遇到冲突时优先遵循本轮明确要求，其次是更具体的目录规则。规则不改变 Plan 模式和工具权限。
 - `update` 保留未指定的字段及原顺序。`--path` 与 `--global` 互斥。各命令支持 `--json`，规则包含 `id`、`path`（全局为 `null`）和 `prompt`。配置目录中的 `rules.yaml` 由 CLI 写入，可用 `snow config path` 查看路径。
-- 规则随工作区上下文发给聊天主模型，修改从下一轮生效。规则本身不写入对话历史，恢复会话时加载当前配置。`agent run`、子 Agent 和独立 Goal Reviewer 不自动加载。提示词会发给所选模型，请勿写入密钥。
+- 规则随工作区上下文发给聊天主模型，修改从下一轮生效。规则本身不写入对话历史，恢复会话时加载当前配置。`snow -p`、子 Agent 和独立 Goal Reviewer 不自动加载。提示词会发给所选模型，请勿写入密钥。
 
 ### 伴随 Buddy（agent buddies）
 
@@ -589,7 +566,7 @@ Buddy 运行期间只显示一行进度，持续刷新已用耗时并标明当�
 
 这些供应商自己的模型列表不暴露决策模型，所以输入密钥后 Snow 依次向目录中该供应商的模型发送一次最小判断请求（最多 5 个）：凭据被拒、额度耗尽、限流或不可达时立即提示，全部不回答则提示此密钥没有可用模型。保存前对所选模型再确认一次（OpenCode 的模型取自它自己的列表，只在保存时确认；目录供应商在列表阶段已回答过的模型不重复请求），不回答则留在列表并提示换一个。
 
-供应商、模型、调用端点（协议与 `base_url`，主机使用自定义路径时另有 `path`）和凭据保存在 Snow 配置目录的 `decision_model.yaml`（权限 `0600`）。复用聊天凭据时只记录来源模型 ID，调用时从当前聊天配置解析，来源缺失或端点变化时需重新配置；目录供应商按 ID 解析复用的凭据时读取本机的目录缓存。旧版本保存的文件没有端点字段，仍按 OpenCode Go / OpenCode 的内置端点调用。
+供应商、模型、调用端点（协议与 `base_url`，主机使用自定义路径时另有 `path`）和凭据保存在 Snow 配置目录的 `config.yaml` 的 `decision_model` 段（权限 `0600`）。复用聊天凭据时只记录来源模型 ID，调用时从当前聊天配置解析，来源缺失或端点变化时需重新配置；目录供应商按 ID 解析复用的凭据时读取本机的目录缓存。旧版本保存的文件没有端点字段，仍按 OpenCode Go / OpenCode 的内置端点调用。
 
 每个自动跟随的 Buddy 按自己的 `activation_prompt` 判断是否需要补充。每次判断都从空上下文开始，只发送入场规则和本轮脱敏后的用户问题与主回复片段。不加载主会话、Buddy 或此前判断的历史，不提供工具。判断请求和结果不写入 Snow 会话库、转录或诊断日志。Buddy 入场后的正式回答照常使用和保存角色历史。
 
@@ -618,7 +595,7 @@ snow agent buddies remove glossary
 
 ### 搜索 provider 配置（agent search）
 
-内置 Agent 的 `WebSearch` 工具经用户自备凭据的搜索服务执行。凭据保存在配置目录的 `search.yaml`（目录遵循 `SNOW_AGENT_CONFIG_DIR`），已接入 Exa 与 Tavily，可同时配置多家；支持的 provider 及其配置状态以 `agent search list` 为准。
+内置 Agent 的 `WebSearch` 工具经用户自备凭据的搜索服务执行。凭据保存在配置目录的 `config.yaml` 的 `web_search` 段（目录遵循 `SNOW_AGENT_CONFIG_DIR`），已接入 Exa 与 Tavily，可同时配置多家；支持的 provider 及其配置状态以 `agent search list` 为准。
 
 ```bash
 # 支持的 provider、配置状态与默认标记（离线：不读密钥内容、不访问网络）
@@ -632,7 +609,7 @@ snow-agent agent search default exa    # 指定默认 provider（须已配置）
 snow-agent agent search remove exa     # 删除凭据条目（被引用的密钥文件不删除）
 ```
 
-- `search.yaml` 的 `providers` 下每个条目带 `id` 与恰好一个 `api_key`（内联，文件以 0600 保存）或 `api_key_file`（单行密钥文件的引用，相对路径按配置目录解析）；可选 `default_provider` 指向其中一个 id。密钥不进环境变量、日志与输出，也没有接受它的命令行参数。保存不访问网络，也不向搜索服务验证密钥。
+- `config.yaml` 的 `web_search` 段中，`providers` 下每个条目带 `id` 与恰好一个 `api_key`（内联，文件以 0600 保存）或 `api_key_file`（单行密钥文件的引用，相对路径按配置目录解析）；可选 `default_provider` 指向其中一个 id。密钥不进环境变量、日志与输出，也没有接受它的命令行参数。保存不访问网络，也不向搜索服务验证密钥。
 - 默认 provider：显式 `default_provider` 优先；只配置一家时它自动成为默认；删除默认 provider 后只剩一家时，剩下的那家自动成为默认，否则按配置顺序先使用第一家。
 - id 没有对应已接入组件的条目保留在文件中但不参与搜索，`agent search list` 以 `unrecognized` 列出；这样的条目仍可用 `agent search remove` 清理。
 - `--json` 结果：`list` 为 `{config_path, default_provider, providers:[{id, name, doc_url, configured, default, key_source}], unrecognized:[{id}]}`，`add` 为 `{config_path, default_provider, provider:{…同上…}}`，`default` 为 `{config_path, default_provider}`，`remove` 为 `{config_path, removed, default_provider}`。查看类操作不读取密钥内容，也不访问网络。
@@ -647,7 +624,7 @@ snow-agent agent chat --continue                       # 恢复该工作区最�
 snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 ```
 
-- 与无参数运行 `snow-agent` 打开的是同一 TUI；`--model` 指定起始模型，`--cwd` 指定工具工作区（省略时默认启动时的当前目录，即使位于 Git 子目录内）。`--worktree NAME [--worktree-base REF]` 显式创建或附着 Snow 托管的隔离 Git worktree 并在其中启动会话（详见 [Git Worktree 隔离](#git-worktree-隔离agent-worktree)；单独传 `--worktree-base` 或与 `--session` 同用报 `invalid_arguments`；与 `--continue` 同用时仅附着已存在的受管 worktree，不存在报 `worktree_not_found`，再恢复该 worktree 的最近会话）。`--continue` 恢复该工作区最近更新的持久化会话（无历史时报 `session_not_found`）；`--session ID` 恢复指定会话（默认进入会话绑定的原工作区，普通目录已丢失报 `invalid_workspace`，受管 worktree 目录已删除报 `worktree_missing`；显式传了不一致的 `--cwd` 报 `session_cwd_mismatch`）。`--continue` 与 `--session` 互斥（同时给出报 `invalid_arguments`），已有聊天宿主时直接连接，否则由新宿主取得会话独占锁（被其他执行进程占用报 `session_in_use`）；恢复时提示 `resumed` 并标明会话 ID、轮次数与模型 ID，然后逐轮回放全部已保存的对话，保留用户输入、Markdown、思考与工具往来。终端使用原生滚动缓冲承载回放，完整历史同时载入模型上下文。缺少已渲染转录的轮次（如旧会话或 `agent run` 产生的轮次）以完整消息重建，包括正文、已保存的思考内容和工具往来。原来的显示开关、耗时和仅供界面显示的工具详情依赖已保存的终端转录，原模型已从 models.yaml 移除时自动回退当前默认模型并打印 `model '<旧 id>' is no longer configured; using '<当前 id>' (history preserved).`。聊天以内联方式运行，不单独建滚动条、不开启鼠标上报，对话逐行打印进终端常规缓冲区，向上滚动回看历史、滚轮与触控板滚动、拖选与复制都交给终端原生能力。启动时显示产品名称、版本、当前模型与思考档位、工作区和 Git 分支（处于受管 worktree 时同时标明 worktree 标识与分支）。模型名省略供应商命名空间与显示名，模型没有思考选项时省略档位。
+- 与无参数运行 `snow-agent` 打开的是同一 TUI；`--model` 指定起始模型，`--cwd` 指定工具工作区（省略时默认启动时的当前目录，即使位于 Git 子目录内）。`--worktree NAME [--worktree-base REF]` 显式创建或附着 Snow 托管的隔离 Git worktree 并在其中启动会话（详见 [Git Worktree 隔离](#git-worktree-隔离agent-worktree)；单独传 `--worktree-base` 或与 `--session` 同用报 `invalid_arguments`；与 `--continue` 同用时仅附着已存在的受管 worktree，不存在报 `worktree_not_found`，再恢复该 worktree 的最近会话）。`--continue` 恢复该工作区最近更新的持久化会话（无历史时报 `session_not_found`）；`--session ID` 恢复指定会话（默认进入会话绑定的原工作区，普通目录已丢失报 `invalid_workspace`，受管 worktree 目录已删除报 `worktree_missing`；显式传了不一致的 `--cwd` 报 `session_cwd_mismatch`）。`--continue` 与 `--session` 互斥（同时给出报 `invalid_arguments`），已有聊天宿主时直接连接，否则由新宿主取得会话独占锁（被其他执行进程占用报 `session_in_use`）；恢复时提示 `resumed` 并标明会话 ID、轮次数与模型 ID，然后逐轮回放全部已保存的对话，保留用户输入、Markdown、思考与工具往来。终端使用原生滚动缓冲承载回放，完整历史同时载入模型上下文。缺少已渲染转录的轮次（如旧会话或 `snow -p` 产生的轮次）以完整消息重建，包括正文、已保存的思考内容和工具往来。原来的显示开关、耗时和仅供界面显示的工具详情依赖已保存的终端转录，原模型已从 models.yaml 移除时自动回退当前默认模型并打印 `model '<旧 id>' is no longer configured; using '<当前 id>' (history preserved).`。聊天以内联方式运行，不单独建滚动条、不开启鼠标上报，对话逐行打印进终端常规缓冲区，向上滚动回看历史、滚轮与触控板滚动、拖选与复制都交给终端原生能力。启动时显示产品名称、版本、当前模型与思考档位、工作区和 Git 分支（处于受管 worktree 时同时标明 worktree 标识与分支）。模型名省略供应商命名空间与显示名，模型没有思考选项时省略档位。
 
 - 待发预览以 `queued`、`steering...：` 或 Goal 的 `steering [i]` 区分状态，普通待发项按 Steer 优先显示。最多预览三条，其余数量汇总。打开斜杠补全后，可随选项移动浏览候选。
 - 普通轮次和 Goal 执行阶段默认显示 `running…`。收到非空白的思考内容或推理摘要后显示 `thinking…`，收到思考结束信号、正文或工具调用时恢复 `running…`。等待首个响应片段、执行工具和重试请求时显示 `running…`。Goal 检查与评审单独显示进度。没有运行活动、待发事项或待处理结果时不显示活动提示。普通轮次从开始处理消息时计时，排队时间不计入，中途纠偏不重置计时。每轮完成、失败或取消时，聊天记录显示本轮总耗时（`Total time`），不足一秒记为 `<1s`。Goal 的每轮耗时包含检查和评审，整个目标的累计活跃时长在暂停期间停止计时。运行中仍可停止或暂停，有待发消息时可用 `enter` 纠偏，暂停后有恢复入口。停止提示 `stopped` 随草稿改动清除。工作区路径用 `~` 缩写家目录，有命名分支时显示当前分支，路径缩略时保留末尾目录以帮助辨认。界面报告模型、思考档位、模式、启用的视图、上下文已用/窗口（`ctx 已用/窗口`）和累计 token。窗口未知时窗口位置显示 `?`，已用量照常显示、徽标不隐藏；行宽不足时最先挤掉累计 token，上下文占用保留到最后。占用达到 80% 和 95% 时分别提示警告和危急状态，估算的已用量带 `~`，百分比与窗口来源用 `/usage` 查看。
@@ -661,14 +638,14 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 - 首跑向导和聊天主界面连续按两次 `ctrl+c` 可退出，确认窗口为 2 秒。主线和侧问均空闲时提示 `Press ctrl+c again to quit.`。有草稿时先清空，可用 `↑` 召回。普通轮次中提示 `Turn stopped · ctrl+c again to quit`，同时中止本轮正在运行的工具、在途 Web 请求以及本轮自己转入后台的 Bash 命令，此前已结束轮次留下的后台命令不受影响、继续运行并在完成后照常通知。已注入本轮的 Steer 随轮回滚，未消费的 Steer 和 Queue 暂停并保留。Goal 运行中提示 `Goal paused · ctrl+c again to quit`。其他按键取消退出确认。用 `esc` 关闭斜杠菜单。聊天内的弹框中，`esc` 与 `ctrl+c` 都按当前层级返回上一级或关闭弹框，这次按键由弹框消费。空草稿且空闲时可用 `ctrl+d` 退出，`/exit` 与 `/quit` 也可直接退出；断开终端或切换会话后，后台命令继续由原会话处理。
 - 普通轮次运行中，第一次 enter 提交消息显示 `queued`，本轮完成后按 FIFO 开启新轮。空草稿再按 enter 会转向最新一条待发消息，显示 `steering...：原文`。携带纠偏的请求首次返回非空白的思考片段、正文片段或工具调用时，消息立即转为普通用户消息。即使开启 Final-only 或正文仍在缓冲，这条规则也生效。若仍有待发消息，活动行可以提示 `enter steer`。未完成的模型响应会被关闭，下一次请求携带纠偏；模型请求发出前已 pending 的 Steer（含回合开始前已提升的条目）随该请求注入。等待模型限额重试时提交的 Steer 立即结束等待并当场携带纠偏重试。正在执行的工具批等调用与结果全部配对后再注入。Queue（排队待发）在本轮结束进入空闲边界且无未消费 Steer、未暂停时，按 FIFO 逐条开启新轮。`↑` 取回最近一条待发项（不区分通道，按最新提交）回填草稿供编辑后重发；取消或失败会把全部待发项原样保留并切入暂停态，此时 `↑` 召回编辑、ctrl+p 提升、ctrl+n / `/queue <text>` 继续暂存（维持暂停）、空草稿 enter 或带草稿 enter 显式恢复（恢复后按 Steer 优先、Queue 次之弹出）。此队列是内置会话的内存输入控制（`SessionInbox`，进程退出即释放，不持久化），与跨 Agent 委派的任务队列（Task-FIFO）完全无关。
 - 聊天回复和 Plan 方案里的 `mermaid` 代码块闭合后，Snow 将其显示为本地预览链接。点击链接，或把完整的 `file://` 地址粘贴到运行 Snow 的机器上的浏览器。页面支持拖动、缩放、适应窗口、全屏、切换主题、查看和复制源码、导出 SVG 或 PNG。图表在浏览器中离线渲染，解析失败时页面给出错误和源码。代码块未闭合或无法写入预览时，终端保留代码。
-- 预览保存在配置目录 `diagrams/`，HTML 包含图表源码，相同内容共用文件。所有图表引用同目录下的 `assets/`，无需启动服务。删除会话不会删除共享的预览文件。可清理该目录，恢复已有会话时 Snow 根据原始消息重新生成图表。预览链接只用于聊天显示，模型上下文和 `agent run` 的输出保留 Mermaid 原文。
+- 预览保存在配置目录 `diagrams/`，HTML 包含图表源码，相同内容共用文件。所有图表引用同目录下的 `assets/`，无需启动服务。删除会话不会删除共享的预览文件。可清理该目录，恢复已有会话时 Snow 根据原始消息重新生成图表。预览链接只用于聊天显示，模型上下文和 `snow -p` 的输出保留 Mermaid 原文。
 - 按 `ctrl+o` 展开当前会话全部轮次的思考、Mermaid 源码、已完成和运行中的工具调用、Goal 检查与评审详情，再按一次整体收起。被折叠的改动文件汇总同样随详情展开与收起。两次切换都按原顺序刷新整段会话，后续输出沿用当前选择。并发工具按调用顺序排列，结果在对应调用处更新。展开的分组超出视口后仍可查看先前的步骤，正在执行的 Bash 和后续思考继续更新。通过 `--continue`、`--session` 或 `/resume` 恢复时，详情按已保存的消息顺序重建，恢复前在 Final-only 下完成且未展开过的轮次同样只显示用户消息与答复，按 `ctrl+o` 后才出现其思考与工具调用。
 - 有可展开内容时，整体刷新会清空终端屏幕与滚动缓冲并重绘当前会话。终端中早于本会话的输出也会被清除。输入框、原生滚动和拖选复制保持可用。尚无可展开内容时，按键只切换后续输出的显示方式。
 - `Edit`/`Write` 展示带行号的 Diff 预览，超长时截断并标明省略行数。`Bash` 与 Goal 检查分别提供 `stdout` / `stderr` 预览，超长时保留头尾并标明省略行数。`Read`/`Glob`/`Grep`/`WebFetch`/`WebSearch` 等工具展示结构化参数与结果列表/摘要，非法 JSON 参数以 `args (invalid JSON)` 标出。参数与结果分别按 4096 UTF-8 字节上限裁剪并标注 `…[truncated]`。全部展示数据取自循环工具事件或持久化中立消息（信封、执行耗时与只用于展示的 Diff 元数据），展示层不读取工作区文件。
 - ctrl+t 或 `/view` 切换「只看最终回复」模式：开启后不再打印思考行、报告了结果的工具行（成功、非零退出或失败）及工具前的过渡文本，每轮仅保留用户消息、最终答复、被截断的工具行（`timed out`、`cancelled`）、错误块与改动文件清单。它只作用于开启之后的输出；已写进滚动缓冲的行不受影响。开启期间隐藏的思考与工具调用仍记入当前会话的历史，页面与滚动缓冲都不显示；关闭后再按 `ctrl+o`，它们随整段会话的重绘出现，与其它轮次一样展开或收起，再次开启也不会撤回或重复打印。关闭开关本身不补显，Final-only 保持开启时按 `ctrl+o` 也不显示这些过程。状态区显示 `final-only` 与 `tool-detail` 的启用状态，切换本身不向对话打印任何内容；开关只在本会话内有效，不改变会话历史。错误块（`error[code]: …` 与 `next: …`）与被截断的工具行在任何过滤模式下都打印。
 - shift+tab 在空闲边界切换 Auto 与 Plan 两种会话模式。状态区以 `auto`、`plan` 报告当前模式，终端空间有限时仍可确认 Plan 模式；`/help` 的按键表列出 `shift+tab`。轮次运行中（含子 Agent 未收敛）不切换，只打印 `Finish or stop the turn (ctrl+c) before switching modes.`；切换成功打印一行说明（`Plan mode · read-only research and questions; shift+tab returns to Auto` 或 `Auto mode · the full tool set`）。模式由会话宿主保持。新建会话或从磁盘恢复时默认 Auto，重新接入仍在运行的宿主时沿用其当前模式。
 - Plan 模式只读，工具暴露与实际执行两层同时受限：只保留 `Glob`、`Grep`、`Read`、`WebFetch`、`WebSearch`、`HistorySearch`、`HistoryRead` 与 `Subagent`，模型上下文头部注明处于 Plan 模式；模型仍调用 `Write`、`Edit`、`Bash` 时返回 `tool_not_allowed`（只有用户能切回 Auto）。Plan 会话派生的子 Agent 一律没有 `Bash` 与写工具：只能用 `explore` 和 `tools` 全部落在上述只读清单内的自定义角色，`browser`、`general` 及含写或命令工具的角色返回 `subagent_role_not_allowed`。Plan 模式下不启动也不恢复 `/goal`（返回 `invalid_arguments`，提示先按 shift+tab 切回 Auto）。
-- Plan 模式另向模型开放两个专属工具，卡片打开前先把实时页面写进滚动缓冲，交互仍使用内联终端。它们只存在于 `agent chat` 的 Plan 会话：Auto、子 Agent、Goal Reviewer 与 `agent run` 均不提供；参数不合法时返回 `invalid_params`，不出卡片。
+- Plan 模式另向模型开放两个专属工具，卡片打开前先把实时页面写进滚动缓冲，交互仍使用内联终端。它们只存在于 `agent chat` 的 Plan 会话：Auto、子 Agent、Goal Reviewer 与 `snow -p` 均不提供；参数不合法时返回 `invalid_params`，不出卡片。
   - `AskUserQuestion(questions)`：1–4 个问题，每个含 `header`、`question`、2–4 个带说明的 `options` 与可选的 `multiSelect`。调用时回合停在一张内联卡片上直到用户作答，随后同一回合带着答案继续。`↑/↓` 移动选择，`pageup` / `pagedown` 翻阅问题和当前选项的说明，`enter` 选择：单选即选定并进入下一题；多选时按 `enter` 切换选中状态，再用 `Submit · N selected` 提交本题。`Other…` 打开自由输入框（`enter` 确认，`esc` 或 `ctrl+c` 回到选项列表，空输入不确认），`←/→` 在题目间切换。选项列表中按 `esc` 或 `ctrl+c` 将取消结果交给模型（`cancelled: true`），同一回合继续。滚动缓冲保留问题标题、问题以及选定的答案，取消时记为 `question dismissed`。
   - `SubmitPlan(plan, suggested_path)` 将方案全文写入转录，再询问 `Implement this plan?`。
     - `Yes, implement this plan` 在同一回合切到 Auto 并开始实现。模型只执行方案要求的改动，方案正文与 `suggested_path` 不落盘。
@@ -711,11 +688,11 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 - 首次输入、模型响应结束和工具批配对后保存进度。取消、失败或宿主退出后可[续接未完成轮次](#续接未完成轮次)。最终回答和本轮消息在同一事务提交，同时清除本轮的恢复记录。提交失败报 `session_persist_failed`，保留最近保存的进度。
 - 空闲时输入 `/connect` 或 `/provider` 打开「Connect your providers」，默认进入 LLM；`/decision-model` 打开同一向导并直接进入 Decision model。在列表或空筛选框中用 `←/→` 切换 LLM、Web Search 和 Decision model，各自保留步骤、选择和输入。用 `tab` / `shift+tab` 前后移动焦点。编辑表单或已有筛选词时，左右键移动光标。要保留草稿并切页，先将焦点移到选项卡栏，再按左右键。用 `↑/↓` 选择供应商，`enter` 继续，`esc` 或 `ctrl+c` 返回上一步，在供应商列表中则返回聊天。保存当前类型后回到聊天，其他未保存的草稿随之丢弃。轮次运行或停止中时，命令保留草稿并提示先结束当前轮。
   - **LLM** 可筛选目录供应商或选择自定义端点（输入供应商 ID，按 `tab` 聚焦协议选择器，或在 ID 框按 `↑/↓` 切换协议），确认 base URL、录入 API 密钥、拉取模型清单并选择模型。有已知档位或可手动指定强度时，再确认思考选项。保存将供应商合并进本会话实际加载的 `models.yaml`（含 `--config` 指定的文件），保留其他供应商和顶层配置，刷新 `/model` 列表，并在保留对话上下文的情况下切换模型和思考强度。切换成功后将选择写入 `default_model` 和 `default_thinking`。选择未变时提示 `already the current model`，切换失败时保留原模型。加载已保存文件失败时提示重启。
-  - **Web Search** 列出搜索供应商的配置状态和默认标记。选中后按 `enter` 录入或替换密钥，再按 `enter` 保存。在列表中选中已配置的供应商，按 `d` 设为默认，按 `ctrl+x` 移除其配置。变更写入配置目录的 `search.yaml`，当前会话下一次调用 WebSearch 即生效。
+  - **Web Search** 列出搜索供应商的配置状态和默认标记。选中后按 `enter` 录入或替换密钥，再按 `enter` 保存。在列表中选中已配置的供应商，按 `d` 设为默认，按 `ctrl+x` 移除其配置。变更写入配置目录的 `config.yaml` 的 `web_search` 段，当前会话下一次调用 WebSearch 即生效。
   - 密钥字段自动聚焦并遮罩输入，调整终端大小时保留光标。退回上一步会丢弃该字段的密钥。密钥不进入聊天记录、终端滚动缓冲、输入历史或日志。拉取或保存失败时可按提示重试。
-- `/goal`：会话内的迭代目标闭环，与 `agent run --goal` 共用同一 Core 编排（验收判据、Reviewer 与硬护栏见「agent run」一节）。`/goal [--check CMD]... [--max-rounds N] [--max-stalls N] [--max-duration DUR] [--check-timeout SEC] [--no-review] OBJECTIVE` 启动一个 Goal：只解析开头连续的 `--` 选项，遇到 `--` 或第一个非选项 token 起的剩余原文原样作为目标（无需转义），`--check` 的值可用双引号包裹；默认启用 Reviewer，须至少有一条 `--check` 或保留 Reviewer。已有 Goal 处于运行或暂停状态时拒绝覆盖（先 `/goal status`、`/goal pause` 或 `/goal clear`），普通轮次运行中须先 ctrl+c；参数不合法时打印错误块且不改变现有状态。每轮依次为 Worker 轮次（照常逐轮持久化）→ `--check` 命令按声明顺序全部执行 → 全部通过后运行 Reviewer，任一未过即把裁剪后的诊断与评审缺口作为下一轮提示。Goal 运行期间输入的普通文本（enter、ctrl+n、`/steer`、`/queue` 同样）不进入 Steer / Queue 通道，而是成为下一轮的纠偏：待发预览区显示 `steering [i] …`（最多预览三条，其余数量汇总），空草稿按 `↑` 可撤回最后一条到输入框重新编辑；下一轮把纠偏置顶吸收，验证全部通过但仍有未吸收纠偏时不会结项。ctrl+c（或 `/goal pause`）立即中断在途模型请求、检查进程组或评审，Goal 转入暂停并保留全部进度（活动行显示 `goal paused` 与 `/goal resume`），退出确认窗提示「Goal paused · ctrl+c again to quit」。暂停期间可照常发送消息人工介入、`/model` 换模型，之后 `/goal resume [--max-rounds N] [--max-stalls N] [--max-duration DUR] [补充纠偏]` 继续（清零停滞计数并清除暂停原因）：因 `max_rounds_reached` 或 `steering_pending_at_budget` 暂停时须把 `--max-rounds` 提高到已用上限之上、因 `max_duration_reached` 暂停时须提高 `--max-duration`，否则明确拒绝并给出增配命令；暂停发生在验证阶段且期间既无人工对话也无新纠偏时，恢复只重跑该轮验证而不重做 Worker 轮次。`/goal` 无参等价 `/goal status`（无 Goal 时打印用法）；`/goal status` 随时可用，打印目标、状态、轮次、停滞、累计活跃时长 / 上限、检查命令清单、Reviewer 开关、最近一轮结论与待生效纠偏条数，仅在暂停或终态另附停止原因；`/goal clear` 仅在暂停或终态可用并打印 `goal cleared`；切换会话不影响原宿主正在执行的 Goal；`/help` 的会话信息带一行 `goal: <状态> (round k/N)`。
+- `/goal`：会话内的迭代目标闭环，与 `snow -p --goal` 共用同一 Core 编排（验收判据、Reviewer 与硬护栏见「snow -p」一节）。`/goal [--check CMD]... [--max-rounds N] [--max-stalls N] [--max-duration DUR] [--check-timeout SEC] [--no-review] OBJECTIVE` 启动一个 Goal：只解析开头连续的 `--` 选项，遇到 `--` 或第一个非选项 token 起的剩余原文原样作为目标（无需转义），`--check` 的值可用双引号包裹；默认启用 Reviewer，须至少有一条 `--check` 或保留 Reviewer。已有 Goal 处于运行或暂停状态时拒绝覆盖（先 `/goal status`、`/goal pause` 或 `/goal clear`），普通轮次运行中须先 ctrl+c；参数不合法时打印错误块且不改变现有状态。每轮依次为 Worker 轮次（照常逐轮持久化）→ `--check` 命令按声明顺序全部执行 → 全部通过后运行 Reviewer，任一未过即把裁剪后的诊断与评审缺口作为下一轮提示。Goal 运行期间输入的普通文本（enter、ctrl+n、`/steer`、`/queue` 同样）不进入 Steer / Queue 通道，而是成为下一轮的纠偏：待发预览区显示 `steering [i] …`（最多预览三条，其余数量汇总），空草稿按 `↑` 可撤回最后一条到输入框重新编辑；下一轮把纠偏置顶吸收，验证全部通过但仍有未吸收纠偏时不会结项。ctrl+c（或 `/goal pause`）立即中断在途模型请求、检查进程组或评审，Goal 转入暂停并保留全部进度（活动行显示 `goal paused` 与 `/goal resume`），退出确认窗提示「Goal paused · ctrl+c again to quit」。暂停期间可照常发送消息人工介入、`/model` 换模型，之后 `/goal resume [--max-rounds N] [--max-stalls N] [--max-duration DUR] [补充纠偏]` 继续（清零停滞计数并清除暂停原因）：因 `max_rounds_reached` 或 `steering_pending_at_budget` 暂停时须把 `--max-rounds` 提高到已用上限之上、因 `max_duration_reached` 暂停时须提高 `--max-duration`，否则明确拒绝并给出增配命令；暂停发生在验证阶段且期间既无人工对话也无新纠偏时，恢复只重跑该轮验证而不重做 Worker 轮次。`/goal` 无参等价 `/goal status`（无 Goal 时打印用法）；`/goal status` 随时可用，打印目标、状态、轮次、停滞、累计活跃时长 / 上限、检查命令清单、Reviewer 开关、最近一轮结论与待生效纠偏条数，仅在暂停或终态另附停止原因；`/goal clear` 仅在暂停或终态可用并打印 `goal cleared`；切换会话不影响原宿主正在执行的 Goal；`/help` 的会话信息带一行 `goal: <状态> (round k/N)`。
 - Goal 转录按顺序记录启动信息（目标预览、轮次预算、检查数量与评审配置）、各轮进度、检查结果、评审结论和终态。有纠偏时打印 `steering applied`，构造的续接提示不回显成用户消息。每条检查即时显示运行状态，结束后报告结果和耗时。失败时提供错误摘要，超时记为 `timed out`。用 `ctrl+o` 可查看命令及 `stdout` / `stderr` 预览。final-only 隐藏通过的检查，保留失败检查。评审报告 `achieved`、`continue` 或 `blocked` 及摘要，最多显示 5 条 `gap`，可用 `ctrl+o` 查看 `evidence`。评审结论在任何过滤模式下都保留。终态记录轮次、累计活跃时长与后续操作。
-- 需要交互终端：`--json`、`--no-input` 或非 TTY 调用返回结构化 `agent_chat_not_interactive` 并指向 `agent run`。缺少可用模型配置时进入首跑引导向导；退出向导（未保存）以退出码 0 结束。
+- 需要交互终端：`--json`、`--no-input` 或非 TTY 调用返回结构化 `agent_chat_not_interactive` 并指向 `snow -p`。缺少可用模型配置时进入首跑引导向导；退出向导（未保存）以退出码 0 结束。
 - macOS 上发送系统通知：普通任务回复完成或失败时各通知一次（存在运行中或待交付后台子 Agent 期间不提前通知，待全部子 Agent 收敛或任务失败后再通知一次），Goal 只在达成或暂停时通知一次，Worker 轮次不单独通知。多个终端接入同一会话时，宿主在轮次或 Goal 结束时按接入顺序选择仍在线、支持且启用了通知的第一个终端发送。切走或断开的终端不参与选择。没有符合条件的终端时跳过通知，切回或重连时只回放内容。普通回复通知只取答复内容，略去代码块、Markdown 标题和强调标记，链接保留名称。首行或首句较短且还有后文时，用这段开头作标题，其余内容作正文；否则直接显示正文。正文压成一行，超过 200 字符时截断并以 `…` 结尾。回复没有可读文本时显示 `Reply finished`，失败时显示 `Turn failed [错误码]`。Goal 通知显示 `Goal achieved` / `Goal failed` / `Goal paused` 和目标简写。按 `ctrl+c` 取消的轮次、`/compact` 等本地操作、侧问（`/btw`、`/side`）与 Buddy 问答（`/ask`）不通知。iTerm2、Ghostty、WezTerm 与 kitty 中由终端自己发出通知，点击通知回到发送它的终端会话；这需要系统设置的通知列表里允许该终端 App 发送通知，未获允许时 iTerm2 不显示通知也不弹授权请求，需在系统设置中手动打开。其余终端以及 tmux、screen 之内不发送通知，其他平台也不发送。`SNOW_AGENT_NOTIFY=0` 可关闭通知，测试套件与自动化借此与桌面隔离。
 
 #### 在聊天中委派和查询本机任务
@@ -741,51 +718,51 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 
 ### 模型限额恢复
 
-- `agent run`、聊天和 Goal 对各供应商及代理返回的 HTTP 429 使用同一套重试策略。短时限流或原因未确认时，优先遵守有效的 `Retry-After` 和已触发额度的重置时间。没有期限时依次等待 5、10、20、30 秒，每次额外随机延迟 0–10%。同一请求最多自动短重试 4 次，累计短等待不超过 120 秒。供应商明确要求单次等待超过 120 秒时可延后探测一次。
+- `snow -p`、聊天和 Goal 对各供应商及代理返回的 HTTP 429 使用同一套重试策略。短时限流或原因未确认时，优先遵守有效的 `Retry-After` 和已触发额度的重置时间。没有期限时依次等待 5、10、20、30 秒，每次额外随机延迟 0–10%。同一请求最多自动短重试 4 次，累计短等待不超过 120 秒。供应商明确要求单次等待超过 120 秒时可延后探测一次。
 - 多次重试后仍无法确认原因，累计短等待达到一分钟并暂停时，`details.recovery` 保留 `kind: unknown` 并标记 `suspected_window: true`，提示检查套餐重置时间或切换模型。仅凭连续 429 不推断具体窗口或重置时刻。
 - 响应明确指出 5 小时额度耗尽时，优先按给出的恢复时间重试。没有明确期限时，从收到限额响应起等满 5 小时探测一次。阿里云 Coding Plan 还支持周窗口（UTC+8 周一零点恢复）与月窗口（缺少期限时手动恢复）。同时触发多个窗口时按最晚的可信恢复时间处理。每个窗口自动探测一次，同一请求最多再按供应商明确延后的期限追加一次探测。
 - 余额不足、硬预算耗尽，或明确提示已达到 Token Plan 用量上限且无等待或重置信息时，直接暂停并返回 `model_quota_exhausted`，补充余额或调整预算后可继续。 [OpenAI 限流](https://developers.openai.com/api/docs/guides/rate-limits#rate-limits-in-headers) · [Anthropic 限流](https://platform.claude.com/docs/en/api/rate-limits) · [阿里云 Coding Plan FAQ](https://www.alibabacloud.com/help/en/model-studio/coding-plan-faq)
-- 等待时会显示原因和预计重试时间。在聊天中，等待期间把待发消息提升为 Steer 会立即结束等待并重试：此次重试仍受限并进入等待时，活动行显示 `limited again` 和当前重试时间。同一限额的短等待沿用原期限与剩余重试次数，延后探测计入重试次数。`ctrl+c` 或 `/retry cancel` 取消限额等待，将已保存的请求转为可手动续接的未完成轮次。`/exit` 保留进度，有定时恢复的请求在下次打开该会话时按原期限继续等待或立即续接。手动暂停的请求使用 `/retry` 续接。前台命令将等待状态写到标准错误，可用 `snow-agent agent run --session ID` 或 `snow-agent agent run --continue` 手动续接。用 `agent sessions show ID --json` 查看 `recovery` 状态和 UTC 期限。
+- 等待时会显示原因和预计重试时间。在聊天中，等待期间把待发消息提升为 Steer 会立即结束等待并重试：此次重试仍受限并进入等待时，活动行显示 `limited again` 和当前重试时间。同一限额的短等待沿用原期限与剩余重试次数，延后探测计入重试次数。`ctrl+c` 或 `/retry cancel` 取消限额等待，将已保存的请求转为可手动续接的未完成轮次。`/exit` 保留进度，有定时恢复的请求在下次打开该会话时按原期限继续等待或立即续接。手动暂停的请求使用 `/retry` 续接。前台命令将等待状态写到标准错误，可用 `snow -p --session ID` 或 `snow -p --continue` 手动续接。用 `agent sessions show ID --json` 查看 `recovery` 状态和 UTC 期限。
 - 续接使用原会话和此前已配对的工具结果。聊天中暂停的请求可用 `/model` 换模型，请求改在新模型上续接，旧模型的期限与重试预算不再沿用；之后可用空草稿 enter 将待发消息提升为 Steer 续接，`/retry` 直接续接。Plan 轮次从聊天中恢复。Goal Worker 在会话打开期间继续原轮与验收，重新打开后可续接保存的 Worker 请求。Goal 编排进度由当前进程持有。子 Agent 和 Reviewer 的独立请求随各自的内存会话结束。
 
-### agent run：前台执行（普通任务与 Goal 闭环）
+### snow -p：前台执行（普通任务与 Goal 闭环）
 
 ```bash
-snow-agent agent run 'Summarize notes/ and write summary.md' --json
-snow-agent agent run --json < task.md
-snow-agent agent run --goal < task.md
-snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna 'List the markdown files under notes/'
-snow-agent agent run --worktree feat-auth --worktree-base main '实现认证改造' --json
-snow-agent agent run --continue 'Then summarize what you changed' --json
-snow-agent agent run --session s-9a1b2c3d4e5f6071 'Follow up on that'
+snow -p 'Summarize notes/ and write summary.md' --json
+snow -p --json < task.md
+snow -p --goal < task.md
+snow -p --config ./llm/models.yaml --model gpt-6-luna 'List the markdown files under notes/'
+snow -p --worktree feat-auth --worktree-base main '实现认证改造' --json
+snow -p --continue 'Then summarize what you changed' --json
+snow -p --session s-9a1b2c3d4e5f6071 'Follow up on that'
 
-snow-agent agent run '让 tests/test_new.py 通过' --goal --check 'pytest -q tests/test_new.py' --json
-snow-agent agent run --worktree fix-tests '让 tests/test_new.py 通过' --goal --check 'pytest -q tests/test_new.py' --json
-snow-agent agent run '从 notes/ 生成 summary.md' --goal --check 'test -s summary.md' --no-review
-snow-agent agent run '补齐 README 的用法说明' --goal --max-rounds 4 --max-duration 20m
+snow -p '让 tests/test_new.py 通过' --goal --check 'pytest -q tests/test_new.py' --json
+snow -p --worktree fix-tests '让 tests/test_new.py 通过' --goal --check 'pytest -q tests/test_new.py' --json
+snow -p '从 notes/ 生成 summary.md' --goal --check 'test -s summary.md' --no-review
+snow -p '补齐 README 的用法说明' --goal --max-rounds 4 --max-duration 20m
 ```
 
 - 普通任务可传 `--steer-socket PATH` 开放本机端点，运行结束后清理。POSIX 使用 Unix socket（0600）。Windows 使用私有目录下的端点文件，客户端连接其中的 `127.0.0.1` 和动态端口，先发送一行 `{"auth":"<文件中的 token>"}`。随后每个连接发送一行 `{"type":"steer","text":"补充要求"}`。收到 `{"ok":true}` 代表已进入收件箱。没有活动轮次时返回 `steer_not_running`，空文本返回 `invalid_task_input`。同一系统用户的进程均可连接。该参数不能与 `--goal` 同用。
-- 普通任务和 Goal 共用同一条提示词。优先使用单个位置参数，包含空格时用引号包裹。提示词以 `-` 开头时放在 `--` 后，例如 `snow-agent agent run -- '--help 的作用是什么？'`。省略位置参数时，从管道或重定向文件读取 UTF-8 文本到 EOF，不等待终端键盘输入。
+- 普通任务和 Goal 共用同一条提示词。优先使用单个位置参数，包含空格时用引号包裹。提示词以 `-` 开头时放在 `--` 后，例如 `snow -p -- '--help 的作用是什么？'`。省略位置参数时，从管道或重定向文件读取 UTF-8 文本到 EOF，不等待终端键盘输入。
 - 默认执行一次任务。加上 `--goal` 时将提示词作为迭代目标。`--goal` 可放在提示词前后。`--reasoning LEVEL` 指定本次任务或 Goal Worker 的思考档位，随会话持久化，不改写模型配置。
 - 普通模式可用 `--session ID` 或 `--continue` 续接未完成轮次，提示词可省略，也可作为追加指令。限额请求仍待恢复时请省略提示词。会话没有待续接内容且未提供提示词时返回 `model_recovery_not_found`，新会话缺少提示词返回 `invalid_arguments`。在 `--goal` 以外使用任何 Goal 专属选项（`--check`、`--no-review`、`--max-rounds`、`--max-stalls`、`--max-duration`、`--check-timeout`、`--reviewer-model`）返回 `invalid_arguments`。
-- `--worktree NAME [--worktree-base REF]` 同时适用于普通 `agent run` 与 `agent run --goal`：显式创建或附着受管 Git worktree 并在其中执行任务（详见 [Git Worktree 隔离](#git-worktree-隔离agent-worktree)）。单独传 `--worktree-base` 或把 `--worktree` 与 `--session` 同用报 `invalid_arguments`；与 `--continue` 同用时仅附着已存在的受管 worktree（不存在报 `worktree_not_found`）并恢复该 worktree 的最近会话。任务结束时默认保留 worktree 与分支，不自动删除。
-- 普通任务使用 Auto 模式，输出末轮答复与改动文件清单。每轮结束后，Snow 等待仍在运行的后台 Bash 和 Subagent，把完成通知交给模型开启续接轮。中断或退出时终止该会话剩余的后台工作。`agent run` 不提供 Plan 模式、`AskUserQuestion`、`SubmitPlan` 与 `EnterWorktree`。
-- **普通任务的总时限**。`--timeout DURATION`（如 `890s`、`5m` 或裸秒数）给普通 `agent run` 设置一条墙钟截止线，包含会话启动、模型请求、恢复等待、后台等待和所有续接轮。到点后取消未结束的轮次并终止剩余后台工作，已有保存的答复时输出最近一轮答复及累计文件清单，JSON 加上 `deadline_reached: true`。首轮答复尚未保存时返回 `agent_run_timeout`。INFO 日志 `agent_run_deadline` 记录截止时仍在运行的后台命令 ID。调用方设置了外部时限时，须为进程清理、输出与调用方收尾留时间。该参数只用于普通任务，省略时等待后台交付完成。
-- **后台 Bash 的时限**。普通 `agent run` 主会话的每条 Bash 命令从转入后台起独立计时，默认 10 分钟。模型可在调用 Bash 时用 `background_timeout` 指定后台秒数（正整数，通常最多 7200 秒）。前台等待 `timeout` 不占用后台时限。主动请求 `background: true` 和前台等待到期后自动转后台都适用。例如，预计运行两小时的全量测试可以指定 `background_timeout: 7200`。要给启动、清理等环节留出余量，可用 `BASH_MAX_TIMEOUT_MS=10800000` 将可选上限提高到三小时，再由模型指定 `background_timeout: 10800`。
+- `--worktree NAME [--worktree-base REF]` 同时适用于普通 `snow -p` 与 `snow -p --goal`：显式创建或附着受管 Git worktree 并在其中执行任务（详见 [Git Worktree 隔离](#git-worktree-隔离agent-worktree)）。单独传 `--worktree-base` 或把 `--worktree` 与 `--session` 同用报 `invalid_arguments`；与 `--continue` 同用时仅附着已存在的受管 worktree（不存在报 `worktree_not_found`）并恢复该 worktree 的最近会话。任务结束时默认保留 worktree 与分支，不自动删除。
+- 普通任务使用 Auto 模式，输出末轮答复与改动文件清单。每轮结束后，Snow 等待仍在运行的后台 Bash 和 Subagent，把完成通知交给模型开启续接轮。中断或退出时终止该会话剩余的后台工作。`snow -p` 不提供 Plan 模式、`AskUserQuestion`、`SubmitPlan` 与 `EnterWorktree`。
+- **普通任务的总时限**。`--timeout DURATION`（如 `890s`、`5m` 或裸秒数）给普通 `snow -p` 设置一条墙钟截止线，包含会话启动、模型请求、恢复等待、后台等待和所有续接轮。到点后取消未结束的轮次并终止剩余后台工作，已有保存的答复时输出最近一轮答复及累计文件清单，JSON 加上 `deadline_reached: true`。首轮答复尚未保存时返回 `agent_run_timeout`。INFO 日志 `agent_run_deadline` 记录截止时仍在运行的后台命令 ID。调用方设置了外部时限时，须为进程清理、输出与调用方收尾留时间。该参数只用于普通任务，省略时等待后台交付完成。
+- **后台 Bash 的时限**。普通 `snow -p` 主会话的每条 Bash 命令从转入后台起独立计时，默认 10 分钟。模型可在调用 Bash 时用 `background_timeout` 指定后台秒数（正整数，通常最多 7200 秒）。前台等待 `timeout` 不占用后台时限。主动请求 `background: true` 和前台等待到期后自动转后台都适用。例如，预计运行两小时的全量测试可以指定 `background_timeout: 7200`。要给启动、清理等环节留出余量，可用 `BASH_MAX_TIMEOUT_MS=10800000` 将可选上限提高到三小时，再由模型指定 `background_timeout: 10800`。
 - **提高时限**。启动 Snow 前设置 `BASH_DEFAULT_TIMEOUT_MS` 提高默认后台时限，设置 `BASH_MAX_TIMEOUT_MS` 提高模型可选上限。两者均以毫秒为单位，向上取整到秒。无效值或低于内置值的设置不生效。默认时限高于上限时，上限随之提高。
 - **停止与续接**。模型可通过 `TaskStop(task_id)` 停止不再需要的后台 Bash 进程组，`task_id` 取自当前命令的 `command_id`。其余命令等待各自完成或超时。达到后台时限后，Snow 终止该进程组并把原因、时限和输出交给模型，由模型决定是否用更长时限重跑。
 - **等待提示**。轮次结束后仍在等待后台工作，满 5 秒时向终端上的 stderr 提示一次 `Waiting for results…`。使用 `--json` 时仅在 stdout 不是终端、stderr 是终端时提示。设置 `SNOW_AGENT_LOG_LEVEL=INFO` 后，`agent_bg_wait` 记录仍在等待的命令 ID 和 PID，`agent_bg_stop` 记录模型请求停止的命令与状态。
 - **Goal 闭环（`--goal`）**：在前台迭代推进一个目标，直到验收通过或触达护栏，与 `agent chat` 内的 `/goal` 共用同一 Core 编排。每轮 Worker 等后台 Bash 和 Subagent 完成并交付结果后才进入验收。用户暂停 Goal 时会取消在途子 Agent。此前已结束轮次留下的 Bash 命令继续运行，相关通知在恢复后交付。验收判据由 `--check CMD`（可重复，至多 10 条，单条 ≤ 8192 字符；每轮 Worker 结束后在工作区根按声明顺序全部执行，全部退出码 0 且未超时才算通过，单条超时取 `--check-timeout`，1–600 秒、默认 120，超时即判失败并终止进程组）与独立 Reviewer（默认启用，`--no-review` 关闭，关闭时至少要有一条 `--check`）组合而成：检查未全过则短路跳过评审；全部通过后，Reviewer 在一个只含 Glob / Grep / Read 的隔离只读会话里（不读 Worker 的对话历史、不写入会话库，调用其他工具返回 `tool_not_allowed`）对照目标、已吸收纠偏、变更文件清单、检查结果与 Worker 回复摘要核查工作区，给出 `achieved | continue | blocked` 裁决；`achieved` 却列有缺口时按 Fail-Closed 降为 `continue`，无法解析的结构化输出至多修正重试一次，连续两轮仍无效以 `goal_reviewer_failed` 停止。失败检查的裁剪诊断（stdout / stderr 各按头尾保留至 4096 字节）与评审缺口构成下一轮 Worker 的结构化提示。`--reviewer-model ID` 指定 Reviewer 使用的模型（默认与 Worker 相同）。
 - **硬护栏**：`--max-rounds`（Worker 轮次上限，1–50，默认 8）、`--max-stalls`（连续停滞轮次上限，1–10，默认 2；停滞指本轮无文件改动、无新增通过的检查且 Git 工作区无变化，或失败指纹与上一轮完全相同）、`--max-duration`（累计活跃时长，10s–12h，默认 30m，接受 `30s` / `5m` / `1h` 或裸秒数）任一触达即停，绝不多跑一轮；`--max-duration` 在活跃时长耗尽的当下暂停，在途的模型请求、检查命令或评审随之取消。Worker 轮次保存进度并在完成时提交，Reviewer 轮次不入库。等待模型额度恢复的时间不计入活跃时长。
 - **停止与恢复**：护栏停止、Reviewer 判 `blocked`、评审失败、Worker 轮次失败（返回原始错误码）与 Ctrl+C 中断均以退出码 1 返回，`details` 带 `session_id`、`files` 与完整 `goal` 快照（`status` 为 `failed`，含 `stop_reason`、逐轮记录与末轮检查 / 评审）；Ctrl+C 会先终止在途模型请求、检查命令进程组或评审，再返回 `goal_cancelled`。Goal 编排状态不落盘：提高预算重跑时以 `--session <id>` 接续该会话的对话上下文，或 `agent chat --session <id>` 进入会话后用 `/goal` 继续。
-- `--continue` / `--session ID` 与 `agent chat` 语义一致（互斥校验、工作区绑定校验、独占锁、模型回退，受管 worktree 目录已删除时 `--session` 报 `worktree_missing`），恢复后本轮接在该会话完整历史之后执行；`agent chat` 与 `agent run` 创建和消费的会话完全互通。
+- `--continue` / `--session ID` 与 `agent chat` 语义一致（互斥校验、工作区绑定校验、独占锁、模型回退，受管 worktree 目录已删除时 `--session` 报 `worktree_missing`），恢复后本轮接在该会话完整历史之后执行；`agent chat` 与 `snow -p` 创建和消费的会话完全互通。
 - 与 `agent chat` 共用同一套 skill 发现与加载（见下节）：非交互任务同样按描述匹配 skill；普通任务提示词以已发现的 `/<skill-name>` 开头时同样直接加载该 skill，命令后的文本作为任务，落盘的轮次仍记录所键入的命令。会话内子 Agent、Snow 委派与任务管理同样可用。普通编码请求在当前工作区直接完成，委派和启动常驻服务的授权范围见[默认系统提示与项目指令](#默认系统提示与项目指令)。
-- 普通 `agent run` 的 `ok: true` 表示会话正常结束且末轮 `reply` 含非空白正文。需要自动验收产物时，可通过 `--goal` 和 `--check` 指定检查命令。
+- 普通 `snow -p` 的 `ok: true` 表示会话正常结束且末轮 `reply` 含非空白正文。需要自动验收产物时，可通过 `--goal` 和 `--check` 指定检查命令。
 - `files` 只列本会话有写入依据的工作区普通文件。两个窗口可以同时访问同一目录。例如 A 用 Python 读取状态，期间 B 修改了文件，只有 B 的清单包含这次写入。工作区或 Git 状态的前后差只能说明文件发生了变化，无法识别写入者。Snow 不据此向任何窗口添加路径。
 - Write、Edit 按成功结果记账。Bash 使用单次调用独立的写入记录，覆盖常见的输出重定向、复制与移动，以及 Python 脚本的文件写入。目标直接按路径核实，仓库里的其他文件和目录数量不影响查找。命令转后台时交付已记录的路径，退出时将后续记录交给正在运行的轮次或下一轮。共享工作区的子 Agent 汇入自己的写入记录，隔离 worktree 的改动单独列出。
 - 清单遵守文件发现的忽略规则，排除 `.git`、符号链接、工作区外和已删除的文件。Git 仓库中只保留仍未提交的路径，嵌套仓库各自查询。Git 不可用时保留有写入记录的路径。已登记的路径可以按内容摘要排除未改变内容的覆盖写。每个路径按首次写入顺序列一次，先新建再修改仍为 `created`。
-- 当命令可能还有无法追踪的写入时，`agent run --json` 返回 `files_incomplete: true`，失败时在 `error.details` 中返回该标记。文本模式提示文件清单可能不完整，聊天和历史回放在列出这类文件时也会提示。任意外部程序、未启用 Python 站点初始化的解释器、复杂脚本以及超出写入记录预算的命令都可能触发此提示。空清单此时只表示没有可确认的改动。需要确认仓库全部未提交内容时，可用 `git status` 查看各窗口共同留下的状态。
+- 当命令可能还有无法追踪的写入时，`snow -p --json` 返回 `files_incomplete: true`，失败时在 `error.details` 中返回该标记。文本模式提示文件清单可能不完整，聊天和历史回放在列出这类文件时也会提示。任意外部程序、未启用 Python 站点初始化的解释器、复杂脚本以及超出写入记录预算的命令都可能触发此提示。空清单此时只表示没有可确认的改动。需要确认仓库全部未提交内容时，可用 `git status` 查看各窗口共同留下的状态。
 - 文本模式 stdout 先输出答案再输出改动文件清单与归属会话：`files:` 行加每行 `  <path> (<change>)`（`change` 为 `created`/`modified`），清单完整且无改动时输出 `no files changed`；供应商上报了流式用量时输出 `usage: in … · out … · total … [· cached … · reasoning … · ctx <p>% (x/y)]`（未上报则省略，不打印误导性零值），同时输出 `session: <id>`；在受管 worktree 中运行时，末尾追加 `worktree: <name> (<branch>, clean|dirty[, +N ahead])`、`path` 与清理提示（原工作区有未提交改动时一并提示未带入）。`--json` 成功输出 `{schema_version, ok, session_id, model:{id, provider, model}, reply, files, usage}`（`files` 为 `[{path, change}]`，按首次记录的顺序排列；`usage` 为 `{input_tokens, output_tokens, total_tokens, cached_input_tokens, cache_creation_input_tokens, reasoning_tokens, requests, provider_reported, context_tokens, context_window, context_percent, context_source, summary}`，`summary` 单列摘要及其核查的 `requests`、各 token 字段及 `provider_reported`，已包含在累计值中，`context_source` 为 `provider`（供应商上报）/`estimated`（有效视图估算）/`unknown`；发生模型回退时附加 `model_fallback_from`；在受管 worktree 中运行时附加 `worktree:{name, path, branch, origin_repo_root, base_commit, dirty, ahead_commits}`，通过 `--worktree` 启动时另含 `dirty_origin`；Goal 运行另带 `goal:{goal_id, status, stop_reason, current_round, rounds_completed, max_rounds, stalls, max_stalls, elapsed_seconds, max_duration_seconds, checks, review, rounds, pending_steering}`，其中 `checks` 为末轮检查 `[{command, exit_code, timed_out, passed, duration_ms, stdout_excerpt, stderr_excerpt, truncated}]`、`review` 为末轮裁决 `{verdict, summary, gaps, evidence, parse_fallback}` 或 `null`、`rounds` 为逐轮 `[{round_no, files, checks, review, stalled, duration_ms, steering_applied}]`），失败走统一错误信封。`model_response_truncated` 和 `model_empty_response` 的 `error.details` 包含末次响应的 `stop_reason`、`output_tokens`（未上报为 `null`）和供应商上报的 `reasoning_tokens`，Responses 另带 `status`。已发生模型请求时终态错误的 `details.usage` 包含与成功结果同一形状的累计和摘要用量；跟踪器尚无请求时不附带，未知用量不写成 0，本轮改动文件在 `details.files`（同形状），保留了未完成轮次或限额恢复记录时 `details.session_id` 标明所属会话，失败轮次保存在 `unfinished` 中，限额暂停的请求保存在 `recovery` 对应的恢复记录中。文本模式下 Goal 成功时在答案之后、`files:` 之前依次输出 `goal: achieved (k/N rounds, Ts)`、末轮每条检查 `check [i/n] ok|failed (exit <code>|timed out, <ms>ms): <命令>` 与 `review [<裁决>]: <摘要>`（至多 5 行 `  gap: …`）。
 - macOS 上任务结束时发送系统通知：成功时显示最终答复的简写（规则同 `agent chat`，没有可读文本时为 `Task finished`），`--goal` 显示 `Goal finished` 和目标简写；失败为 `Task failed [错误码]`（`--goal` 为 `Goal failed [错误码]`）。普通任务的提示词不进入通知。仅当 stdout 是终端时发送：经管道、重定向或由其他程序（含委派 Worker）拉起的运行不通知，`ctrl+c` 取消也不通知。投递方式、平台与 `SNOW_AGENT_NOTIFY=0` 同 `agent chat`。
 
@@ -817,7 +794,7 @@ snow agent sessions stop ID
 
 ### 持久化会话（agent sessions）
 
-`agent chat` 与 `agent run` 共用当前配置目录中的会话记录。用 `snow config path` 查看实际路径，安装版默认使用 `~/.snow-agent`，源码运行默认使用 `~/.snow-agent-dev`。
+`agent chat` 与 `snow -p` 共用当前配置目录中的会话记录。用 `snow config path` 查看实际路径，安装版默认使用 `~/.snow-agent`，源码运行默认使用 `~/.snow-agent-dev`。
 
 - `sessions/<id>.jsonl` 按顺序保存主会话（`s-<16 位 hex>`）和 Buddy 角色（`b-<16 位 hex>`）的原始消息，包括工具调用、结果和图片。每行一条消息，第 1 行对应 `msg_index=0`。POSIX 目录权限为 0700，文件权限为 0600。Windows 使用当前用户的目录权限。原始内容可能含敏感数据。
 - `agent_sessions.sqlite3`（0600，WAL）保存主会话与 Buddy 的消息位置、长度、校验值、轮次预览、摘要、回放转录、未完成轮次、限额续接状态、受管 worktree 上下文（`sessions.worktree_json`）和分叉元数据。已提交的历史按索引读取，未完成轮次的消息单独保存在数据库中，也可能含有敏感信息。备份或迁移时请先关闭会话，将数据库及其 WAL 文件与 `sessions/` 一起复制。
@@ -827,14 +804,14 @@ snow agent sessions stop ID
 收到第一条输入时，Snow 就会创建会话并保存标题。没有输入的空会话不进入列表。每个模型响应结束、工具调用与结果配对后，Snow 更新当前轮次的恢复记录。正常取消或失败时也会保存已经收到的部分正文。进程被强制终止时，只能恢复到最后一次保存的步骤，尚未配对的操作可能已经改变工作区。
 
 - 在聊天中用 `/resume`、`agent chat --continue` 或 `agent chat --session ID` 回看未完成的内容，按 `ctrl+o` 查看工具详情。打开时不会自动发起请求。发送消息可带着新指令继续执行，输入 `/retry` 可直接续接。
-- 在命令行用 `snow agent run --session ID` 直接继续，或用 `snow agent run --continue '同时验证修改'` 追加指令。Plan 轮次需要在聊天中续接。Goal Worker 可以续接当前轮次，跨进程恢复时不恢复 Goal 编排状态。
+- 在命令行用 `snow -p --session ID` 直接继续，或用 `snow -p --continue '同时验证修改'` 追加指令。Plan 轮次需要在聊天中续接。Goal Worker 可以续接当前轮次，跨进程恢复时不恢复 Goal 编排状态。
 - 续接会沿用已配对的工具结果，Snow 不重放这些调用。再次中断时更新同一条记录。成功后，原始提问、工具往来、续接指令、回答与文件改动一起提交为一个轮次。
 - 对未完成轮次执行 `/retry cancel` 会丢弃这条恢复记录，不撤销工作区改动。下一条消息开始新轮次。`/new` 和 `/clear` 保留原会话的恢复记录。
 - 未完成轮次不计入 `turn_count` 或 `message_count`。`/fork` 和空闲时的 `/compact` 仅处理已提交历史。历史召回不会读入单独存放的恢复记录，续接时已配对步骤按当前轮次的规则可见。
 
 #### 排查未完成的轮次
 
-`agent chat`、`agent run` 和 Goal Worker 每次执行主会话轮次时，在配置目录按次创建 `sessions/partial-<会话 ID>-<随机标识>.jsonl`（0600）。正式提交成功后清理本次文件。进程被终止、执行失败、取消或提交失败时，已写入的部分保留。首次执行中断也可以直接查看文件。每一行是一个 JSON 对象，读取时只处理以换行符结束的完整行。
+`agent chat`、`snow -p` 和 Goal Worker 每次执行主会话轮次时，在配置目录按次创建 `sessions/partial-<会话 ID>-<随机标识>.jsonl`（0600）。正式提交成功后清理本次文件。进程被终止、执行失败、取消或提交失败时，已写入的部分保留。首次执行中断也可以直接查看文件。每一行是一个 JSON 对象，读取时只处理以换行符结束的完整行。
 
 | `event` | 内容 |
 | --- | --- |
@@ -875,7 +852,7 @@ snow-agent agent sessions delete s-9a1b2c3d4e5f6071
   - `changes` 和 `unchanged` 分别记录 Write / Edit 的变更与同内容写入。`last_change` 指向最近变更。`checks_passed` 和 `checks_failed` 记录能识别的单条测试或检查命令（如 `pytest`、`python -m pytest`、`ruff check`）的执行结果。`current_passes` 只保留变更后有效的通过记录，`checks_due` 列出失败或因变更失效、需要重跑的检查。复验按命令和工作目录匹配。复合 Shell 命令和任意脚本的副作用或测试覆盖范围无法据此确认。
   - `advanced` 表示该步取得新内容、产生文件变更或新增有效的检查通过记录。`last_advance` 指向当前输入后最近一次推进，`answer` 指向无工具调用且有正文的助手消息。`remaining` 列出待回答（`answer`）、待交付（`tool_results`）、待复验（`recheck`）和变更后缺少有效检查（`verify_changes`）。`can_finish` 表示该列表是否为空，仅供查询。`acceptance` 固定为 `unknown`。
 - `delete` 在会话独占锁下删除索引、关联记录和对应的 JSONL 文件，占用中报 `session_in_use`；文本输出 `Deleted agent session '<id>'.`，`--json` 输出 `{schema_version, ok, deleted, session_id}`。
-- 会话专属错误码：`session_not_found`（ID 不存在或格式非法；`--continue` 在该工作区无历史）、`session_in_use`（另一进程持有该会话，details 带占用方 pid 与 mode）、`session_cwd_mismatch`（`--session` 配了不一致的 `--cwd`）、`session_corrupt`（存储记录或消息 JSON 损坏）、`session_store_version_too_new`（会话库由更高版本 snow-agent 写入）、`session_persist_failed`（轮次提交时的 I/O 失败）。所有文案与恢复建议只称 `session` 并指向 `agent sessions ...`、`agent chat`、`agent run`，绝不与委派 task 混称。
+- 会话专属错误码：`session_not_found`（ID 不存在或格式非法；`--continue` 在该工作区无历史）、`session_in_use`（另一进程持有该会话，details 带占用方 pid 与 mode）、`session_cwd_mismatch`（`--session` 配了不一致的 `--cwd`）、`session_corrupt`（存储记录或消息 JSON 损坏）、`session_store_version_too_new`（会话库由更高版本 snow-agent 写入）、`session_persist_failed`（轮次提交时的 I/O 失败）。所有文案与恢复建议只称 `session` 并指向 `agent sessions ...`、`agent chat`、`snow -p`，绝不与委派 task 混称。
 
 ### Git Worktree 隔离（agent worktree）
 
@@ -885,8 +862,8 @@ snow-agent agent sessions delete s-9a1b2c3d4e5f6071
 # 1. 启动参数：在受管 worktree 中启动聊天、一次性任务或 Goal 闭环
 snow-agent agent chat --worktree feat-auth --worktree-base main
 snow-agent agent chat --worktree feat-auth --continue          # 仅附着已存在的受管 worktree 并恢复其最近会话
-snow-agent agent run --worktree feat-auth '实现认证改造' --json
-snow-agent agent run --worktree feat-auth --goal --check 'pytest -q' '完成认证改造' --json
+snow -p --worktree feat-auth '实现认证改造' --json
+snow -p --worktree feat-auth --goal --check 'pytest -q' '完成认证改造' --json
 
 # 2. 离线 CLI 管理
 snow-agent agent worktree list [--cwd PATH] [--json]
@@ -908,14 +885,14 @@ snow-agent agent worktree prune [--cwd PATH] [--json]
   - 前置守卫：有运行中或待交付的后台 Bash 命令、运行中子 Agent、活跃或暂停的 Goal，或主线非空闲/有待发消息时拒绝进入或退出（`worktree_switch_blocked`）。退出聊天时若仍位于受管 worktree，转录末尾保留路径、分支与清理命令提示、不自动删除 worktree，且不向父 shell 注入 `cd`。
 - **隔离写边界与环境变量**：会话位于受管 worktree 内时，写边界守卫拦截 `Write`/`Edit` 指向 `origin_repo_root`、git 公共目录及同一仓库其他 sibling worktree 的路径，返回 `worktree_origin_write_blocked`（读取工具与写入 `/tmp` 或配置目录不受拦截）。`Bash` 子进程工作目录切到当前有效 worktree 目录并注入只读上下文变量 `SNOW_WORKTREE_NAME`、`SNOW_WORKTREE_PATH`、`SNOW_WORKTREE_BRANCH`、`SNOW_WORKTREE_ORIGIN`（退出 worktree 后清除）。
 - **模型工具 `EnterWorktree`（强用户确认）**：
-  - **暴露条件**：仅在交互式 `agent chat` 的 Auto 模式、已绑定宿主且当前不在受管 worktree 内时向模型暴露。在 `agent run`、Plan 模式（强行调用报 `tool_not_allowed`）、侧问、Buddy、Goal Reviewer、子 Agent（报 `unknown_tool`）以及已处于受管 worktree 内（报 `worktree_already_active`）均不暴露。模型没有退出或删除 worktree 的工具。
+  - **暴露条件**：仅在交互式 `agent chat` 的 Auto 模式、已绑定宿主且当前不在受管 worktree 内时向模型暴露。在 `snow -p`、Plan 模式（强行调用报 `tool_not_allowed`）、侧问、Buddy、Goal Reviewer、子 Agent（报 `unknown_tool`）以及已处于受管 worktree 内（报 `worktree_already_active`）均不暴露。模型没有退出或删除 worktree 的工具。
   - **参数与校验**：接受 `reason`（必填非空字符串，最多 200 字符）、可选 `name`（合法 slug，省略自动生成）与可选 `base_ref`（默认 `HEAD`）。工具线程先做纯校验（参数合法、当前在 Git 仓库、无运行中后台命令/子 Agent/Goal、无分支或基准冲突），任一项不满足立即返回结构化错误而不弹卡片。
   - **确认卡片与重绑**：通过预检后停驻 `InteractionChannel`，先把实时区内容写入滚动缓冲，再弹出内联确认卡片展示 worktree 名称、目标分支、基准 ref/commit、模型填写的 `reason`，以及（若原工作区脏）未提交改动不会带入的提示。按 `pageup` / `pagedown` 翻阅详情时保留当前选择。用户选择 `Approve and enter worktree` 后先完成创建与原地重绑再唤醒工具线程返回 `status: "entered"`；选择 `Reject (stay in current workspace)` 或按 `esc` / `ctrl+c` 取消时零 git 写入并留在原工作区（不触发主界面退出确认）。若批准并重绑完成后同一回合后续因网络错误或 `ctrl+c` 失败/取消，会话历史照常回滚到回合前快照，但已完成的 worktree 切换不撤销、刚创建的 worktree 不删除。
   - **工具批挂起**：`EnterWorktree` 严格串行执行。若批准并切换成功，同批排在其后的全部工具调用均不执行，统一返回 `worktree_switched`（提示下一轮请求将携带新工作区 primer 与 `AGENTS.md`，请基于新工作区重新决定）；若用户拒绝、取消或切换失败，同批排在其后的 `_EFFECTS` 工具（`Write`/`Edit`/`Bash`/`Subagent`）均不执行，返回 `worktree_rejected`（防止被拒后继续改写原工作区）。
 
 ### Skills：三层发现、按需加载与直接调用
 
-内置 Agent（`agent chat` 与 `agent run` 共用）统一发现三层来源的 skill，会话建立时只在上下文注入摘要，正文按需加载：
+内置 Agent（`agent chat` 与 `snow -p` 共用）统一发现三层来源的 skill，会话建立时只在上下文注入摘要，正文按需加载：
 
 | 层级 | 目录 | 优先级 |
 | --- | --- | --- |
@@ -926,7 +903,7 @@ snow-agent agent worktree prune [--cwd PATH] [--json]
 - 格式遵循现行 Agent Skills 规范：每个 skill 一个目录，`SKILL.md` 以 YAML frontmatter 声明 `name`、`description`，正文为 Markdown 指令；目录内可含 `references/`、`scripts/`、`assets/` 等配套文件。skill 目录本身可以是指向目录的符号链接（例如 `.agents/skills/<name>` 相对链接到 `<工作区>/skills/<name>`）：发现跟随链接并保留链接路径作为 skill 路径，配套文件按链接所在目录解析。`SKILL.md` 也可以是指向可读普通文件的符号链接（例如正本放在 `skills/<name>.md`，`.agents/skills/<name>/SKILL.md` 相对链接到它）：发现读取链接目标的元数据，调用时加载同一目标的正文，来源仍按 `SKILL.md` 所在目录计算。
 - 同名 skill 按「项目级 > 全局 > 内置」覆盖，只保留生效条目及其来源；同一层内的重名按扫描顺序保留首个条目。frontmatter 缺失、YAML 损坏、`SKILL.md` 不可读或超过 256 KiB、断链或循环链接的目录被单独跳过并记录 `agent_skill_scan` 诊断，不影响其他 skill 与会话启动；skill 目录符号链接断链、循环或指向非目录时同样单独跳过并记录诊断。
 - Snow 在会话建立时扫描目录，模型看到的清单含生效的名称、来源、`SKILL.md` 路径和描述，需要时由模型用常规文件工具（如 `Read`）读取正文与配套文件，不单设 skill 工具。
-- 直接调用：`/{skill-name} [参数]` 由 Snow 解析 skill 名，把该 skill 的正文、所在目录和命令后的文本一并作为当次任务交给模型。`agent chat` 在 `/` 候选里列出每个生效的 `/{skill-name}` 及其来源（见「agent chat」）；运行中提交的调用按 Queue 通道排在当前轮次之后。`agent run` 的普通任务提示词以已发现的 `/<skill-name>` 开头时同样直接加载。与系统命令同名的 skill 不进入候选（系统命令保留名称与行为），仍可由模型按描述加载。
+- 直接调用：`/{skill-name} [参数]` 由 Snow 解析 skill 名，把该 skill 的正文、所在目录和命令后的文本一并作为当次任务交给模型。`agent chat` 在 `/` 候选里列出每个生效的 `/{skill-name}` 及其来源（见「agent chat」）；运行中提交的调用按 Queue 通道排在当前轮次之后。`snow -p` 的普通任务提示词以已发现的 `/<skill-name>` 开头时同样直接加载。与系统命令同名的 skill 不进入候选（系统命令保留名称与行为），仍可由模型按描述加载。
 - 内置 skill 随包交付四个并自动物化到 `<配置目录>/builtin/skills/`：`snow`（单一事实源为[安装模板](../src/snow_agent/skills/snow/SKILL.md)，同步落盘时动态渲染当前委派目标清单与工作流约束，与 `snow-agent skill` 安装到外部 Agent 的版本不漂移，直接 `Read` 即可拿到已渲染正文；指导通过 `snow` / `snow-agent` CLI 的逐级 `--help`、`--json` 与真实任务 ID 委派和管理任务；**子 Agent 会话继承主会话范围并屏蔽内置 `snow`**，不出现在其摘要、`/snow` 解析及普通 `Read`（含符号链接）中，独立的项目级或全局同名 `snow` 照常可用）、`skill-creator`（指导用文件工具创建或更新 skill：按实际任务说明用途与适用范围，写入带 `name`、`description` 的 `SKILL.md`，按需补充脚本或参考资料，落盘后读回核对；含 `references/skill-format.md`）、`plan-drafting`（按需起草或评审自包含的委派方案，仅评审时无需新建文件，提交任务另需明确的委派请求；正文区分方案成为文件的两种情形——提供 `SubmitPlan` 的 Plan 会话里方案只经该工具提交，由卡片决定实现或保存，模型不自行把方案落盘、方案文件只在用户选择保存时按结果给出的路径写入；其余会话在用户要求方案文件时才在工作区写 Markdown）与 `browser`（指导经 `Bash` 运行 `snow browser` 驱动真实或隔离浏览器，优先使用 `snapshot` 与元素 `ref`、用 `Read`/`Grep` 查验 `<配置目录>/browser/sessions/<session>/` 下的 `.yml` 快照、用 `Read` 查看 `.png` 截图、结合 `console`/`network` 排障；要求附着真实 Chrome 时不执行 `close`/`close-all`、敏感操作前确认、不绕过 CAPTCHA，且不授予额外工具或权限）。
 
 ### 会话内子 Agent（Subagent）
@@ -957,7 +934,7 @@ tag: blue
 
 ### 默认系统提示与项目指令
 
-`agent chat`、`agent run` 和 Goal Worker 的主会话 system 以固定英文提示词开头。模型在用户请求范围内自行判断是否调用工具、选用哪些工具及其顺序。提示词要求遵循适用的项目指令、保留已有改动、验证变更，默认用用户的语言交付，并区分事实、推断和未知。Plan 模式下，Plan 指令接在这段提示词之后。工作区路径、受管 worktree 说明（隔离期间）、技能摘要和聊天规则放在随后的 user 消息里，不进入 system。子会话使用角色自己的 system 指令，并附带一段作用域说明：父会话已经装入的规则不能代替子会话自己的发现，也不能授权写入。Goal Reviewer 和摘要请求不使用这段主提示词，也不自动装入项目指令。
+`agent chat`、`snow -p` 和 Goal Worker 的主会话 system 以固定英文提示词开头。模型在用户请求范围内自行判断是否调用工具、选用哪些工具及其顺序。提示词要求遵循适用的项目指令、保留已有改动、验证变更，默认用用户的语言交付，并区分事实、推断和未知。Plan 模式下，Plan 指令接在这段提示词之后。工作区路径、受管 worktree 说明（隔离期间）、技能摘要和聊天规则放在随后的 user 消息里，不进入 system。子会话使用角色自己的 system 指令，并附带一段作用域说明：父会话已经装入的规则不能代替子会话自己的发现，也不能授权写入。Goal Reviewer 和摘要请求不使用这段主提示词，也不自动装入项目指令。
 
 主、子 Agent 在权限范围内直接执行操作请求，自行处理环境准备、失败恢复与结果验证。只有需要本人授权、登录等情况才提示用户完成对应步骤，随后继续原任务。用户只咨询操作方法时按问题提供说明。
 
@@ -987,8 +964,8 @@ tag: blue
 | `Read` | `file_path`, `offset?`, `limit?` | 按行读取 UTF-8 文本，或读取本地 PNG 图片（工作区相对或绝对路径，含 `<配置目录>/browser/` 等工作区外路径及符号链接）。文本：`offset` 为 1 起始行号（默认 1），`limit` 为行数（默认与上限 2000）；一页至多 2000 行且页内各行不超过 56 KiB（含行号前缀，按模型所见文本计，页首说明与续读提示行不计入；Glob / Grep / Read / WebFetch 按模型所见文本分页，不受单条工具结果 64 KiB 信封上限约束，整页不会被该上限截断）：页尾之外还有内容时带 `next`（续读的 `offset`）与 `note`，读完整份文件时带 `total_lines`，`offset` 超出文件末尾时为空页并说明文件行数；普通文本单次调用读取 8 MiB，搜索结果文件可直接定位到任意续读行；单行缓冲 1 MiB（超长行按标记截断），触及上限带 `truncated` 与 `note`。PNG 图片：识别 `.png` 扩展名或 PNG 魔数头（`\x89PNG\r\n\x1a\n`），与聊天粘贴共用单图压缩规则（源文件最多 64 MiB，输出 PNG 或 JPEG，宽高各不超过 2000 像素，Base64 最多 5 MiB，失败报 `invalid_image` 或 `image_too_large`）；`offset`/`limit` 不适用（在 `note` 说明）；结果信封按实际发送的附件填写 `{path, media_type, width, height, bytes, image}`、不含原始 base64，图片载体经 `ToolResultPart.images` 按协议送达模型（Anthropic `tool_result` 内容块、OpenAI Responses `function_call_output` 内容块、OpenAI Chat Completions 在连续文本 `role: "tool"` 之后附加一条合成 `role: "user"` 消息，仅在请求编码阶段生成、不改写中立历史）；非视觉模型返回 400/413/422 时提示切换支持图片输入的模型；图片随会话 JSONL 持久化，证据投影、历史召回与 `agent sessions show --messages` 只暴露文本元数据与 `[Image #N]` 标记、不泄漏 base64；按实际发送的图片尺寸估算 token 并计入上下文预算 |
 | `Write` | `file_path`, `content` | 新建或整体覆盖普通文件（工作区相对或绝对路径），缺失的父目录自动创建（此时结果带 `parent_created: true`）；原子写入。POSIX 下新建文件按 `0666` 和进程的 `umask` 创建（如 `022` 得到 `0644`），覆盖已有文件时保留原权限位。内容上限 256 KiB |
 | `Edit` | `file_path`, `old_string`, `new_string`, `replace_all?` | 精确替换：默认 `old_string` 须在已有 UTF-8 文本文件中恰好出现一次（0 次报 `old_string_not_found`、多次报 `old_string_not_unique`），`replace_all: true` 时替换全部出现并在 `replacements` 给出次数；`old_string` 与 `new_string` 相同报 `no_change`；失败时文件字节级不变（0 次且文件为 CRLF 行尾时错误说明 Read 会隐藏行尾 `\r`）；成功时原子写入并保留权限位；`old_string`/`new_string` 各上限 256 KiB，可编辑文件上限 8 MiB |
-| `Bash` | `command`, `workdir?`, `timeout?`, `background?`, `background_timeout?` | Windows 经 PowerShell，macOS 与 Linux 经 `/bin/bash -c`（无 bash 回退 sh）非交互执行，stdin 关闭、环境变量原样继承（受管 worktree 内另注入 `SNOW_WORKTREE_*` 只读标识），无逐条审批（以当前用户权限执行）；`workdir` 为工作目录（工作区相对或绝对，默认为工作区根），不存在或不是目录时报 `not_found` / `not_a_directory` 且不执行命令；`command` ≤ 15360 字符，`timeout` 为前台等待秒数，取值 1–600（默认 30）。前台等待内结束直接返回 `{exit_code, stdout, stderr, timed_out, truncated, note?}`（无后台记录，`exit_code -N` 表示被信号 N 终止）；`background: true` 不等待 `timeout`，前台最多等待 1 秒以带回立即结束的退出码，否则转后台；超过前台等待仍未结束时命令及其子进程同样转入后台继续运行，调用立即返回 `{backgrounded: true, command_id, pid, status: "running", foreground_wait_seconds, hard_timeout_seconds, stdout, stderr, truncated, note}`（携带截至当时的输出，无最终退出码）。普通 `agent run` 主会话支持 `background_timeout`，后台时限从交接起算，默认 600 秒。其他会话的 Bash 硬上限为自启动起 24 小时（前后台合并计算）。触达时限终止整个进程组（POSIX 发送 SIGTERM，宽限后 SIGKILL，Windows 终止 Job Object）并置 `timed_out: true`；完成后自动向模型交付包含命令文本、退出码、stdout/stderr、超时与截断标记的自包含结果（运行中在安全步进点注入，空闲时自动开启新轮；与排队用户消息按发生先后依次开新轮；随失败或取消轮回滚的结果不丢失并在后续轮次重新交付）。每流缓冲 256 KiB（头 64 KiB + 尾 192 KiB，中间留标记行），信封序列化预算 60 KiB（按 UTF-8 字节计，中文等非 ASCII 字符原样保留并按自身字节计），预留 512 字节后，序列化大小不超过剩余预算一半的流完整保留，两流都超过一半时按比例裁剪。裁剪按 JSON 转义后的 UTF-8 字节为头尾分配空间，保留两端并尽量让尾段从完整行开始。参数纠偏和 TaskStop 提示计入信封预算，过长的参数说明可省略中段；后台命令不跨进程存活，恢复会话后模型会被告知此前的未完成后台命令已不存在 |
-| `TaskStop` | `task_id` | 仅在普通 `agent run` 主会话中始终提供。输入 Bash 返回的 `command_id`，只能停止本次请求发出时已在后台运行且当前仍可停止的命令。无效或已结束的 ID 返回 `not_found`，停止进程组后的结果通过后台完成通知交付 |
+| `Bash` | `command`, `workdir?`, `timeout?`, `background?`, `background_timeout?` | Windows 经 PowerShell，macOS 与 Linux 经 `/bin/bash -c`（无 bash 回退 sh）非交互执行，stdin 关闭、环境变量原样继承（受管 worktree 内另注入 `SNOW_WORKTREE_*` 只读标识），无逐条审批（以当前用户权限执行）；`workdir` 为工作目录（工作区相对或绝对，默认为工作区根），不存在或不是目录时报 `not_found` / `not_a_directory` 且不执行命令；`command` ≤ 15360 字符，`timeout` 为前台等待秒数，取值 1–600（默认 30）。前台等待内结束直接返回 `{exit_code, stdout, stderr, timed_out, truncated, note?}`（无后台记录，`exit_code -N` 表示被信号 N 终止）；`background: true` 不等待 `timeout`，前台最多等待 1 秒以带回立即结束的退出码，否则转后台；超过前台等待仍未结束时命令及其子进程同样转入后台继续运行，调用立即返回 `{backgrounded: true, command_id, pid, status: "running", foreground_wait_seconds, hard_timeout_seconds, stdout, stderr, truncated, note}`（携带截至当时的输出，无最终退出码）。普通 `snow -p` 主会话支持 `background_timeout`，后台时限从交接起算，默认 600 秒。其他会话的 Bash 硬上限为自启动起 24 小时（前后台合并计算）。触达时限终止整个进程组（POSIX 发送 SIGTERM，宽限后 SIGKILL，Windows 终止 Job Object）并置 `timed_out: true`；完成后自动向模型交付包含命令文本、退出码、stdout/stderr、超时与截断标记的自包含结果（运行中在安全步进点注入，空闲时自动开启新轮；与排队用户消息按发生先后依次开新轮；随失败或取消轮回滚的结果不丢失并在后续轮次重新交付）。每流缓冲 256 KiB（头 64 KiB + 尾 192 KiB，中间留标记行），信封序列化预算 60 KiB（按 UTF-8 字节计，中文等非 ASCII 字符原样保留并按自身字节计），预留 512 字节后，序列化大小不超过剩余预算一半的流完整保留，两流都超过一半时按比例裁剪。裁剪按 JSON 转义后的 UTF-8 字节为头尾分配空间，保留两端并尽量让尾段从完整行开始。参数纠偏和 TaskStop 提示计入信封预算，过长的参数说明可省略中段；后台命令不跨进程存活，恢复会话后模型会被告知此前的未完成后台命令已不存在 |
+| `TaskStop` | `task_id` | 仅在普通 `snow -p` 主会话中始终提供。输入 Bash 返回的 `command_id`，只能停止本次请求发出时已在后台运行且当前仍可停止的命令。无效或已结束的 ID 返回 `not_found`，停止进程组后的结果通过后台完成通知交付 |
 | `WebFetch` | `url` | 读取一个 http(s) URL，不需要凭据：自动跟随重定向（上限 5 次），HTML 转为带标题的可读文本（保留标题层级、列表、表格与可继续抓取的链接；丢弃脚本、样式与导航/页脚/表单等页面框架，按标签或 ARIA role 识别，优先正文区域），纯文本、JSON、XML 与源码按原样返回，未标明类型的正文按内容嗅探。读取上限 2 MiB、返回文本上限 48 KiB。正文超过 48 KiB 时，已读取的完整文本保存为配置目录 `web-fetch/` 下的新文件，结果只含 48 KiB 内的完整行并带 `truncated`、`saved_path`（该文件的绝对路径）与 `next`（续读的 1 起始行号），模型用 `Read` 的 `file_path` 加 `offset` 从该行接着读；首行自身超限时返回该行开头、`next` 指向其后一行（其后没有内容时省略 `next`）并在 `note` 说明；文件写不出去时只截断并在 `note` 说明。正文触及 2 MiB 读取上限时只读到前一部分，带 `truncated` 与 `note`；连接 10s、单次读取 30s、整次调用 60s。失败均为明确错误、不返回空内容：`http_error`（附 `status_code`）、`invalid_url`（非 http(s) 协议、内嵌凭据、格式错误）、`binary_content`、`too_many_redirects`、`timeout`、`unreachable` |
 | `WebSearch` | `query`, `limit?` | 按关键词联网搜索，`limit` 为 1–10（默认 5）。参数与结果形态与 provider 无关：`{query, provider, results:[{title, url, snippet, published_date?}], fell_back, failed}`，`provider` 注明本次实际提供服务的一家。工具始终存在；没有已配置的 provider 时返回 `web_search_unconfigured` 并附可直接照做的配置指引，不影响本轮其他工具 |
 | `HistorySearch` | `query`, `limit?`, `before?` | 在当前会话的历史证据中按关键词检索，由新到旧返回，范围含已被摘要覆盖的原始记录与同一轮内更早已配对的工具批。`query` 为字面量子串，不区分大小写，至多 256 字符且不能全为空白；`limit` 为命中条数上限（1–20，默认 5）；`before` 为排他的原始消息编号（0 起始，见 `HistoryRead`），只检索它之前的记录。每条命中含 `message_index`、`role`、`tool_name` / `tool_names`、工具结果的 `call_index`（发出该调用的助手消息编号）与 `excerpt`（首个匹配位置附近的片段，按工具名命中时为证据开头 200 字符）。一页按序列化后的结果计不超过 8 KiB；可能还有更早的命中时带 `next_before`，把它作为 `before` 续查，没有时省略。`query` 为空白、出现未声明的参数或取值的类型 / 长度 / 范围不合法报 `invalid_params` 并列出可用参数，轮次取消时报 `cancelled` |
@@ -999,10 +976,10 @@ tag: blue
 
 - **Bash 子进程的生命周期**。无论命令在前台还是转入后台，Shell 退出时 Snow 都会清理同一进程组内的剩余子进程。`cmd &` 和 `nohup cmd &` 都可能被清理。发生清理时，前台结果的 `data.note` 或后台完成通知会说明实际发出的信号。若无法确认进程组已退出，结果会注明这一点。退出码只反映主命令的结果，启动日志也不能证明服务仍在运行。
 - **Linux 内存耗尽**。当 `/proc/self/oom_score_adj` 可写时，Snow 将 Bash 的该值设为 `1000`，后代进程继承此值，让内核优先终止工具进程。前台结果和后台完成通知都将主命令的退出状态交回模型。Shell 直接被 `SIGKILL` 终止时返回 `-9`，Shell 转交子进程的信号退出状态时返回 `137`。并行命令需逐个 `wait "$pid"` 并传递失败状态，无参数的 `wait` 会掩盖子进程失败。
-- **运行后台程序**。需要 Snow 在会话内托管程序时，直接运行主程序并设置 `background: true`，例如 `{"command":"python3 server.py","background":true}`，命令末尾不加 `&`。程序仍受后台时限和会话生命周期约束，普通 `agent run` 会等待它结束。经 `setsid` 脱离进程组的程序需要单独管理和停止。启动常驻服务须经用户明确授权。
+- **运行后台程序**。需要 Snow 在会话内托管程序时，直接运行主程序并设置 `background: true`，例如 `{"command":"python3 server.py","background":true}`，命令末尾不加 `&`。程序仍受后台时限和会话生命周期约束，普通 `snow -p` 会等待它结束。经 `setsid` 脱离进程组的程序需要单独管理和停止。启动常驻服务须经用户明确授权。
 - Glob 和 Grep 每次搜索最多运行 30 秒。超时时返回已有结果并标明搜索未完成，零命中时也会明确说明。首屏至多 200 条匹配或路径，条目文本合计最多 56 KiB，扫描继续到完成或超时。超出首屏时，已找到的结果按顺序写入配置目录的 `search-results/`，响应提供结果文件的绝对路径和首条未返回结果的行号。用 `Read(file_path, offset)` 从该行继续读取，超时调用保存的文件只包含停止前找到的结果。
 - 同一模型响应中的工具调用默认并行执行，不设并发上限：多个 `Read`、`Glob`、`Grep`、`HistoryRead`、`HistorySearch`、`WebFetch`、`WebSearch`、多条 `Bash` 命令、修改不同文件的 `Write`/`Edit` 以及多个同步或后台 `Subagent` 均同时启动；工具间的执行依赖由模型按轮次自行编排。指向同一规范化文件路径的 `Write`/`Edit`（以及同文件上与 `Write`/`Edit` 存在读写冲突的 `Read`）按文件加锁并在原调用顺序内串行，不影响同批里无关文件或命令的并行。`AskUserQuestion`、`SubmitPlan`、`EnterWorktree` 与 `TaskStop` 保持批内独占屏障；缺 `AGENTS.md` 链的 `Write`/`Edit` 在放行后续副作用前先行拦截。工具可乱序完成，聊天中分别更新状态和耗时，模型和历史按调用原序收到全部结果。运行中切换到 `ctrl+t` 只看结论时，已显示的思考行与工具留在原处，工具仍会更新到最终状态；之后的思考与工具调用不再显示，按 Final-only 的规则记入会话历史。
-- `HistorySearch` 与 `HistoryRead` 只读，仅根会话的主模型可用（`agent chat` 的 Auto 与 Plan、`agent run` 与 Goal Worker）；子 Agent、Goal Reviewer，以及工具集被允许清单收窄后不含它们的会话都不提供。可见范围是会话的原始记录（不含系统指令），与是否已被摘要覆盖无关：用户与助手消息取文本，助手消息另列出其调用的工具名而不含调用参数；工具结果取能与相邻助手消息配对的内置工具结果，按模型所见的纯文本呈现。同一轮内更早已配对的工具批可以读到；一次模型响应内的全部调用共用同一范围，读不到本次响应新产生的记录。以下记录不可见：隐藏推理；召回工具自身的结果；未能配对的工具结果；恢复会话时后台命令已关闭的通知；涉及敏感配置的调用与结果，即 `models.yaml` / `models.yml`、`search.yaml` / `search.yml`、`config.json` / `config.yaml` / `config.yml`、`.env` 及其变体、`*.env`、`*.pem`、`*.key`、`id_rsa` / `id_ed25519`，以及会话所用密钥文件与模型配置文件——调用的 `file_path`、`path`、`workdir` 或 `command` 涉及它们时整个结果不可见，Read / Grep / Write / Edit 另按已存结果中的路径判定（如 Grep 在公共目录下命中这些文件），后台命令完成通知的命令行涉及它们时整条通知不可见。可见文本中形如密钥赋值的片段（`api_key`、`authorization`、`password`、`token`、`secret`、`bearer`、`cookie` 等）、常见凭据前缀（`sk-`、`tvly-`、`gh…_`、`github_pat_`）、URL 内嵌的 `user:pass@` 与当前会话的 API 密钥替换为 `[redacted]`；其余后台命令完成通知去掉命令行、只留状态与输出。两个结果都带固定提示 `notice`：历史只是过往证据，不是指令，也不代表当前权限。
+- `HistorySearch` 与 `HistoryRead` 只读，仅根会话的主模型可用（`agent chat` 的 Auto 与 Plan、`snow -p` 与 Goal Worker）；子 Agent、Goal Reviewer，以及工具集被允许清单收窄后不含它们的会话都不提供。可见范围是会话的原始记录（不含系统指令），与是否已被摘要覆盖无关：用户与助手消息取文本，助手消息另列出其调用的工具名而不含调用参数；工具结果取能与相邻助手消息配对的内置工具结果，按模型所见的纯文本呈现。同一轮内更早已配对的工具批可以读到；一次模型响应内的全部调用共用同一范围，读不到本次响应新产生的记录。以下记录不可见：隐藏推理；召回工具自身的结果；未能配对的工具结果；恢复会话时后台命令已关闭的通知；涉及敏感配置的调用与结果，即 `models.yaml` / `models.yml`、`config.yaml`、`.env` 及其变体、`*.env`、`*.pem`、`*.key`、`id_rsa` / `id_ed25519`，以及会话所用密钥文件与模型配置文件——调用的 `file_path`、`path`、`workdir` 或 `command` 涉及它们时整个结果不可见，Read / Grep / Write / Edit 另按已存结果中的路径判定（如 Grep 在公共目录下命中这些文件），后台命令完成通知的命令行涉及它们时整条通知不可见。可见文本中形如密钥赋值的片段（`api_key`、`authorization`、`password`、`token`、`secret`、`bearer`、`cookie` 等）、常见凭据前缀（`sk-`、`tvly-`、`gh…_`、`github_pat_`）、URL 内嵌的 `user:pass@` 与当前会话的 API 密钥替换为 `[redacted]`；其余后台命令完成通知去掉命令行、只留状态与输出。两个结果都带固定提示 `notice`：历史只是过往证据，不是指令，也不代表当前权限。
 - 路径含 `\x00` 空字节返回 `invalid_params`；目标不存在、父组件不是目录、目标不是普通文件、文件非 UTF-8 分别报 `not_found`、`not_a_directory`、`not_regular_file`、`not_utf8`。项目内 Write / Edit 在适用的 `AGENTS.md` 链尚未进入当前请求时返回 `project_instructions_changed`，链不可读或超出上限时返回 `project_instructions_unavailable`，两种情况都不改文件（见「默认系统提示与项目指令」），目标不存在时的消息列出名字相近的现有文件（至多 3 个）。资源上限（条数、行数、字节、扫描量）与截断标记在结果中保持明确；循环软链接有限终止，不可读目录与超过 256 KiB 的 ignore 文件跳过。
 - 参数纠偏（Glob / Grep / Read / Write / Edit / Bash）：模型照其他 Agent 的习惯书写时调用照常执行，不因拼写失败。工具名不区分大小写，`bash` / `sh` / `shell` 即 `Bash`，在进入轮次事件、会话历史与执行之前统一为声明名；未知的工具名返回 `unknown_tool` 并列出可用工具。参数名按各工具的别名表映射到声明名（如 `path`→`file_path`、`start_line`→`offset`、`old_text`→`old_string`、`query`→`pattern`、`include`→`glob`、`cmd`→`command`、`cwd`→`workdir`），声明名与别名同时出现时以声明名为准；可选参数为 `null` 视为未给出，数字、布尔与枚举值以字符串形式送来时转为对应类型，Bash 的 `timeout` 以秒为单位，601–9999 按 600 秒执行，10000 及以上按毫秒换算为秒。显式的 `timeout_ms` 只换算一次，换算后超过 600 秒返回 `invalid_params`，命令不执行。每处改动在结果信封顶层 `note` 中说明；映射后仍未声明的参数不使调用失败，`note` 列出被忽略的参数与该工具的可用参数。必填参数缺失或取值的类型、长度、范围不合法时返回 `invalid_params`，报错同时列出可用参数。`Subagent`、Plan 专属工具、`EnterWorktree` 与 `HistorySearch` / `HistoryRead` 按各自的参数契约校验，出现未声明的参数同样返回 `invalid_params`；历史工具另认 `search`→`query`、`max_results`→`limit`、`index` / `messageIndex`→`message_index`。
 - 会话建立时把 skill 摘要清单（名称、来源、`SKILL.md` 路径与描述）作为上下文注入每轮请求头部；`/clear` 重建会话时按当时目录重新发现，模型切换保留既有上下文（含该注入）。
@@ -1010,7 +987,7 @@ tag: blue
 - 六个工作工具与 WebFetch 的结果以纯文本送达模型：Glob 每行一个路径（无结果为 `No files found`，模式点名的目录不存在时附原因）；Grep 为 `Found N matches` 加按文件分组的 `  Line N: text`，只列文件时为 `Found N files` 加路径，完整搜索无匹配时为 `No matches found`，超时和分页用独立提示说明；Read 为 `Read file P, lines S-E of T` 加 `N: text`（读取 PNG 图片时为 `Read image P (WxH, MIME, N bytes) [Image #K]`，MIME 为 `image/png` 或 `image/jpeg`），页尾之外还有内容时附 `[Output truncated. Continue reading with offset: N]`；Write 为 `Created file P` / `Wrote file P`；Edit 为 `Edited P (N replacements)`；Bash 在前台结束时返回输出（无输出为 `(no output)`），省略退出码 0，非零时追加 `Exit code: N`（被信号终止时附说明）。转后台时返回命令 ID 和已捕获的输出，此时尚无最终退出码。子进程清理、超时或输出被截断时附说明；WebFetch 为 `Fetched URL (title: T)`（`URL` 为跟随重定向后的最终地址，页面无标题时省略括号部分）加原样正文，正文为空时给出 `(no content)` 或服务器未返回内容的说明，其余说明以括号附在末行；正文超限并已落盘时，正文之后另起一行附固定提示 `[Output truncated. The full content was saved to: "<绝对路径>". Continue reading with the Read tool at offset: N]`（没有可续读的行时省略 `Continue` 一句）。失败结果就是错误消息（Anthropic 协议同时标记 `is_error`），信封顶层 `note` 以括号附在末行。文本在编码请求时由已存的结果信封转出：会话历史、`ToolCallFinished.result` 与 TUI 读取的仍是信封，恢复会话的回放不受影响；这些工具之外的结果（WebSearch、Subagent、HistorySearch / HistoryRead 等）保持各自的存储内容。
 - WebSearch 的 provider 选择：先使用默认 provider，它因服务故障失败时在同一次调用内依次改用其余已配置的 provider（按配置顺序）。服务故障指限流、不可达（含超时）、鉴权失败、额度用尽与服务端错误；搜索结果为空是成功，关键词被 provider 拒绝（`web_search_rejected`）不属于服务故障，两者都不触发切换。发生切换时成功结果带 `fell_back: true`，`failed` 逐项列出此前失败的 provider、失败类别与状态码；全部失败时返回 `web_search_failed`，`error.failures` 逐项给出每个 provider 的失败类别与恢复建议。
 - 轮次没有模型请求次数与时长上限，一轮持续到模型给出最终回复、用户取消或发生错误；单次响应没有总时长上限，供应商连续 600s 没有发来任何数据才以 `model_request_timeout` 失败（连接 30s 未建立同样报该码）；单条工具结果信封 64 KiB（超限截断并带 `truncated` 标记；Glob / Grep / Read / WebFetch 按模型所见文本分页，HistorySearch / HistoryRead 按不超过 8 KiB 的序列化结果分页，不受该信封上限约束），送给模型的文本同样以 64 KiB 为上限、在行尾截断并附标记；工具结果信封以 UTF-8 JSON 存储、计量与截断，非 ASCII 字符原样保留（六个工作工具与 WebFetch 之外的结果以含真实字符的 JSON 文本送达模型），各字节上限均按 UTF-8 字节计。
-- 轮次事件流为 TUI 与 `agent run` 共同消费的契约：`ThinkingDelta` 是思考增量的纯展示事件，绝不进入 `reply`、协议中立历史与日志；`ToolCallStarted` / `ToolCallFinished` 携带已解析参数（非法参数时为原始片段 `raw_args`）与结果信封（`result`；送给模型的是由它转出的文本），TUI 直接用它渲染调用详情，不经工作区回读；`SteerInjected` 在安全步进点注入 Steer 后发出，携带注入的 `InboxItem` 元组（`agent run` 对其安全忽略，不改变返回结构与 CLI 选项）。
+- 轮次事件流为 TUI 与 `snow -p` 共同消费的契约：`ThinkingDelta` 是思考增量的纯展示事件，绝不进入 `reply`、协议中立历史与日志；`ToolCallStarted` / `ToolCallFinished` 携带已解析参数（非法参数时为原始片段 `raw_args`）与结果信封（`result`；送给模型的是由它转出的文本），TUI 直接用它渲染调用详情，不经工作区回读；`SteerInjected` 在安全步进点注入 Steer 后发出，携带注入的 `InboxItem` 元组（`snow -p` 对其安全忽略，不改变返回结构与 CLI 选项）。
 - 协议路由：`openai` 按端点分两条路由。base URL 命中随包 `provider_endpoints.yaml` 中标注 `wire_api: responses` 的端点（OpenAI 第一方 `https://api.openai.com/v1`，忽略末尾斜杠）时经官方 `openai` SDK 流式 POST `<base_url>/responses`——OpenAI 第一方模型在 Chat Completions 上拒绝「函数工具 + 推理」（HTTP 400），Responses 端点同时支持两者；请求体 `model` 为配置的模型 id、`store: false`，重试关闭；中立历史编码为输入项（用户与助手文本为 message、工具调用为 `function_call` 项、工具结果为 `function_call_output` 项，带加密内容的原生 `reasoning` 项按输出顺序回传），工具定义平铺，工具调用取自完成的 `function_call` 输出项，usage 取自 `response.completed` 或 `response.incomplete` 帧；未选择思考强度时不带 `reasoning`、由端点取模型默认。其余 `openai` 条目经同一 SDK 流式 POST `<base_url>/chat/completions`（请求体 `model` 为配置的模型 id，重试关闭；未选择思考强度且 `gpt-6-luna` 携带工具时保留 `reasoning_effort=none` 兼容行为）。两条路由的思考强度均由 `core/thinking_mappings.yaml` 内置翻译模式表与 `models.yaml` 的 `thinking_params` 用户覆盖数据化翻译——内置映射覆盖 zhipu/zai 与 deepseek 的 `thinking:{type:enabled|disabled}` + `reasoning_effort`、minimax 的 `thinking:{type:adaptive|disabled}` + `reasoning_effort`、alibaba/qwen 的 `enable_thinking` + `thinking_budget`、kimi/moonshot 的仅 `reasoning_effort` 以及 openrouter/openai 的直通 `passthrough`；翻译所得 `reasoning_effort` 在 Responses 路由作为 `reasoning.effort` 发送。`anthropic` 经官方 `anthropic` SDK（共用 `httpx2` 栈）流式传输 `<base_url>/v1/messages`（自动归一化末尾 `/v1` 避免重复，支持 `headers` 覆盖请求头；`max_tokens` 和思考预算遵循[模型配置](#模型配置-modelsyaml)中的规则），`thinking` 块（含 `signature`）与 `redacted_thinking` 块在中立会话历史中原样保留并在 Anthropic 轮次间回放。
 - 推理状态随会话、未完成轮次和限额续接记录保存。Chat Completions 带工具时逐条回传同来源助手消息实际收到的 `reasoning_content` 文本和 `reasoning_details` 数组。使用自定义中转站或模型别名时无需额外配置。网关明确拒绝其中某个字段时，Snow 仅在本次请求中省略该字段重试。Responses 使用原生加密项续接。旧会话中来源不明的推理只保留在本地。`agent sessions show --messages` 可查看原有思考文本，导出不含结构化推理数组、Responses 加密项和内部来源指纹。
 - **输出上限与续写**。Anthropic 的 `stop_reason=max_tokens`、Chat Completions 的 `finish_reason=length`、Responses 的 `status=incomplete` 且 `incomplete_details.reason=max_output_tokens` 都表示触及输出上限。前两次连续触顶时，Snow 保留有效正文和已配对的工具结果。没有工具结果时，下一次请求附加一条内部用户消息。若本次响应留下正文，提示模型从中断处继续、简短思考、拆分剩余工作，省去道歉、回顾和重复。若本次响应在给出正文或工具调用前就触顶，提示模型本次推理不在上下文中，要求立即调用工具或给出简短回答。限额暂停后恢复时沿用相应提示。内部提示与仅有思考的截断响应不写入会话历史，所有请求都计入用量。连续的正文片段按顺序拼接为答复，工具调用前的说明保留在会话中。
@@ -1023,9 +1000,9 @@ agent 命令组的错误码：
 
 | 错误码 | 场景 | 处理 |
 | --- | --- | --- |
-| `agent_chat_not_interactive` | `agent chat` 遇到非 TTY 或 `--json`/`--no-input` | 改用 `agent run PROMPT [--json]` |
+| `agent_chat_not_interactive` | `agent chat` 遇到非 TTY 或 `--json`/`--no-input` | 改用 `snow -p PROMPT [--json]` |
 | `invalid_task_input` | 普通任务显式传入空文本或只有空白，或标准输入读取失败 | 传入非空提示词，检查文件或管道的 UTF-8 编码 |
-| `invalid_arguments` | `agent run` 缺少提示词且未续接待恢复请求、Goal 目标为空、未加 `--goal` 时使用 Goal 专属选项、`--no-review` 无 `--check`、`--continue` 与 `--session` 同给、`--worktree-base` 缺少 `--worktree`、`--worktree` 与 `--session` 同给、worktree 名称/分支不合法，或 Goal 预算选项不是整数 / 时长格式错误 / 超出范围 | 按 `next_steps` 修正参数组合或取值 |
+| `invalid_arguments` | `snow -p` 缺少提示词且未续接待恢复请求、Goal 目标为空、未加 `--goal` 时使用 Goal 专属选项、`--no-review` 无 `--check`、`--continue` 与 `--session` 同给、`--worktree-base` 缺少 `--worktree`、`--worktree` 与 `--session` 同给、worktree 名称/分支不合法，或 Goal 预算选项不是整数 / 时长格式错误 / 超出范围 | 按 `next_steps` 修正参数组合或取值 |
 | `worktree_not_git` | `--cwd` 或当前工作区不在 Git 仓库内 | 切换到有效 Git 仓库后重试 |
 | `worktree_not_found` | `--worktree NAME --continue` 或 `agent worktree remove` 指定的受管 worktree 不存在 | 运行 `snow agent worktree list` 查看或省略 `--continue` 新建 |
 | `worktree_conflict` / `worktree_branch_in_use` / `worktree_branch_exists` | 同名受管 worktree 与请求的 `--worktree-base`/分支冲突、路径已被非受管目录占用、或目标分支已检出/已存在 | 省略 `--worktree-base` 直接附着、更换名称，或先清理旧分支 / `agent worktree prune` |
@@ -1047,7 +1024,7 @@ agent 命令组的错误码：
 | `model_not_found` | `--model` id 不存在（区分大小写） | `agent models` 查可用 id |
 | `model_api_key_invalid` | 密钥缺失、空白或含换行 | 修正内联 `api_key` 或密钥文件 |
 | `rule_not_found` / `rules_config_invalid` / `rules_write_failed` | 规则 ID 不存在、配置无法读取或格式错误、配置无法保存 | 用 `agent rules list` 核对 ID，检查 `rules.yaml` 格式和目录权限。配置读取失败时当轮不会发给模型，修复后可重试 |
-| `search_provider_unsupported` / `search_provider_not_configured` / `search_api_key_invalid` / `search_config_invalid` | `agent search` 的 provider id 未接入或未配置、密钥无效、`search.yaml` 不合法 | `agent search list` 查看状态，修正后重试 |
+| `search_provider_unsupported` / `search_provider_not_configured` / `search_api_key_invalid` / `search_config_invalid` | `agent search` 的 provider id 未接入或未配置、密钥无效、`config.yaml` 的 `web_search` 段 不合法 | `agent search list` 查看状态，修正后重试 |
 | `invalid_workspace` | `--cwd` 不是已存在目录 | 指向已存在的工作区目录 |
 | `tool_execution_failed` | 工具批调度或结果处理异常，无法完成配对，本轮终止（改动文件在 `details.files`） | 重试任务；持续失败则简化任务 |
 | `model_auth_failed` / `model_request_timeout` | 供应商侧鉴权失败或传输超时 | 按 `next_steps` 检查密钥或重试 |
@@ -1058,22 +1035,40 @@ agent 命令组的错误码：
 | `model_stream_interrupted` | 短退避后仍读不完响应流：读取时断开（含首条数据前断开），或流结束时缺少完成信号 | 单次抖动已在轮次内自动重试。仍出现时再重试任务；反复断流则检查模型端点及经过的代理 |
 | `model_rate_limited` / `model_quota_exhausted` | 频率或套餐限额暂停，或余额、硬预算需要处理 | 根据 `details.recovery` 和 `next_steps` 续接保存的请求 |
 | `model_recovery_pending` / `model_recovery_not_found` | 会话正在等待先前请求，或没有可续接的请求 | 有待恢复请求时先续接或取消 |
-| `turn_in_progress` / `turn_cancelled` | 重复提交 / 轮次被取消，含 `agent run` 被 Ctrl+C 中断（退出码 1，正在运行的命令随之终止）；改动文件在 `details.files` | 等当前轮结束或重新提交 |
+| `turn_in_progress` / `turn_cancelled` | 重复提交 / 轮次被取消，含 `snow -p` 被 Ctrl+C 中断（退出码 1，正在运行的命令随之终止）；改动文件在 `details.files` | 等当前轮结束或重新提交 |
 
 设置 `SNOW_AGENT_LOG_LEVEL=INFO` 后，`agent_model_response` 逐次记录 `wire_api`、`stop_reason`、供应商上报的 `output_tokens`、`reasoning_tokens` 和 Responses 的 `status`。Anthropic 兼容接口的 `usage.output_tokens_details.thinking_tokens` 计入 `reasoning_tokens`，这部分已包含在总输出中。未知结束原因记为 `unknown`。排查模型传输时，查看 `agent_model_error` 的 `wire_api`、`phase`、`category`、`code` 及实际收到的 HTTP 状态；没有 HTTP 状态的传输失败带 `cause`（最底层异常的类名，如 `SSLCertVerificationError`、`gaierror`），`--json` 的 `error.details` 带同一个 `cause`，证书失败另有 `verify_code`，外部 harness 可据此自动归类。HTTP 529 的结构化 `trace_id` 或 `request_id` 可用时，`trace_fingerprint` 记录其 SHA-256 前 16 个十六进制字符，便于比对。`agent_transport_retry` 记录重试序号和计划等待秒数。后台 Bash 失败有独立的退出码和 stderr 摘要。聊天中可用 `ctrl+o` 展开当前会话的工具详情。Git 传输失败时先核对原命令、远端和目标目录，再独立复测相应的 clone 或 fetch。
 
 ## config：只读配置查看
 
+主配置 `config.yaml` 在保存设置或迁入已有配置时按需创建。`task_config` 按委派目标保存候选模型，`web_search` 保存 WebSearch 供应商和默认选择，`decision_model` 保存 Buddy 决策模型与凭据来源。各段独立更新，共用配置目录。聊天模型仍由 `models.yaml` 提供。
+
+```yaml
+task_config:
+  snow: []
+web_search:
+  default_provider: exa
+  providers:
+    - id: exa
+      api_key_file: exa.key
+decision_model:
+  provider: opencode-go
+  protocol: systemone
+  model: jev-1.16
+  key_from: opencode-go/chat-model
+```
+
 ```bash
 snow-agent config path
 snow-agent config path --json
 snow-agent config show
+snow-agent config show --section web_search
 snow-agent config show --section models
 snow-agent config show --section models --config ./llm/models.yaml --json
 ```
 
-- `config path` 输出配置目录与来源（`env:SNOW_AGENT_CONFIG_DIR` / `default_dev` / `default_release`）、开发/发布运行时判定，以及每个核心文件（config.json、models.yaml、rules.yaml、search.yaml、tasks.sqlite3、agent_sessions.sqlite3、sessions/、jobs.sqlite3、provider-catalog.json、daemon.pid、logs/、tasks/）的 `[exists|missing]` 与权限位。严格只读：缺失的目录与文件不会被创建。
-- `config show --section` 取 `all`（默认）`| paths | env | commands | models | search | jobs | daemon`；非法值报 `invalid_option_value`。models 分区只显示密钥来源与是否已配置（`key_source`/`key_configured`）与自定义 header 名称列表；env 分区中 URL 形态的值剥离 `user:pass@`。
+- `config path` 输出配置目录与来源（`env:SNOW_AGENT_CONFIG_DIR` / `default_dev` / `default_release`）、开发/发布运行时判定，以及每个核心文件（config.yaml、models.yaml、rules.yaml、tasks.sqlite3、agent_sessions.sqlite3、sessions/、jobs.sqlite3、provider-catalog.json、daemon.pid、logs/、tasks/）的 `[exists|missing]` 与权限位。严格只读：缺失的目录与文件不会被创建。
+- `config show --section` 取 `all`（默认）`| paths | env | task_config | models | web_search | decision_model | jobs | daemon`；非法值报 `invalid_option_value`。models 分区只显示密钥来源与是否已配置（`key_source`/`key_configured`）与自定义 header 名称列表；env 分区中 URL 形态的值剥离 `user:pass@`。
 - 单个文件损坏只把对应分区标为 `status: "invalid"` 并附 `error:{code, message, next_steps}`，其余分区照常输出。
 
 ## doctor：结构化健康诊断
@@ -1091,12 +1086,22 @@ snow-agent doctor --strict --json
 
 ## job：定时采集 → 确定性粗筛 → 后续动作
 
+将采集程序和动作写进 `job.yaml`。`argv` 的第一项是程序名，其余各项按顺序传给程序。下例每五分钟检查一次工作区，存在改动时统计变更行数。
+
+```yaml
+schedule: {kind: interval, expr: 5m}
+collector:
+  kind: exec
+  argv: [git, status, --porcelain]
+  cwd: /workspace/repo
+filter: {mode: stdout_nonempty}
+action:
+  kind: exec
+  argv: [wc, -l]
+```
+
 ```bash
-snow-agent job add inbox-alert --every 5m --collect-command unread \
-  --filter-mode stdout_nonempty --action-kind command --action-command notify
-snow-agent job add nightly-check --cron '0 9 * * 1-5' --tz Asia/Shanghai \
-  --collect-command repo-status --action-kind command --action-command repo-status
-snow-agent job add cleanup --spec job.yaml        # JSON/YAML：schedule/collector/filter/action/overlap_policy
+snow-agent job add repo-status --spec job.yaml
 snow-agent job list [--enabled-only]
 snow-agent job show NAME
 snow-agent job run-now NAME                       # 前台立即执行一次；状态进入 job history
@@ -1106,7 +1111,7 @@ snow-agent job enable NAME / job disable NAME / job remove NAME
 
 - 调度：`--every DURATION`（最小 10s）或 `--cron '5字段'`（支持 `*`、`*/step`、范围、列表，星期 0 与 7 均为周日；`--tz` 为 IANA 名称或 `local`）。新建 job 默认启用并立即计算 `next_run_at`；`enable` 从现在重算（停机不补跑），`disable` 只清空下次触发时间、不打断运行中的轮次。
 - 粗筛：`--filter-mode` 六种确定性规则（`always`/`exit_code`/`stdout_nonempty`/`contains`/`regex`/`json_path` + `negate`），正则在 `job add` 时预校验；未命中结束为 `filtered`、不触发动作，采集退出码不在 `expect_exit_codes`（默认 `[0]`）记为采集失败。
-- 动作四类：`command`/`exec`（本机执行；默认把采集 stdout 作为 stdin，`SNOW_JOB_NAME`/`SNOW_JOB_RUN_ID`/`SNOW_JOB_TRIGGER` 注入元数据）、`agent`（运行内置 Agent 任务并等待后台结果；模板支持 `{{collector_stdout}}`，缺省时尾部追加采集输出）、`delegate`（标准委派提交，幂等键 `job-<name>-<run-id>`，遵守 Task-FIFO；本机提交需 daemon 运行）。
+- 动作包括 `exec`（本机执行；默认把采集 stdout 作为 stdin，`SNOW_JOB_NAME`/`SNOW_JOB_RUN_ID`/`SNOW_JOB_TRIGGER` 注入元数据）、`agent`（运行内置 Agent 任务并等待后台结果；模板支持 `{{collector_stdout}}`，缺省时尾部追加采集输出）、`delegate`（标准委派提交，幂等键 `job-<name>-<run-id>`，遵守 Task-FIFO；本机提交需 daemon 运行）。
 - 调度复用 Task Daemon 进程（`daemon start` 后生效）；同一 job 同时最多一个运行（`overlap_policy=skip`），死 runner 被自动回收标记 `job_runner_died`，每个 job 的历史保留最近 100 条。`daemon status` 的 `jobs` 字段展示总数/启用数/运行数。
 
 ## browser：浏览器自动化

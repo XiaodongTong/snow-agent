@@ -1,6 +1,6 @@
 """The web tools through real CLI processes.
 
-Composes the real chain - ``python -m snow_agent agent run`` / ``agent chat``
+Composes the real chain - ``python -m snow_agent -p`` / ``agent chat``
 as separate processes, the real loop and tool set, the real ``httpx2``
 transport - against loopback stand-ins: a scripted OpenAI-protocol model
 endpoint whose first turn calls WebFetch, and the page server from
@@ -117,8 +117,7 @@ def test_agent_run_reads_a_page_and_answers_from_its_content(
                 sys.executable,
                 "-m",
                 "snow_agent",
-                "agent",
-                "run",
+                "-p",
                 "summarise the release notes page",
                 "--json",
             ],
@@ -153,7 +152,7 @@ def test_agent_run_reports_a_failed_fetch_to_the_model(
     try:
         completed = subprocess.run(
             [
-                sys.executable, "-m", "snow_agent", "agent", "run",
+                sys.executable, "-m", "snow_agent", "-p",
                 "read the page", "--json",
             ],
             env=_env(tmp_path / "config", endpoints),
@@ -211,7 +210,7 @@ def test_agent_run_ctrl_c_ends_a_slow_fetch_at_once(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     cli = PtyCli(
-        ["agent", "run", "read the slow page"],
+        ["-p", "read the slow page"],
         env=_env(tmp_path / "config", endpoints),
         cwd=workspace,
         foreground=True,  # the ctrl+c byte must reach the CLI as SIGINT
@@ -231,9 +230,9 @@ def test_agent_run_ctrl_c_ends_a_slow_fetch_at_once(tmp_path: Path) -> None:
             cli.close_master()
         endpoints.stop()
         pages.close()
-    assert exit_code is not None, "agent run ignored ctrl+c"
+    assert exit_code is not None, "snow -p ignored ctrl+c"
     assert elapsed < 10.0, f"the stop took {elapsed:.1f}s; the page answers after 60s"
-    assert exit_code == 1, f"agent run exited with {exit_code}"
+    assert exit_code == 1, f"snow -p exited with {exit_code}"
     assert "turn_cancelled" in cli.screen_text()
     assert len(endpoints.chat_requests) == 1  # the cancelled turn made no second request
 
@@ -276,7 +275,7 @@ def test_chat_search_picker_masks_keys_and_ctrl_c_backs_out_one_card_at_a_time(
         cli.send_and_wait(f"\x1b[200~{discarded}\x1b[201~", "•" * len(discarded))
         cli.send_and_wait("\x03\x03", "❯ Message Snow")
         assert "Press ctrl+c again to quit." not in cli.screen_text()
-        stored = (config_dir / "search.yaml").read_text(encoding="utf-8")
+        stored = (config_dir / "config.yaml").read_text(encoding="utf-8")
         assert f"api_key: {TAVILY_KEY}" in stored
         assert "default_provider: tavily" in stored
         assert discarded not in stored

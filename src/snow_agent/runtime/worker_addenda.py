@@ -79,7 +79,7 @@ class _InstructionRounds:
                 "interrupted_attempt_id": previous, "attempt_id": attempt["attempt_id"],
                 "seq": seq, "continuation": "resume" if session_id else "start",
             })
-        # agent run --session can resume a saved request without reading stdin.
+        # snow -p --session can resume a saved request without reading stdin.
         # Such a round still owes live delivery of the instructions.
         if getattr(proc, "prompt_delivered", True):
             task_addenda.record_applied(self.store, attempt, seq, "prompt")

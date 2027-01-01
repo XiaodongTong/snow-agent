@@ -1,4 +1,4 @@
-"""Validate goal options and render text or JSON results for ``agent run --goal``."""
+"""Validate goal options and render text or JSON results for ``snow -p --goal``."""
 
 from __future__ import annotations
 

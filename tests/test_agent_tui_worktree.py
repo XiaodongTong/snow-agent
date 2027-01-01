@@ -544,7 +544,7 @@ def test_plan_mode_and_agent_run_do_not_expose_enter_worktree(
 
     asyncio.run(scenario())
 
-    # Non-interactive agent run (ONESHOT_CAPABILITIES) must never expose EnterWorktree
+    # Non-interactive snow -p (ONESHOT_CAPABILITIES) must never expose EnterWorktree
     first, _ = make_entries(tmp_path)
     seen_schemas: list[list[str]] = []
 

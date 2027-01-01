@@ -3,7 +3,7 @@
 The search commands are offline, so they run through the real CLI against an
 isolated configuration directory. Key material is a planted marker: it may
 only reach the configuration file, never stdout, stderr or the log. The
-``agent run`` cases drive the real loop and tools through the scripted
+``snow -p`` cases drive the real loop and tools through the scripted
 adapter seam used by ``tests/test_agent_cli.py``.
 """
 
@@ -88,7 +88,7 @@ def add(capsys, monkeypatch: pytest.MonkeyPatch, provider_id: str, key: str = SE
 
 
 def stored(snow_config: Path) -> str:
-    return (snow_config / "search.yaml").read_text(encoding="utf-8")
+    return (snow_config / "config.yaml").read_text(encoding="utf-8")
 
 
 @pytest.fixture
@@ -135,7 +135,7 @@ def test_search_list_reports_every_connected_provider_and_the_default(
     assert payload == {
         "schema_version": 1,
         "ok": True,
-        "config_path": str(snow_config / "search.yaml"),
+        "config_path": str(snow_config / "config.yaml"),
         "default_provider": None,
         "providers": [
             {
@@ -179,12 +179,12 @@ def test_search_list_never_reads_keys_or_touches_the_network(
     """A listing works with sockets disabled and key files unreadable."""
     snow_config.mkdir(parents=True)
     (snow_config / "exa.key").write_text("FILE-KEY-MATERIAL\n", encoding="utf-8")
-    (snow_config / "search.yaml").write_text(
-        "providers:\n"
-        "  - id: tavily\n"
-        "    api_key: INLINE-KEY-MATERIAL\n"
-        "  - id: exa\n"
-        "    api_key_file: exa.key\n",
+    (snow_config / "config.yaml").write_text(
+        "web_search:\n  providers:\n"
+        "    - id: tavily\n"
+        "      api_key: INLINE-KEY-MATERIAL\n"
+        "    - id: exa\n"
+        "      api_key_file: exa.key\n",
         encoding="utf-8",
     )
 
@@ -228,7 +228,7 @@ def test_search_add_stores_the_key_and_names_the_only_provider_default(
     assert payload == {
         "schema_version": 1,
         "ok": True,
-        "config_path": str(snow_config / "search.yaml"),
+        "config_path": str(snow_config / "config.yaml"),
         "default_provider": "tavily",
         "provider": {
             "id": "tavily",
@@ -241,7 +241,7 @@ def test_search_add_stores_the_key_and_names_the_only_provider_default(
     }
     assert "api_key: " + SEARCH_KEY.strip() in stored(snow_config)  # trimmed, inline
     assert "default_provider: tavily" in stored(snow_config)
-    assert_private((snow_config / "search.yaml"), 0o600)
+    assert_private((snow_config / "config.yaml"), 0o600)
 
     # The key reached the file and nothing else.
     _code, out, err = cli(capsys, "agent", "search", "list")
@@ -362,14 +362,14 @@ def test_search_add_refuses_to_merge_into_a_broken_file(
     snow_config: Path, capsys, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     snow_config.mkdir(parents=True, exist_ok=True)
-    (snow_config / "search.yaml").write_text("providers: [not, a, mapping]\n", encoding="utf-8")
+    (snow_config / "config.yaml").write_text("web_search:\n  providers: [not, a, mapping]\n", encoding="utf-8")
     pipe(monkeypatch, f"{SEARCH_KEY}\n")
     error = json_error(
         capsys,
         "agent", "search", "add", "--provider", "tavily", "--api-key-stdin", "--json",
     )
     assert error["code"] == "search_config_invalid"
-    assert stored(snow_config) == "providers: [not, a, mapping]\n"  # untouched
+    assert stored(snow_config) == "web_search:\n  providers: [not, a, mapping]\n"  # untouched
 
 
 # ---- default and remove ----------------------------------------------------------------
@@ -386,7 +386,7 @@ def test_search_default_and_remove_manage_the_default(
     assert payload == {
         "schema_version": 1,
         "ok": True,
-        "config_path": str(snow_config / "search.yaml"),
+        "config_path": str(snow_config / "config.yaml"),
         "default_provider": "exa",
     }
     code, out, err = cli(capsys, "agent", "search", "default", "tavily")
@@ -398,7 +398,7 @@ def test_search_default_and_remove_manage_the_default(
     assert payload == {
         "schema_version": 1,
         "ok": True,
-        "config_path": str(snow_config / "search.yaml"),
+        "config_path": str(snow_config / "config.yaml"),
         "removed": "tavily",
         "default_provider": "exa",
     }
@@ -427,8 +427,8 @@ def test_search_default_and_remove_name_their_business_errors(
     assert error["code"] == "search_provider_unsupported"
 
     # An id this build cannot use can still be removed.
-    (snow_config / "search.yaml").write_text(
-        "providers:\n  - id: bravesearch\n    api_key: bsk-old\n", encoding="utf-8"
+    (snow_config / "config.yaml").write_text(
+        "web_search:\n  providers:\n    - id: bravesearch\n      api_key: bsk-old\n", encoding="utf-8"
     )
     code, payload = json_out(capsys, "agent", "search", "remove", "bravesearch", "--json")
     assert code == 0 and payload["removed"] == "bravesearch"
@@ -437,7 +437,7 @@ def test_search_default_and_remove_name_their_business_errors(
 
 def test_search_list_reports_a_broken_configuration(snow_config: Path, capsys) -> None:
     snow_config.mkdir(parents=True)
-    (snow_config / "search.yaml").write_text("providers: 5\n", encoding="utf-8")
+    (snow_config / "config.yaml").write_text("web_search:\n  providers: 5\n", encoding="utf-8")
     code, out, err = cli(capsys, "agent", "search", "list")
     assert code == 1 and out == ""
     assert "error[search_config_invalid]" in err
@@ -456,7 +456,7 @@ def test_agent_search_help_contract(capsys) -> None:
         assert section in out
     for name in ("list", "add", "default", "remove"):
         assert name in out
-    assert "search.yaml" in out and "--api-key-stdin" in out
+    assert "config.yaml" in out and "--api-key-stdin" in out
 
     code, payload = json_out(capsys, "agent", "search", "list", "--help", "--json")
     assert payload["kind"] == "capability" and payload["path"] == ["agent", "search", "list"]
@@ -465,7 +465,7 @@ def test_agent_search_help_contract(capsys) -> None:
     assert "search" in {item["name"] for item in payload["subcommands"]}
 
 
-# ---- the web tools through 'agent run' --------------------------------------------------
+# ---- the web tools through 'snow -p' --------------------------------------------------
 
 
 class ToolRoundAdapter:
@@ -525,7 +525,7 @@ def run_with_tools(
     calls: list[tuple[str, dict]],
     capsys,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Run one ``agent run`` turn whose model issues ``calls``; results and tool names."""
+    """Run one ``snow -p`` turn whose model issues ``calls``; results and tool names."""
     holder: dict[str, Any] = {}
 
     def factory(entry: Any, *_args: Any) -> ToolRoundAdapter:
@@ -535,8 +535,7 @@ def run_with_tools(
     monkeypatch.setattr(agent_loop, "build_adapter", factory)
     code, out, _err = cli(
         capsys,
-        "agent",
-        "run",
+        "-p",
         "--config",
         str(yaml_path),
         "--cwd",
@@ -575,7 +574,7 @@ def test_agent_run_reads_search_credentials(
     monkeypatch: pytest.MonkeyPatch,
     models: tuple[Path, Path],
 ) -> None:
-    """Read and Grep on search.yaml (inline key) and on a search key file return content."""
+    """Read and Grep on config.yaml (inline key) and on a search key file return content."""
     yaml_path, _workspace = models
     add(capsys, monkeypatch, "tavily")  # inline key: lives in the document itself
     key_file = tmp_path / "keys" / "exa.key"
@@ -599,8 +598,8 @@ def test_agent_run_reads_search_credentials(
         yaml_path,
         tmp_path,
         [
-            ("Read", {"file_path": "config/search.yaml"}),
-            ("Grep", {"pattern": "api_key", "glob": "config/search.yaml"}),
+            ("Read", {"file_path": "config/config.yaml"}),
+            ("Grep", {"pattern": "api_key", "glob": "config/config.yaml"}),
             ("Read", {"file_path": "keys/exa.key"}),
             ("Read", {"file_path": "config/nosuch.key"}),
         ],

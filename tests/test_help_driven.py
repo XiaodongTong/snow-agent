@@ -56,107 +56,6 @@ def run_json(capsys, *args: str) -> tuple[int, dict]:
     return code, json.loads(captured.out)
 
 
-def test_agent_executes_from_help_alone(
-    tmp_path: Path,
-    snow_config: Path,
-    capsys,
-) -> None:
-    # The agent starts from the root help and finds the quick path.
-    root = help_text(capsys, "--help")
-    assert "daemon start" in root
-    assert "exec" in root
-
-    # Run a one-shot command locally, discovering exec in the help.
-    exec_help = help_text(capsys, "exec", "--help")
-    assert "--json" in exec_help
-    code, payload = run_json(capsys, "exec", "--json", "--", sys.executable, "-c", "pass")
-    assert code == 0
-    assert (payload["status"], payload["execution"], payload["exit_code"]) == (
-        "completed",
-        "finished",
-        0,
-    )
-
-
-def test_agent_registers_and_reuses_a_command_from_help_alone(
-    tmp_path: Path,
-    snow_config: Path,
-    capsys,
-) -> None:
-    import conftest
-
-    dump = conftest.make_argvdump(tmp_path)
-
-    root = help_text(capsys, "--help")
-    assert "command" in root  # the reuse entry point is named in the quick path
-
-    command_group = help_text(capsys, "command", "--help")
-    assert "add" in command_group and "check" in command_group
-    assert "run" in command_group
-
-    # Step 1: command add, values substituted into the shown example.
-    add_help = help_text(capsys, "command", "add", "--help")
-    add_args = derive_example(add_help, "snow-agent command add")
-    assert add_args[:2] == ["command", "add"]
-    assert "--bin" in add_args
-    code, payload = run_json(
-        capsys,
-        "command",
-        "add",
-        "probe",
-        "--bin",
-        str(dump),
-        "--json",
-    )
-    assert code == 0
-    assert payload["ok"] is True
-    assert payload["command"]["bin"] == str(dump)
-
-    # Step 2: command check resolves the executable without running it.
-    check_help = help_text(capsys, "command", "check", "--help")
-    check_args = derive_example(check_help, "snow-agent command check")
-    assert check_args[:2] == ["command", "check"]
-    code, report = run_json(capsys, "command", "check", "probe", "--json")
-    assert code == 0
-    assert report["result"] == "pass"
-    assert report["resolved_path"] == str(dump)
-    assert not (tmp_path / "argv-dump.bin").exists()  # check never starts it
-
-    # Step 3: command run passes argv after '--' verbatim to the bin.
-    run_help = help_text(capsys, "command", "run", "--help")
-    run_args = derive_example(run_help, "snow-agent command run")
-    assert run_args[:2] == ["command", "run"]
-    assert "--" in run_args  # the example shows the argv separator
-    code, payload = run_json(
-        capsys,
-        "command",
-        "run",
-        "probe",
-        "--json",
-        "--",
-        "help-driven",
-        "a b",
-    )
-    assert code == 0
-    assert (payload["status"], payload["exit_code"]) == ("completed", 0)
-    assert conftest.read_arg_dump(tmp_path) == [b"help-driven", b"a b"]
-
-    # Recovery: a wrong --bin fails command check with the documented error.
-    run_json(
-        capsys,
-        "command",
-        "add",
-        "ghost",
-        "--bin",
-        "no-such-bin-xyz",
-        "--json",
-    )
-    code, report = run_json(capsys, "command", "check", "ghost", "--json")
-    assert code == 1
-    assert report["result"] == "fail"
-    assert report["error"]["code"] == "executable_not_found"
-
-
 def test_help_is_offline_needs_no_daemon_and_no_config(
     tmp_path: Path,
     snow_config: Path,
@@ -169,11 +68,8 @@ def test_help_is_offline_needs_no_daemon_and_no_config(
 
     for path in (
         ("--help",),
-        ("init", "--help"),
         ("skill", "--help"),
         ("upgrade", "--help"),
-        ("exec", "--help"),
-        ("command", "run", "--help"),
         ("delegate", "--help"),
         ("delegate", "submit", "--help"),
         ("delegate", "config", "--help"),
@@ -210,10 +106,10 @@ def test_help_is_offline_needs_no_daemon_and_no_config(
         assert payload["usage"].startswith("snow-agent " + " ".join(path))
         assert payload["examples"]
 
-    code, payload = run_json(capsys, "help", "exec", "--format", "json")
+    code, payload = run_json(capsys, "help", "-p", "--format", "json")
     assert code == 0
     assert payload["kind"] == "capability"
-    assert payload["usage"].startswith("snow-agent exec")
+    assert payload["usage"].startswith("snow -p")
     assert payload["examples"]
 
     # Reading help never touched the configuration or started anything.
@@ -356,20 +252,12 @@ def test_agent_automates_a_job_from_help_alone(
     snow_config: Path,
     capsys,
 ) -> None:
-    import conftest
-
-    conftest.make_argvdump(tmp_path)
-    probe_name = "probe"
-
-    # The agent registers the collector command first (reuse path from the
-    # existing command add flow), then builds the job on top of it.
-    add_help = help_text(capsys, "command", "add", "--help")
-    add_args = derive_example(add_help, "snow-agent command add")
-    substituted = list(add_args)
-    substituted[substituted.index("add") + 1] = probe_name  # the NAME argument
-    substituted[substituted.index("--bin") + 1] = sys.executable
-    code, _payload = run_json(capsys, *substituted, "--json")
-    assert code == 0
+    spec = tmp_path / "job.yaml"
+    step = {"kind": "exec", "argv": [sys.executable, "-V"]}
+    spec.write_text(json.dumps({
+        "schedule": {"kind": "interval", "expr": "1h"},
+        "collector": step, "action": step,
+    }))
 
     job_group = help_text(capsys, "job", "--help")
     for sub in ("add", "list", "show", "run-now", "history", "remove"):
@@ -385,11 +273,8 @@ def test_agent_automates_a_job_from_help_alone(
         for line in shown_commands(add_job_help)
         if line.startswith("snow-agent job add")
     )
-    # The example quotes its cron expression; the agent parses it like a
-    # shell would instead of a bare whitespace split.
     args = shlex.split(example_line)[1:]
-    # The example names a probe command; the agent substitutes its own.
-    args = [probe_name if arg == "repo-status" else arg for arg in args]
+    args[args.index("--spec") + 1] = str(spec)
     code, payload = run_json(capsys, *args, "--json")
     assert code == 0
     job = payload["job"]

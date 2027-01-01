@@ -21,7 +21,7 @@ written to the chosen path and nothing else changes.
 Both tools run on the loop's worker thread and block on
 :class:`InteractionChannel` until the host (the chat TUI) hands back what the
 user chose, or the turn is interrupted. The channel only exists where a user
-can answer: without a host nothing is exposed, so ``agent run``, Goal
+can answer: without a host nothing is exposed, so ``snow -p``, Goal
 verification and every subagent never see the tools.
 
 The mode lives on the toolset (:class:`~snow_agent.core.agent_capability_tools.AgentTools`),

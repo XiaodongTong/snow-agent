@@ -163,7 +163,7 @@ def test_settings_save_the_endpoint_and_old_files_still_load(snow_config: Path) 
     snow_config.mkdir(parents=True, exist_ok=True)
 
     # A file saved before endpoints were stored names a bundled provider.
-    decision_path().write_text(yaml.safe_dump({
+    (snow_config / "decision_model.yaml").write_text(yaml.safe_dump({
         "protocol": "systemone", "provider": "opencode-go", "model": "jev-1.16",
         "api_key": "old-key",
     }), encoding="utf-8")
@@ -177,7 +177,7 @@ def test_settings_save_the_endpoint_and_old_files_still_load(snow_config: Path) 
         "vercel", "typesafe-ai/jev", DecisionKey("private-key"),
         DecisionEndpoint("decisions", "https://ai-gateway.vercel.sh/v1/"),
     ))
-    saved = yaml.safe_load(decision_path().read_text(encoding="utf-8"))
+    saved = yaml.safe_load(decision_path().read_text(encoding="utf-8"))["decision_model"]
     assert saved == {
         "protocol": "decisions", "provider": "vercel", "model": "typesafe-ai/jev",
         "base_url": "https://ai-gateway.vercel.sh/v1", "api_key": "private-key",
@@ -190,7 +190,7 @@ def test_settings_save_the_endpoint_and_old_files_still_load(snow_config: Path) 
         "deepinfra", "Cloudflare/clef", DecisionKey(key_from="custom/or-chat"),
         DecisionEndpoint("systemone", "https://api.deepinfra.com/v1", "/decisions"),
     ))
-    saved = yaml.safe_load(decision_path().read_text(encoding="utf-8"))
+    saved = yaml.safe_load(decision_path().read_text(encoding="utf-8"))["decision_model"]
     assert saved["path"] == "/decisions" and saved["key_from"] == "custom/or-chat"
     assert "api_key" not in saved
     assert load_decision_model().resolve_endpoint().url == "https://api.deepinfra.com/v1/decisions"
@@ -210,7 +210,7 @@ def test_settings_save_the_endpoint_and_old_files_still_load(snow_config: Path) 
         {**base, "base_url": "https://openrouter.ai/api/v1", "key_from": "custom/or-chat"},
     ]
     for document in broken:
-        text = document if isinstance(document, str) else yaml.safe_dump(document)
+        text = document if isinstance(document, str) else yaml.safe_dump({"decision_model": document})
         decision_path().write_text(text, encoding="utf-8")
         with pytest.raises(SnowError) as failed:
             load_decision_model()

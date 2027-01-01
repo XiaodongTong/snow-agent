@@ -332,7 +332,7 @@ def test_without_a_provider_the_tool_reports_how_to_configure_one(
 def test_a_broken_configuration_is_a_structured_error_not_a_crash(
     tools: WebTools, isolated: Path
 ) -> None:
-    (isolated / "search.yaml").write_text("providers: 5\n", encoding="utf-8")
+    (isolated / "config.yaml").write_text("web_search:\n  providers: 5\n", encoding="utf-8")
     result = search(tools)
     assert result["error"]["code"] == "search_config_invalid"
     assert result["error"]["next_steps"]
@@ -341,8 +341,8 @@ def test_a_broken_configuration_is_a_structured_error_not_a_crash(
 def test_entries_of_unknown_providers_are_ignored_but_mentioned(
     isolated: Path, tools: WebTools
 ) -> None:
-    (isolated / "search.yaml").write_text(
-        "providers:\n  - id: bravesearch\n    api_key: bsk-xyz\n", encoding="utf-8"
+    (isolated / "config.yaml").write_text(
+        "web_search:\n  providers:\n    - id: bravesearch\n      api_key: bsk-xyz\n", encoding="utf-8"
     )
     config = load_search_config()
     assert config.entries == () and config.unknown_ids == ("bravesearch",)

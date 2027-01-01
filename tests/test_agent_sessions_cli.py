@@ -1,6 +1,6 @@
 """CLI acceptance tests for the built-in agent's persistent sessions.
 
-Drives ``agent run`` with a scripted adapter (no network) through the whole
+Drives ``snow -p`` with a scripted adapter (no network) through the whole
 session lifecycle: a finished turn persists, ``agent sessions list / show /
 delete`` observe it, ``--session`` / ``--continue`` resume it with the full
 prior conversation plus one fresh primer, errors surface the documented
@@ -53,7 +53,7 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 class RecordingAdapter:
     """Always finishes the turn; records every request history it saw.
 
-    Answers are numbered by a class-wide counter so each ``agent run``
+    Answers are numbered by a class-wide counter so each ``snow -p``
     invocation produces a distinct reply text in the persisted history.
     """
 
@@ -101,7 +101,7 @@ def test_run_creates_session_and_round_trips_through_the_sessions_commands(
     try:
         code, payload = json_out(
             capsys,
-            "agent", "run",
+            "-p",
             "--config", str(models_yaml),
             "--cwd", str(workspace),
             "First question about the retry logic",
@@ -155,7 +155,7 @@ def test_run_creates_session_and_round_trips_through_the_sessions_commands(
         # --session resumes with the full prior conversation + one fresh primer
         code, payload = json_out(
             capsys,
-            "agent", "run",
+            "-p",
             "--config", str(models_yaml),
             "--session", sid,
             "Second question",
@@ -185,7 +185,7 @@ def test_run_creates_session_and_round_trips_through_the_sessions_commands(
         # --continue picks the workspace's latest session for the next turn
         code, payload = json_out(
             capsys,
-            "agent", "run",
+            "-p",
             "--config", str(models_yaml),
             "--continue",
             "Third question",
@@ -200,7 +200,7 @@ def test_run_creates_session_and_round_trips_through_the_sessions_commands(
         # text mode appends the session line
         code, out, err = cli(
             capsys,
-            "agent", "run",
+            "-p",
             "--config", str(models_yaml),
             "--session", sid,
             "Fourth question",
@@ -219,7 +219,7 @@ def test_run_creates_session_and_round_trips_through_the_sessions_commands(
         # text delete output
         code, payload = json_out(
             capsys,
-            "agent", "run",
+            "-p",
             "--config", str(models_yaml),
             "one more",
             "--json",
@@ -300,7 +300,7 @@ def test_request_metrics_follow_assistant_steps_across_batches_and_resume(
                 yield StreamDone(TokenUsage(output_tokens=3, provider_reported=True))
 
     monkeypatch.setattr(agent_loop, "build_adapter", TimedAdapter)
-    run = ("agent", "run", "--config", str(models_yaml), "private task", "--json")
+    run = ("-p", "--config", str(models_yaml), "private task", "--json")
     code, result = json_out(capsys, *run)
     assert code == 0, result
     sid = result["session_id"]
@@ -362,7 +362,7 @@ def test_run_turn_failure_preserves_input_outside_committed_messages(
     monkeypatch.setattr(agent_loop, "build_adapter", FailingAdapter)
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--config", str(models_yaml),
         "--cwd", str(workspace),
         "doomed turn",
@@ -410,7 +410,7 @@ def test_run_continues_failed_tool_turn_once(models_yaml, workspace, monkeypatch
                 yield StreamDone()
 
     monkeypatch.setattr(agent_loop, "build_adapter", InterruptedAdapter)
-    run = ("agent", "run", "--config", str(models_yaml), "--cwd", str(workspace), "--json")
+    run = ("-p", "--config", str(models_yaml), "--cwd", str(workspace), "--json")
     code, result = json_out(capsys, *run, "first task")
     assert code == 1, result
     sid = result["error"]["details"]["session_id"]
@@ -445,7 +445,7 @@ def test_run_continues_failed_tool_turn_once(models_yaml, workspace, monkeypatch
 def test_continue_and_session_are_mutually_exclusive(models_yaml: Path, capsys) -> None:
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--config", str(models_yaml),
         "--continue",
         "--session", "s-" + "a" * 16,
@@ -461,7 +461,7 @@ def test_unknown_session_id_returns_session_not_found(models_yaml: Path, capsys)
     missing = "s-" + "b" * 16
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--config", str(models_yaml),
         "--session", missing,
         "text",
@@ -485,7 +485,7 @@ def test_continue_without_history_in_workspace_returns_session_not_found(
 ) -> None:
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--config", str(models_yaml),
         "--cwd", str(workspace),
         "--continue",
@@ -502,7 +502,7 @@ def test_session_with_mismatched_cwd_is_refused(
 ) -> None:
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--config", str(models_yaml),
         "--cwd", str(workspace),
         "bound to workspace",
@@ -513,7 +513,7 @@ def test_session_with_mismatched_cwd_is_refused(
     other.mkdir()
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--config", str(models_yaml),
         "--session", sid,
         "--cwd", str(other),
@@ -526,7 +526,7 @@ def test_session_with_mismatched_cwd_is_refused(
     # omitting --cwd reopens the session in its bound workspace
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--config", str(models_yaml),
         "--session", sid,
         "resumed without cwd",
@@ -540,7 +540,7 @@ def test_removed_model_falls_back_to_the_default_with_a_note(
 ) -> None:
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--config", str(models_yaml),
         "--cwd", str(workspace),
         "--model", "MiniMax-M3.1-flash",
@@ -557,7 +557,7 @@ def test_removed_model_falls_back_to_the_default_with_a_note(
     )
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--config", str(models_yaml),
         "--session", sid,
         "resume after removal",
@@ -582,7 +582,7 @@ models:
     )
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--config", str(models_yaml),
         "--session", sid,
         "resume after removal",
@@ -598,7 +598,7 @@ def test_in_use_session_refuses_a_second_process(
 ) -> None:
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--config", str(models_yaml),
         "--cwd", str(workspace),
         "first holder",
@@ -623,7 +623,7 @@ def test_in_use_session_refuses_a_second_process(
         proc.stderr.readline()
         code, payload = json_out(
             capsys,
-            "agent", "run",
+            "-p",
             "--config", str(models_yaml),
             "--session", sid,
             "second process",
@@ -642,7 +642,7 @@ def test_in_use_session_refuses_a_second_process(
     # After the holder dies the session is usable again.
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--config", str(models_yaml),
         "--session", sid,
         "after release",
@@ -659,7 +659,7 @@ def test_store_files_and_locks_have_private_permissions(
 ) -> None:
     code, payload = json_out(
         capsys,
-        "agent", "run",
+        "-p",
         "--config", str(models_yaml),
         "--cwd", str(workspace),
         "permission probe",
@@ -695,7 +695,7 @@ def test_listing_pagination_next_line_is_a_complete_command(
         os.chdir(workspace)
         code, payload = json_out(
             capsys,
-            "agent", "run",
+            "-p",
             "--config", str(models_yaml),
             f"page question {index}",
             "--json",
@@ -750,7 +750,7 @@ def test_session_wording_never_leaks_into_task_commands(
     code, out, _ = cli(capsys, "agent", "sessions", "list", "--help")
     assert code == 0
     assert "task list" not in out
-    code, out, _ = cli(capsys, "agent", "run", "--help")
+    code, out, _ = cli(capsys, "-p", "--help")
     assert code == 0
     assert "task list" not in out
 
@@ -774,7 +774,7 @@ def test_bash_changes_in_unborn_repo_match_run_and_session(
     target = workspace / name
     steps = [("call", "Bash", {"command": command}), ("say", "done")]
     monkeypatch.setattr(agent_loop, "build_adapter", lambda entry, *_: StepAdapter(entry, steps))
-    args = ("agent", "run", "--config", str(models_yaml), "--cwd", str(workspace), "run")
+    args = ("-p", "--config", str(models_yaml), "--cwd", str(workspace), "run")
     for structured in (True, False):
         if before is not None:
             target.write_bytes(before)
@@ -802,7 +802,7 @@ def test_incomplete_shell_coverage_survives_session_show(models_yaml, workspace,
 
     steps = [("call", "Bash", {"command": "git --version"}), ("say", "done")]
     monkeypatch.setattr(agent_loop, "build_adapter", lambda entry, *_: StepAdapter(entry, steps))
-    args = ("agent", "run", "--config", str(models_yaml), "--cwd", str(workspace), "run")
+    args = ("-p", "--config", str(models_yaml), "--cwd", str(workspace), "run")
     code, result = json_out(capsys, *args, "--json")
     assert code == 0 and result["files"] == [] and result["files_incomplete"] is True
     code, saved = json_out(capsys, "agent", "sessions", "show", result["session_id"], "--json")

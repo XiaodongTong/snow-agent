@@ -11,7 +11,7 @@ from .render import emit_json, success_envelope
 
 
 def render_worktree_footer(worktree: dict[str, Any]) -> None:
-    """Render a concise text footer for ``agent run --worktree`` (and ``--goal``)."""
+    """Render a concise text footer for ``snow -p --worktree`` (and ``--goal``)."""
     state_parts: list[str] = ["dirty" if worktree.get("dirty") else "clean"]
     ahead = int(worktree.get("ahead_commits") or 0)
     if ahead:
@@ -51,7 +51,7 @@ def _cmd_agent_worktree_list(parsed: ParsedInvocation) -> int:
     if not worktrees:
         print(f"No managed worktrees found for {result['repo_root']}.")
         print("  next: snow-agent agent chat --worktree NAME")
-        print("  next: snow-agent agent run --worktree NAME 'PROMPT'")
+        print("  next: snow -p --worktree NAME 'PROMPT'")
         return 0
     print(f"Managed worktrees ({result['count']}) for {result['repo_root']}:")
     for item in worktrees:

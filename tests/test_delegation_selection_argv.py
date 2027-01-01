@@ -137,11 +137,11 @@ def test_codex_selection_rejected_against_catalog_before_spawn(
 def test_task_defaults_advance_on_rejection_and_process_failure(harness, tmp_path):
     repo = loop.make_repo(tmp_path / "repo")
     harness.add_project(repo, implement_steps=["fail", "report"])
-    (harness.store().base_dir / "task_config.yaml").write_text(
-        "codex:\n"
-        "  - {model: missing}\n"
-        "  - {provider: first, model: gpt-6-luna}\n"
-        "  - {provider: second, model: gpt-6.1-sol, effort: high, fast: true}\n"
+    (harness.store().base_dir / "config.yaml").write_text(
+        "task_config:\n  codex:\n"
+        "    - {model: missing}\n"
+        "    - {provider: first, model: gpt-6-luna}\n"
+        "    - {provider: second, model: gpt-6.1-sol, effort: high, fast: true}\n"
     )
     submitted = harness.submit(repo)
     final = harness.wait_for(submitted["task_id"], "completed")
@@ -160,11 +160,11 @@ def test_preflight_can_reach_third_candidate_and_keep_it(harness, tmp_path):
     repo = loop.make_repo(tmp_path / "repo")
     (repo / "draft.md").write_text("existing draft")
     harness.add_project(repo, preflight_steps=["fail", "fail", "commit_pending"])
-    (harness.config_dir / "task_config.yaml").write_text(
-        "codex:\n"
-        "  - {provider: first, model: gpt-6-luna}\n"
-        "  - {provider: second, model: gpt-6-luna}\n"
-        "  - {provider: third, model: gpt-6.1-sol}\n"
+    (harness.config_dir / "config.yaml").write_text(
+        "task_config:\n  codex:\n"
+        "    - {provider: first, model: gpt-6-luna}\n"
+        "    - {provider: second, model: gpt-6-luna}\n"
+        "    - {provider: third, model: gpt-6.1-sol}\n"
     )
     final = harness.wait_for(harness.submit(repo)["task_id"], "completed")
     assert final["model_selection_request"]["provider"] == "third"
@@ -363,10 +363,10 @@ def test_opencode_selection_applied_on_start_and_resume_rounds(
 def test_opencode_free_task_uses_next_provider_after_exit(oc_harness, tmp_path):
     repo = loop.make_repo(tmp_path / "repo")
     oc_harness.add_project(repo, implement_steps=["fail_exit", "noop"])
-    (oc_harness.config_dir / "task_config.yaml").write_text(
-        "opencode:\n"
-        "  - {model: zai/glm-5.3, effort: low}\n"
-        "  - {provider: opencode-go, model: glm-5.3-flash}\n"
+    (oc_harness.config_dir / "config.yaml").write_text(
+        "task_config:\n  opencode:\n"
+        "    - {model: zai/glm-5.3, effort: low}\n"
+        "    - {provider: opencode-go, model: glm-5.3-flash}\n"
     )
     task = oc_harness.submit(repo, workflow="free")
     final = oc_harness.wait_for(task["task_id"], "completed")

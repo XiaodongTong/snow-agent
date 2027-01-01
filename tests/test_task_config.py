@@ -16,9 +16,9 @@ from snow_agent.core.task_store import TaskStore
 @pytest.mark.parametrize("agent", ["cursor", "grok", "grok-build"])
 def test_grok_aliases_share_order_and_preserve_ids(tmp_path, agent):
     assert task_defaults(tmp_path, agent) == ()
-    config = tmp_path / "task_config.yaml"
+    config = tmp_path / "config.yaml"
     config.write_text(
-        "grok-build:\n  - {Model: auto, Effort: high, Fast: true}\n  - {model: Future-v7}\n"
+        "task_config:\n  grok-build:\n    - {Model: auto, Effort: high, Fast: true}\n    - {model: Future-v7}\n"
     )
     assert task_defaults(tmp_path, agent) == (
         ModelSelection(model="auto", reasoning="high", fast=True),
@@ -39,7 +39,7 @@ def test_grok_aliases_share_order_and_preserve_ids(tmp_path, agent):
 def test_invalid_defaults_and_explicit_bypass(tmp_path, bad):
     store = TaskStore(tmp_path / "cfg")
     store.init()
-    (store.base_dir / "task_config.yaml").write_text(bad)
+    (store.base_dir / "config.yaml").write_text("task_config:\n  " + bad)
     kwargs = {
         "cwd": str(tmp_path),
         "agent": "codex",
@@ -58,8 +58,8 @@ def test_invalid_defaults_and_explicit_bypass(tmp_path, bad):
 def test_snapshot_survives_replay_and_config_changes(tmp_path):
     store = TaskStore(tmp_path / "cfg")
     store.init()
-    config = store.base_dir / "task_config.yaml"
-    config.write_text("opencode: [{model: A/x}, {provider: B, model: y, effort: high}]")
+    config = store.base_dir / "config.yaml"
+    config.write_text("task_config:\n  opencode: [{model: A/x}, {provider: B, model: y, effort: high}]")
     kwargs = {
         "cwd": str(tmp_path),
         "agent": "opencode",
@@ -68,7 +68,7 @@ def test_snapshot_survives_replay_and_config_changes(tmp_path):
         "store": store,
     }
     task = submit_task(**kwargs, idempotency_key="original")
-    config.write_text("opencode: [{model: C/z}]")
+    config.write_text("task_config:\n  opencode: [{model: C/z}]")
     replay = submit_task(**kwargs, idempotency_key="original")
     assert replay["task_id"] == task["task_id"]
     assert read_candidates(store.task_dir(task["task_id"])) == (

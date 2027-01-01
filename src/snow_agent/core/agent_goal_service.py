@@ -1,4 +1,4 @@
-"""Non-interactive ``agent run --goal`` service orchestration.
+"""Non-interactive ``snow -p --goal`` service orchestration.
 
 Delegates root-session assembly, worker turns, background delivery, checks,
 reviewer isolation and single-point persistence to :class:`AgentRuntime`,

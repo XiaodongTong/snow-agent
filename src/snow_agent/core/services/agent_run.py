@@ -1,4 +1,4 @@
-"""Foreground built-in agent services: ``agent run`` as one task or a goal loop."""
+"""Foreground built-in agent services: ``snow -p`` as one task or a goal loop."""
 
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ def agent_run_task(
         raise SnowError(
             "invalid_task_input",
             "The task text is empty.",
-            next_steps=("Pass a non-empty prompt to 'snow-agent agent run' or pipe it on stdin.",),
+            next_steps=("Pass a non-empty prompt to 'snow -p' or pipe it on stdin.",),
         )
     effective_cwd, ensured = resolve_startup_worktree(
         cwd=cwd,

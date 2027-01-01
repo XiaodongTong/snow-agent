@@ -1,6 +1,6 @@
 """Interrupting a running Bash command through the real CLI processes.
 
-Composes the real chain - ``python -m snow_agent agent chat`` / ``agent run``
+Composes the real chain - ``python -m snow_agent agent chat`` / ``snow -p``
 under a pseudo-terminal, the real loop, workspace tools and Bash runner -
 against a local scripted OpenAI-protocol endpoint whose first turn issues
 one Bash call that records its own pid and a child's pid into the workspace
@@ -151,14 +151,14 @@ def test_chat_ctrl_c_interrupts_running_command_and_exits_cleanly(
 
 @_pty
 def test_agent_run_ctrl_c_interrupts_running_command(tmp_path: Path) -> None:
-    """Ctrl+C during ``agent run`` exits the CLI within seconds and leaves
+    """Ctrl+C during ``snow -p`` exits the CLI within seconds and leaves
     neither the command nor its child alive."""
     endpoints = BashTurnEndpoints()
     config_dir = tmp_path / "config"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     cli = PtyCli(
-        ["agent", "run", "run the command"],
+        ["-p", "run the command"],
         env=_chat_env(config_dir, endpoints),
         cwd=workspace,
         foreground=True,  # the ctrl+c byte must become SIGINT, like a shell run
@@ -168,7 +168,7 @@ def test_agent_run_ctrl_c_interrupts_running_command(tmp_path: Path) -> None:
         assert cli.proc.poll() is None
         _press(cli, _CTRL_C)
         exit_code = cli.wait_exit(timeout=10)
-        assert exit_code is not None, "agent run ignored ctrl+c"
+        assert exit_code is not None, "snow -p ignored ctrl+c"
         _wait_pid_gone(self_pid)
         _wait_pid_gone(child_pid)
     finally:
@@ -190,7 +190,7 @@ def test_agent_run_goal_ctrl_c_interrupts_running_check(tmp_path: Path) -> None:
     workspace.mkdir()
     cli = PtyCli(
         [
-            "agent", "run",
+            "-p",
             "--goal", "wait for the pass file",
             "--check", _PID_COMMAND,
             "--no-review",
@@ -209,7 +209,7 @@ def test_agent_run_goal_ctrl_c_interrupts_running_check(tmp_path: Path) -> None:
         _press(cli, _CTRL_C)
         started = time.monotonic()
         exit_code = cli.wait_exit(timeout=10)
-        assert exit_code == 1, f"agent run --goal exited with {exit_code} after ctrl+c"
+        assert exit_code == 1, f"snow -p --goal exited with {exit_code} after ctrl+c"
         assert time.monotonic() - started < 10.0  # not the 120s check timeout
         _wait_pid_gone(self_pid)
         _wait_pid_gone(child_pid)
@@ -226,7 +226,7 @@ def test_agent_run_goal_ctrl_c_interrupts_running_check(tmp_path: Path) -> None:
     except ProcessLookupError:
         pass
     else:
-        pytest.fail("the agent run process group still has members after exit")
+        pytest.fail("the snow -p process group still has members after exit")
 
 
 @_pty
@@ -240,7 +240,7 @@ def test_agent_run_goal_ctrl_c_interrupts_worker_command(tmp_path: Path) -> None
     workspace.mkdir()
     cli = PtyCli(
         [
-            "agent", "run",
+            "-p",
             "--goal", "run the command",
             "--check", "true",
             "--no-review",
@@ -256,7 +256,7 @@ def test_agent_run_goal_ctrl_c_interrupts_worker_command(tmp_path: Path) -> None
         _press(cli, _CTRL_C)
         started = time.monotonic()
         exit_code = cli.wait_exit(timeout=10)
-        assert exit_code == 1, f"agent run --goal exited with {exit_code} after ctrl+c"
+        assert exit_code == 1, f"snow -p --goal exited with {exit_code} after ctrl+c"
         assert time.monotonic() - started < 10.0  # not the 120s Bash timeout
         _wait_pid_gone(self_pid)
         _wait_pid_gone(child_pid)

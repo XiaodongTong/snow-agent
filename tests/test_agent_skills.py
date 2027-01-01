@@ -3,7 +3,7 @@
 Covers the merged project > global > builtin catalog (materialized builtin
 skills under ``<config_dir>/builtin/skills/``, symlinked ``SKILL.md``,
 damaged-skill tolerance), on-demand loading through the file tools, the
-explicit ``/{skill-name}`` resolution with its TUI and ``agent run`` wiring,
+explicit ``/{skill-name}`` resolution with its TUI and ``snow -p`` wiring,
 retired tool names in subagent roles, and the removed Skill / SkillCreate /
 Snow tools. All offline: the model is a scripted adapter and the TUI session
 a scripted double.
@@ -396,8 +396,8 @@ def test_delegation_scope_is_visible_before_and_after_loading_skills(catalog_env
     primer = tools.primer()
     from snow_agent.core.agent_prompt import DEFAULT_SYSTEM_PROMPT
 
-    assert "task_config.yaml" not in DEFAULT_SYSTEM_PROMPT
-    assert "task_config.yaml" in primer and "default delegation models" in primer
+    assert "task_config" not in DEFAULT_SYSTEM_PROMPT
+    assert "config.yaml" in primer and "default delegation models" in primer
     assert "explicit requests to delegate work" in primer
     assert "delegate config" not in primer and "known_models" not in primer
     assert "when the user requests a delegation plan" in primer
@@ -748,7 +748,7 @@ def test_loop_delivers_a_promoted_skill_command_with_its_body(
     assert "Body of extra." in merged
 
 
-# ---- agent run -----------------------------------------------------------------------
+# ---- snow -p -----------------------------------------------------------------------
 
 
 class ScriptedTurnSession:

@@ -443,11 +443,15 @@ def test_decision_provider_is_private_and_invalid_answers_stay_silent(
             return await buddy_gate.admitted_exchange(buddy, main, (main,), turn)
 
         snow_config.mkdir(exist_ok=True)
-        decision_path().write_text(f"model: {main.id}\n")
+        decision_path().write_text(f"decision_model:\n  model: {main.id}\n")
         assert await admit() is None
         decision_path().write_text("bad: [")
         assert await admit() is None
         assert not calls
+        with pytest.raises(SnowError, match="config_invalid"):
+            save_decision_model(DecisionModel("opencode-go", "jev-1.14", DecisionKey("private-key")))
+        assert decision_path().read_text() == "bad: ["
+        decision_path().write_text("web_search: {providers: []}")
 
         save_decision_model(DecisionModel("opencode-go", "jev-1.14", DecisionKey("private-key")))
         evidence = await admit()

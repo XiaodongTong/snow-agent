@@ -43,24 +43,6 @@ def stdout_is_tty() -> bool:
         return False
 
 
-def render_command_line(cmd: dict[str, Any]) -> str:
-    cwd = cmd.get("cwd")
-    suffix = f"  cwd: {cwd}" if cwd else ""
-    return f"  {cmd['name']}  bin: {cmd['bin']}{suffix}"
-
-
-def render_check_report(report: dict[str, Any]) -> str:
-    lines = [f"command '{report['command']}' check result: {report['result']}"]
-    if report.get("resolved_path"):
-        lines.append(f"  resolved: {report['resolved_path']}")
-    error = report.get("error")
-    if error:
-        lines.append(f"  error[{error.get('code')}]: {error.get('message')}")
-    for step in report.get("next_steps") or []:
-        lines.append(f"  next: {step}")
-    return "\n".join(lines)
-
-
 def render_model_catalog(catalog: dict[str, Any]) -> str:
     """Layered text view of one agent's normalized model catalog."""
     lines = [f"Model catalog for {catalog['agent']} (source: {catalog['source']}"]

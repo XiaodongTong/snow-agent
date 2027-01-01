@@ -38,7 +38,7 @@ CONFIG_SHOW = _leaf(
     ),
     details=(
         "Renders the runtime identity, the relevant environment variables,"
-        " the file paths and the effective configuration: registered commands,"
+        " the file paths and the effective configuration: task defaults, decision model,"
         " agent models (key presence and provider header names only), search"
         " providers, job store counts and the task-daemon liveness. Strictly"
         " read-only and redacted: API keys, key files and custom header values"
@@ -50,7 +50,7 @@ CONFIG_SHOW = _leaf(
         _value(
             "--section",
             "SECTION",
-            "all | paths | env | commands | models | search | jobs | daemon.",
+            "all | paths | env | task_config | models | web_search | decision_model | jobs | daemon.",
             default="all",
         ),
         _value(
@@ -68,10 +68,10 @@ CONFIG_SHOW = _leaf(
         "stdout: one section per block with key-value rows (text mode);"
         " --json: {schema_version, ok, section, runtime:{version,"
         " dev_runtime, config_dir, config_dir_source}, env:{<VAR>:"
-        " {set, value}}, paths:{...}, effective:{commands:{status, count,"
-        " items}, models:{status, config_path, default_model, model_count,"
+        " {set, value}}, paths:{...}, effective:{task_config:{status, agents},"
+        " decision_model:{status, provider, model, key_source}, models:{status, config_path, default_model, model_count,"
         " providers:[{id, name, protocol, base_url, key_source,"
-        " key_configured, model_count, header_names}]}, search:{status,"
+        " key_configured, model_count, header_names}]}, web_search:{status,"
         " config_path, default_provider, providers, unrecognized},"
         " jobs:{status, db_path, total, enabled, running}, daemon:{running,"
         " pid}}}."

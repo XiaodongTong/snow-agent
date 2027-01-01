@@ -8,7 +8,7 @@ JOB_ADD = _leaf(
     path=("job", "add"),
     summary="Create an automation job: scheduled collect, deterministic filter, action.",
     usage=(
-        "snow-agent job add NAME (--spec FILE | --every DURATION | --cron EXPR)"
+        "snow-agent job add NAME --spec FILE [--every DURATION | --cron EXPR]"
         " [FILTER] [ACTION]"
     ),
     arguments=(
@@ -21,12 +21,12 @@ JOB_ADD = _leaf(
         "Registers one automation job in the local job store. The schedule"
         " is either an interval (--every, minimum 10s) or a standard 5-field"
         " cron expression (--cron, with an optional --tz IANA zone; 'local'"
-        " is the default). The collector runs a registered command"
-        " (--collect-command) or an exec argv from the spec file. The"
+        " is the default). The collector runs an exec argv from the spec file."
+        " Example collector: {kind: exec, argv: [git, status, --porcelain]}. The"
         " deterministic filter (default mode 'always': exit 0 matches)"
         " decides whether the follow-up action runs; a non-match ends the"
-        " run as 'filtered' with zero action cost. Four action kinds exist:"
-        " 'command' / 'exec' run locally (collector stdout becomes stdin"
+        " run as 'filtered' with zero action cost. Three action kinds exist:"
+        " 'exec' runs locally (collector stdout becomes stdin"
         " unless pass_collector_stdin is false; SNOW_JOB_NAME, SNOW_JOB_RUN_ID"
         " and SNOW_JOB_TRIGGER expose run metadata), 'agent' runs one"
         " built-in agent turn in the workspace, and 'delegate' submits a"
@@ -38,18 +38,13 @@ JOB_ADD = _leaf(
         " parameters cover the common cases."
     ),
     options=(
-        _value("--spec", "FILE", "JSON or YAML spec file with schedule/collector/filter/action."),
+        _value("--spec", "FILE", "JSON or YAML spec file with schedule/collector/filter/action.", required=True),
         _value("--every", "DURATION", "Interval schedule, e.g. 30s, 5m, 2h, 1d (minimum 10s)."),
         _value("--cron", "EXPR", "Standard 5-field cron expression, e.g. '*/15 9-18 * * 1-5'."),
         _value(
             "--tz",
             "TIMEZONE",
             "Timezone for cron schedules: 'local' (default) or an IANA name.",
-        ),
-        _value(
-            "--collect-command",
-            "NAME",
-            "Collector: a registered command name ('command add' to register).",
         ),
         _value(
             "--filter-mode",
@@ -62,8 +57,7 @@ JOB_ADD = _leaf(
             "Substring (contains), regex, or JSON path (json_path).",
         ),
         _value("--filter-value", "VALUE", "Comparison target for json_path ops like eq/gt/exists."),
-        _value("--action-kind", "KIND", "command | exec | agent | delegate."),
-        _value("--action-command", "NAME", "Registered command name for action-kind command."),
+        _value("--action-kind", "KIND", "agent | delegate. Specify exec actions with argv in the spec."),
         _value(
             "--action-task",
             "TEXT",
@@ -79,13 +73,7 @@ JOB_ADD = _leaf(
         _flag("--disabled", "Create the job disabled (no next run scheduled)."),
     ),
     examples=(
-        "snow-agent job add nightly-check --cron '0 9 * * 1-5' --tz Asia/Shanghai"
-        " --collect-command repo-status --action-kind command"
-        " --action-command repo-status",
-        "snow-agent job add inbox-alert --every 5m --collect-command unread"
-        " --filter-mode stdout_nonempty --action-kind delegate --action-agent codex"
-        " --action-cwd ~/work/mail",
-        "snow-agent job add cleanup --spec job.yaml",
+        "snow-agent job add nightly-check --spec job.yaml",
     ),
     output=(
         "stdout: the job summary with its first next_run_at (text mode);"
@@ -98,7 +86,6 @@ JOB_ADD = _leaf(
         ("job_already_exists", "A job with this name already exists."),
         ("invalid_schedule", "The schedule expression is invalid."),
         ("invalid_job_spec", "The collector, filter or action spec is invalid."),
-        ("command_not_found", "A referenced command alias is not registered."),
         ("unknown_agent", "The delegate action's agent is not available."),
     ),
     side_effects=(
@@ -267,7 +254,7 @@ JOB = CommandDecl(
     details=(
         "Jobs are local automation resources: a schedule (interval or cron)"
         " triggers a collector, a deterministic filter gates the outcome,"
-        " and one action of command / exec / agent / delegate runs on a"
+        " and one action of exec / agent / delegate runs on a"
         " match. Scheduling happens inside the existing task daemon — one"
         " process, no second background daemon; missed fires never pile up."
     ),
@@ -282,9 +269,7 @@ JOB = CommandDecl(
         JOB_REMOVE,
     ),
     examples=(
-        "snow-agent job add inbox-alert --every 5m --collect-command unread"
-        " --filter-mode stdout_nonempty --action-kind delegate"
-        " --action-agent codex --action-cwd ~/work/mail",
+        "snow-agent job add inbox-alert --spec job.yaml",
     ),
     next_steps=(
         "snow-agent job add --help",

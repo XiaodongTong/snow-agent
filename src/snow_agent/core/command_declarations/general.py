@@ -27,38 +27,12 @@ HELP = _leaf(
     examples=(
         "snow-agent help",
         "snow-agent help delegate submit",
-        "snow-agent help command add --format json",
+        "snow-agent help job add --format json",
     ),
     output="stdout: help text, or one JSON capability object with --format json;"
     " stderr: diagnostics.",
     errors=(("unknown_command", "The requested command path does not exist."),),
     side_effects="None; help is offline and never starts a daemon or accesses the network.",
-)
-
-INIT = _leaf(
-    path=("init",),
-    summary="Initialize the snow-agent user-level configuration.",
-    usage="snow-agent init",
-    details=(
-        "Creates the user-level configuration file with its schema version. An existing "
-        "configuration is never overwritten."
-    ),
-    examples=("snow-agent init",),
-    output=(
-        "stdout: created path and state;"
-        " --json: {schema_version, ok, config_dir, config_file, created}."
-    ),
-    errors=(
-        (
-            "config_version_too_new",
-            "The existing configuration was written by a newer schema; it is not touched.",
-        ),
-    ),
-    side_effects=(
-        "Creates ~/.snow-agent/config.json (override the directory with"
-        " SNOW_AGENT_CONFIG_DIR), owner-only."
-    ),
-    next_steps=("snow-agent daemon start",),
 )
 
 SKILL = _leaf(

@@ -32,12 +32,10 @@ def _cmd_job_add(parsed: ParsedInvocation) -> int:
         every=parsed.options.get("--every"),
         cron=parsed.options.get("--cron"),
         tz=parsed.options.get("--tz"),
-        collect_command=parsed.options.get("--collect-command"),
         filter_mode=parsed.options.get("--filter-mode"),
         filter_pattern=parsed.options.get("--filter-pattern"),
         filter_value=parsed.options.get("--filter-value"),
         action_kind=parsed.options.get("--action-kind"),
-        action_command=parsed.options.get("--action-command"),
         action_task=parsed.options.get("--action-task"),
         action_cwd=parsed.options.get("--action-cwd"),
         action_agent=parsed.options.get("--action-agent"),
@@ -58,7 +56,7 @@ def _cmd_job_list(parsed: ParsedInvocation) -> int:
     if not parsed.options.get("--json"):
         if not jobs:
             print("no jobs configured")
-            print("  next: snow-agent job add NAME --every 5m --collect-command NAME ...")
+            print("  next: snow-agent job add NAME --spec job.yaml")
             return 0
         for job in jobs:
             print(_job_line(job))

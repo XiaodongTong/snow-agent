@@ -70,22 +70,22 @@ def test_root_help_and_layered_help(capsys) -> None:
     code, out, _ = cli(capsys, "--help")
     assert code == 0
     assert "SUBCOMMANDS" in out
-    code, out, _ = cli(capsys, "command", "--help")
+    code, out, _ = cli(capsys, "job", "--help")
     assert code == 0
-    assert "add" in out and "remove" in out and "check" in out and "run" in out
-    code, out, _ = cli(capsys, "command", "add", "--help")
+    assert "add" in out and "remove" in out and "history" in out and "run-now" in out
+    code, out, _ = cli(capsys, "job", "add", "--help")
     assert code == 0
-    assert "--bin" in out
+    assert "--spec" in out
     assert "EXAMPLES" in out and "OUTPUT" in out and "ERRORS" in out
 
 
 def test_help_command_is_offline_json(capsys) -> None:
-    code, payload = json_out(capsys, "help", "command", "add", "--format", "json")
+    code, payload = json_out(capsys, "help", "job", "add", "--format", "json")
     assert code == 0
     assert payload["kind"] == "capability"
-    assert payload["path"] == ["command", "add"]
-    assert payload["usage"] == "snow-agent command add NAME --bin EXECUTABLE [--cwd PATH]"
-    assert any(opt["flag"] == "--bin" and opt["required"] for opt in payload["options"])
+    assert payload["path"] == ["job", "add"]
+    assert payload["usage"].startswith("snow-agent job add NAME --spec FILE")
+    assert any(opt["flag"] == "--spec" and opt["required"] for opt in payload["options"])
     assert payload["examples"]
 
 
@@ -116,7 +116,7 @@ def test_unknown_command_returns_structured_error(capsys) -> None:
 
 
 def test_unknown_format_value_is_structured_error(capsys) -> None:
-    code, payload = json_out(capsys, "help", "command", "--format", "xml", "--json")
+    code, payload = json_out(capsys, "help", "job", "--format", "xml", "--json")
     assert code == 1
     assert payload["ok"] is False
     assert payload["error"]["code"] == "invalid_option_value"
@@ -124,16 +124,16 @@ def test_unknown_format_value_is_structured_error(capsys) -> None:
 
 
 def test_help_short_alias_is_accepted(capsys) -> None:
-    code, out, _ = cli(capsys, "command", "add", "-h")
+    code, out, _ = cli(capsys, "job", "add", "-h")
     assert code == 0
-    assert "--bin" in out
+    assert "--spec" in out
 
 
 def test_help_alias_is_declared_in_capability_object() -> None:
-    payload = capability_json(("exec",))
+    payload = capability_json(("-p",))
     help_opt = next(opt for opt in payload["options"] if opt["flag"] == "--help")
     assert help_opt["alias"] == "-h"
-    text = render_text(("exec",))
+    text = render_text(("-p",))
     assert "--help, -h" in text
 
 
@@ -147,55 +147,6 @@ def test_delegate_submit_help_documents_both_workflows(capsys) -> None:
     assert "no git commit" in out
     assert "must use coding" in out
     assert "test report or research" in out
-
-
-def test_exec_help_documents_encoding_and_truncation_fields() -> None:
-    text = render_text(("exec",))
-    assert "stdout_encoding" in text
-    assert "stderr_encoding" in text
-    assert "stdout_truncated" in text
-    assert "stderr_truncated" in text
-    text = render_text(("command", "run"))
-    assert "stdout_truncated" in text and "stderr_truncated" in text
-
-
-@pytest.mark.parametrize(
-    "path",
-    [("exec",), ("command", "run")],
-)
-def test_json_field_enumeration_covers_result_contract(path) -> None:
-    text = render_text(path)
-    for field in (
-        "schema_version",
-        "status",
-        "execution",
-        "exit_code",
-        "transport_exit_code",
-        "stdout",
-        "stderr",
-        "output_complete",
-        "duration_ms",
-        "error",
-    ):
-        assert field in text, (path, field)
-
-
-@pytest.mark.parametrize(
-    "path",
-    [("exec",), ("command", "run"), ("command", "check")],
-)
-def test_cwd_not_found_is_declared_where_it_can_occur(path) -> None:
-    """Local --cwd failures surface as cwd_not_found; help must list it."""
-    text = render_text(path)
-    assert "cwd_not_found" in text, path
-    payload = capability_json(path)
-    assert "cwd_not_found" in {entry["code"] for entry in payload["errors"]}, path
-
-
-def test_cwd_not_found_is_not_declared_where_it_cannot_occur() -> None:
-    """command list reads no working directories, so it must not claim the code."""
-    payload = capability_json(("command", "list"))
-    assert "cwd_not_found" not in {entry["code"] for entry in payload["errors"]}
 
 
 def test_root_unknown_option_help_hint_has_no_doubled_program_name(capsys) -> None:
@@ -227,163 +178,29 @@ def test_version_is_declared_in_root_capability_and_help() -> None:
     assert "--version" in render_text(())
 
 
-# ---- exit code semantics ----------------------------------------------------
-
-
-def _echo_argv(*args):
-    script = r"import sys; sys.stdout.buffer.write(('\n'.join(sys.argv[1:])+'\n').encode())"
-    return [sys.executable, "-c", script, *args]
-
-
-def test_local_exec_json_contract(capsys, config: Path) -> None:
-    code, payload = json_out(capsys, "exec", "--json", "--", *_echo_argv("hi"))
-    assert code == 0
-    assert payload["schema_version"] == 1
-    assert payload["status"] == "completed"
-    assert payload["execution"] == "finished"
-    assert payload["exit_code"] == 0
-    assert payload["transport_exit_code"] is None
-    assert payload["stdout"] == "hi\n"
-    assert payload["stderr"] == ""
-    assert payload["output_complete"] is True
-    assert isinstance(payload["duration_ms"], int)
-    assert payload["error"] is None
-
-
-def test_business_exit_code_is_preserved(capsys, config: Path) -> None:
-    code, payload = json_out(capsys, "exec", "--json", "--", sys.executable, "-c", "raise SystemExit(5)")
-    assert code == 5
-    assert (payload["status"], payload["execution"], payload["exit_code"]) == (
-        "failed",
-        "finished",
-        5,
-    )
-
-
-def test_snow_failure_exits_one(capsys, config: Path) -> None:
-    code, payload = json_out(capsys, "exec", "--json", "--", "no-such-binary-snow")
-    assert code == 1
-    assert payload["error"]["code"] == "executable_not_found"
-
-
-def test_timeout_exits_two(capsys, config: Path) -> None:
-    code, payload = json_out(
-        capsys, "exec", "--json", "--timeout", "0.4", "--", sys.executable, "-c", "import time; time.sleep(5)"
-    )
-    assert code == 2
-    assert payload["error"]["code"] == "timeout"
-
-
-def test_missing_target_argv_is_usage_error(capsys, config: Path) -> None:
-    code, payload = json_out(capsys, "exec", "--json")
-    assert code == 1
-    assert payload["error"]["code"] == "invalid_arguments"
-
-
-# ---- '--' boundary ----------------------------------------------------------
-
-
-def test_arguments_after_separator_pass_verbatim(capsys, config: Path) -> None:
-    code, payload = json_out(
-        capsys,
-        "exec",
-        "--json",
-        "--",
-        *_echo_argv("-n", "-e", "a;b"),
-    )
-    assert code == 0
-    assert payload["stdout"] == "-n\n-e\na;b\n"
-
-
-def test_text_mode_passes_target_output_through(capsys, config: Path) -> None:
-    code, out, err = cli(capsys, "exec", "--", *_echo_argv("hello"))
-    assert code == 0
-    assert out == "hello\n"
-    assert err == ""
-
-
-# ---- init and command lifecycle ---------------------------------------------
-
-
-def test_init_and_command_lifecycle(capsys, config: Path) -> None:
-    code, payload = json_out(capsys, "init", "--json")
-    assert code == 0 and payload["created"] is True
-    code, payload = json_out(capsys, "init", "--json")
-    assert code == 0 and payload["created"] is False
-
-    code, payload = json_out(
-        capsys, "command", "add", "sh", "--bin", sys.executable, "--json"
-    )
-    assert code == 0
-    assert payload["command"] == {"name": "sh", "bin": sys.executable, "cwd": None}
-
-    code, payload = json_out(capsys, "command", "show", "sh", "--json")
-    assert code == 0
-    assert payload["command"] == {"name": "sh", "bin": sys.executable, "cwd": None}
-
-    code, payload = json_out(capsys, "command", "list", "--json")
-    assert code == 0 and [c["name"] for c in payload["commands"]] == ["sh"]
-
-    code, payload = json_out(capsys, "command", "remove", "sh", "--json")
-    assert code == 0 and payload["removed"] == "sh"
-
-    code, payload = json_out(capsys, "command", "remove", "sh", "--json")
-    assert code == 1 and payload["error"]["code"] == "command_not_found"
-
-
-def test_command_run_executes_registered_bin(capsys, config: Path) -> None:
-    cli(capsys, "command", "add", "sh", "--bin", sys.executable, "--json")
-    # Arguments after '--' go to the registered bin, including option-like ones.
-    code, payload = json_out(
-        capsys, "command", "run", "sh", "--json", "--", "-c", "print('from-run', end='')"
-    )
-    assert code == 0
-    assert payload["stdout"] == "from-run"
-
-
-def test_command_run_unknown_command(capsys, config: Path) -> None:
-    code, payload = json_out(capsys, "command", "run", "ghost", "--json")
-    assert code == 1
-    assert payload["error"]["code"] == "command_not_found"
-
-
-def test_errors_go_to_stderr_in_text_mode(capsys, config: Path) -> None:
-    code, out, err = cli(capsys, "command", "show", "ghost")
-    assert code == 1
-    assert out == ""
-    assert "error[command_not_found]" in err
-    assert "next:" in err
-
-
-def test_invalid_duration_is_structured_error(capsys, config: Path) -> None:
-    code, payload = json_out(capsys, "exec", "--json", "--timeout", "abc", "--", "true")
-    assert code == 1
-    assert payload["error"]["code"] == "invalid_duration"
-
-
 # ---- delegate models / model selection -------------------------------------
 
 
 def test_delegate_config_offline_discovery(capsys, config: Path, monkeypatch) -> None:
     monkeypatch.setenv("PATH", "")
     code, help_text, _ = cli(capsys, "delegate", "--help")
-    assert code == 0 and "task_config.yaml" in help_text and "config " in help_text
+    assert code == 0 and "config.yaml" in help_text and "config " in help_text
     code, payload = json_out(capsys, "delegate", "config", "--agent", "zcode", "--json")
     assert code == 0 and not config.exists()
     info = payload["task_config"]
-    assert info["path"] == str(config / "task_config.yaml")
+    assert info["path"] == str(config / "config.yaml")
     assert info["exists"] is False and info["entries"] == []
-    assert info["key"] == "zcode" and info["example_yaml"].startswith("zcode:")
+    assert info["key"] == "zcode" and info["example_yaml"].startswith("task_config:\n  zcode:")
     assert info["required_fields"] == ["model"] and info["optional_fields"] == ["effort"]
     assert info["models_command"] == "snow-agent delegate models --agent zcode --json"
 
 
 def test_delegate_config_preserves_alias_and_checks_order(capsys, config: Path) -> None:
     config.mkdir()
-    path = config / "task_config.yaml"
+    path = config / "config.yaml"
     contents = (
-        "# existing preferences\ncursor:\n  - {model: future, effort: high, fast: true}\n"
-        "  - {model: backup}\nzcode: [{model: private-value, fast: true}]\n"
+        "task_config:\n  cursor:\n    - {model: future, effort: high, fast: true}\n"
+        "    - {model: backup}\n  zcode: [{model: private-value, fast: true}]\n"
     )
     path.write_text(contents)
     code, payload = json_out(capsys, "delegate", "config", "--agent", "grok", "--json")

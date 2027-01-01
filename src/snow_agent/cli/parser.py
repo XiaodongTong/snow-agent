@@ -39,10 +39,10 @@ def parse_invocation(argv: list[str]) -> ParsedInvocation:
     index = 0
     while index < len(argv):
         token = argv[index]
-        if token == "--" or token.startswith("-"):
-            break
         child = decl.child(token)
         if child is None:
+            if token.startswith("-"):
+                break
             if not path and token in PLANNED_COMMANDS:
                 raise SnowError(
                     "not_available",
@@ -83,6 +83,9 @@ def _parse_tail(parsed: ParsedInvocation, tokens: list[str]) -> None:
             continue
         if token == "--":
             after_separator = True
+            continue
+        if parsed.path == ("help",) and ROOT.child(token) is not None:
+            positionals.append(token)
             continue
         if token in _HELP_FLAGS:
             parsed.wants_help = True

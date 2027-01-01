@@ -441,8 +441,7 @@ def test_agent_run_json_names_an_untrusted_certificate(tmp_path, snow_config, ca
         )
         code = run_cli(
             [
-                "agent",
-                "run",
+                "-p",
                 "--config",
                 str(config),
                 "--cwd",
@@ -527,7 +526,7 @@ def test_agent_run_json_exhausts_empty_continuations(
             f"    protocol: {protocol}\n    base_url: {url}\n    api_key_file: key.txt\n"
         )
         code = run_cli([
-            "agent", "run", "--config", str(config), "--cwd", str(workspace), _USER, "--json",
+            "-p", "--config", str(config), "--cwd", str(workspace), _USER, "--json",
         ])
     output = capsys.readouterr()
     payload = json.loads(output.out)
@@ -590,7 +589,7 @@ def test_agent_run_handles_proxied_429_with_a_bounded_retry_budget(
             f"    protocol: anthropic\n    base_url: {url}\n    api_key_file: key.txt\n"
         )
         code = run_cli([
-            "agent", "run", "--config", str(config), "--cwd", str(tmp_path), _USER, "--json",
+            "-p", "--config", str(config), "--cwd", str(tmp_path), _USER, "--json",
         ])
     output = capsys.readouterr()
     payload = json.loads(output.out)
@@ -642,8 +641,7 @@ def test_agent_run_json_stream_interruption(
         )
         code = run_cli(
             [
-                "agent",
-                "run",
+                "-p",
                 "--config",
                 str(config),
                 "--cwd",

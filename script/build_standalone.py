@@ -145,7 +145,8 @@ def smoke_test(binary: Path, expected_version: str) -> None:
             ("doctor", "--json"),
             ("delegate", "targets", "--json"),
             ("agent", "providers", "--json"),
-            ("init", "--json"),
+            ("-p", "--help", "--json"),
+            ("config", "show", "--json"),
         ):
             out = run_snow(*cmd).stdout
             parsed = json.loads(out)

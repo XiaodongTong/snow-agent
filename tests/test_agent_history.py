@@ -487,7 +487,7 @@ def test_private_shell_arguments(command):
 
 
 @pytest.mark.parametrize(
-    "path", [".env", "a/b.pem", "search.yaml", "decision_model.yaml", "x.key", "config.json"]
+    "path", [".env", "a/b.pem", "search.yaml", "decision_model.yaml", "x.key", "config.yaml"]
 )
 def test_private_paths_and_shell_notifications(path):
     call = ToolCall("same", "Bash", {"cmd": f"cat '{path}'"})

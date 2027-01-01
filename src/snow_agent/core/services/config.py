@@ -4,12 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..config import ConfigStore
-
-
-def init_config(store: ConfigStore | None = None) -> dict[str, Any]:
-    return (store or ConfigStore()).init()
-
 
 def config_paths() -> dict[str, Any]:
     """Read-only view over the core configuration and runtime paths."""

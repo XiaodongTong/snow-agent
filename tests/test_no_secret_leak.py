@@ -16,15 +16,14 @@ import io
 import json
 import logging
 import sys
-import types
 from pathlib import Path
 
 import pytest
 
 from _platform_checks import assert_private
-from snow_agent.cli import app as cli_app
 from snow_agent.cli.app import run_cli
-from snow_agent.core.config import ConfigStore
+from snow_agent.core.execution import execute
+from snow_agent.core.models import ExecutionRequest
 
 ARGV_MARKER = "SECRET-MARKER-ARGV"
 STDIN_MARKER = "SECRET-MARKER-STDIN"
@@ -76,17 +75,6 @@ def log_capture():
     logger.setLevel(previous_level)
 
 
-@pytest.fixture
-def piped_stdin(monkeypatch: pytest.MonkeyPatch):
-    """Replace the terminal stdin with a pipe carrying the stdin marker."""
-    fake_stdin = types.SimpleNamespace(
-        buffer=io.BytesIO(f"{STDIN_MARKER}\n".encode()),
-        isatty=lambda: False,
-    )
-    monkeypatch.setattr(cli_app.sys, "stdin", fake_stdin, raising=False)
-    return fake_stdin
-
-
 def cli_json(capsys, *args: str) -> tuple[int, dict]:
     code = run_cli(list(args))
     captured = capsys.readouterr()
@@ -96,24 +84,14 @@ def cli_json(capsys, *args: str) -> tuple[int, dict]:
 def test_markers_stay_inside_the_output_fields(
     snow_config: Path,
     log_capture,
-    piped_stdin,
-    capfd,
 ) -> None:
-    code = run_cli(
-        [
-            "exec",
-            "--json",
-            "--",
-            sys.executable,
-            "-c",
-            "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()); "
-            f"sys.stdout.write({STDOUT_MARKER!r}); sys.stderr.write({STDERR_MARKER!r})",
-            ARGV_MARKER,
-        ]
+    argv = (
+        sys.executable, "-c",
+        "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()); "
+        f"sys.stdout.write({STDOUT_MARKER!r}); sys.stderr.write({STDERR_MARKER!r})",
+        ARGV_MARKER,
     )
-    captured = capfd.readouterr()
-    assert code == 0
-    payload = json.loads(captured.out)
+    payload = execute(ExecutionRequest(argv=argv, stdin=STDIN_MARKER.encode())).to_dict()
 
     # The business streams are the sanctioned places for the content.
     assert STDIN_MARKER in payload["stdout"]
@@ -139,12 +117,8 @@ def test_markers_stay_inside_the_output_fields(
 def test_failure_logs_carry_only_codes_not_command_content(
     snow_config: Path,
     log_capture,
-    capfd,
 ) -> None:
-    code = run_cli(["exec", "--json", "--", f"no-such-{ARGV_MARKER}-binary"])
-    captured = capfd.readouterr()
-    assert code == 1
-    payload = json.loads(captured.out)
+    payload = execute(ExecutionRequest(argv=(f"no-such-{ARGV_MARKER}-binary",))).to_dict()
     assert payload["status"] == "failed"
     assert ARGV_MARKER not in json.dumps(payload)
     assert ARGV_MARKER not in log_capture.text()
@@ -153,40 +127,11 @@ def test_failure_logs_carry_only_codes_not_command_content(
     assert ARGV_MARKER not in payload["error"]["message"]
 
 
-def test_config_file_holds_only_declared_fields(
-    snow_config: Path,
-    capfd,
-) -> None:
-    run_cli(["init", "--json"])
-    run_cli(["command", "add", "meishi", "--json", "--bin", "meishi"])
-    capfd.readouterr()
-
-    raw = (snow_config / "config.json").read_text()
-    document = json.loads(raw)
-    assert set(document) == {"schema_version", "commands"}
-    for command in document["commands"]:
-        assert set(command) == {"name", "bin", "cwd"}
-
-    lowered = raw.lower()
-    for forbidden in (
-        "password",
-        "secret",
-        "private key",
-        "begin openssh",
-        "begin rsa",
-        ARGV_MARKER.lower(),
-        STDIN_MARKER.lower(),
-    ):
-        assert forbidden not in lowered
-
-
 def test_log_lines_carry_only_whitelisted_fields(
     snow_config: Path,
     log_capture,
-    capfd,
 ) -> None:
-    run_cli(["exec", "--json", "--", "echo", STDOUT_MARKER])
-    capfd.readouterr()
+    execute(ExecutionRequest(argv=(sys.executable, "-c", "pass", STDOUT_MARKER)))
     log_lines = log_capture.lines()
     assert log_lines
     for line in log_lines:
@@ -253,7 +198,7 @@ models:
 
     code, first = cli_json(
         capfd,
-        "agent", "run",
+        "-p",
         "--config", str(config_dir / "models.yaml"),
         "--cwd", str(workspace),
         user_marker,
@@ -266,7 +211,7 @@ models:
 
     code, _resumed = cli_json(
         capfd,
-        "agent", "run",
+        "-p",
         "--config", str(config_dir / "models.yaml"),
         "--session", sid,
         user_marker + " round two",
@@ -310,7 +255,7 @@ def test_ops_commands_never_leak_credentials(
     """config / doctor / job surfaces stay credential-free end to end."""
     import yaml
 
-    ConfigStore().add_command("meishi", "meishi", None)
+    snow_config.mkdir(exist_ok=True)
     key_file = snow_config / "model-key.env"
     key_file.write_text(f"{TOKEN_MARKER}\n", encoding="utf-8")
     (snow_config / "models.yaml").write_text(
@@ -331,12 +276,12 @@ def test_ops_commands_never_leak_credentials(
         ),
         encoding="utf-8",
     )
-    (snow_config / "search.yaml").write_text(
+    (snow_config / "config.yaml").write_text(
         yaml.safe_dump(
-            {
+            {"web_search": {
                 "default_provider": "tavily",
                 "providers": [{"id": "tavily", "api_key": TOKEN_MARKER}],
-            }
+            }}
         ),
         encoding="utf-8",
     )
@@ -366,7 +311,7 @@ def test_ops_commands_never_leak_credentials(
         ["config", "show", "--json"],
         ["config", "show"],
         ["config", "show", "--section", "models", "--json"],
-        ["config", "show", "--section", "search", "--json"],
+        ["config", "show", "--section", "web_search", "--json"],
         ["doctor", "--json"],
         ["doctor"],
         ["doctor", "--only", "models,search", "--json"],
@@ -381,7 +326,3 @@ def test_ops_commands_never_leak_credentials(
         assert TOKEN_MARKER not in captured.out, args
         assert TOKEN_MARKER not in captured.err, args
         assert TOKEN_MARKER not in log_capture.text(), args
-
-    # The config.json two-key contract is untouched by the ops commands.
-    document = json.loads((snow_config / "config.json").read_text())
-    assert set(document) == {"schema_version", "commands"}

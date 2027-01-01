@@ -2,12 +2,11 @@
 
 Dispatch rules: ``--help`` (at any level) and command groups render help;
 everything else maps to a handler of the command's family, which calls the
-core services and renders the result. Exit codes: confirmed business exit
-keeps the target's code, Snow-side failures exit 1, unknown outcomes exit 2.
+core services and renders the result.
 In ``--json`` mode stdout carries exactly one result object.
 
 One module owns one command family, handlers and ``HANDLERS`` table alike
-(``general``, ``command``, ``exec``, ``delegate``, ``task``, ``daemon``,
+(``general``, ``delegate``, ``task``, ``daemon``,
 ``agent`` and its ``agent_*`` siblings, ``job``, ``ops``). This module only
 merges those tables and dispatches: a new subcommand is added inside its
 family module and never here.
@@ -27,7 +26,6 @@ from . import (
     agent_sessions,
     agent_worktrees,
     browser,
-    command,
     daemon,
     delegate,
     general,
@@ -35,7 +33,6 @@ from . import (
     ops,
     task,
 )
-from . import exec as execute
 from .general import render_help_for, render_version
 from .parser import ParsedInvocation, parse_invocation
 from .render import emit_json, error_envelope, render_error
@@ -43,8 +40,6 @@ from .render import emit_json, error_envelope, render_error
 #: The command family modules, in CLI order; each exports a ``HANDLERS`` table.
 _FAMILIES = (
     general,
-    command,
-    execute,
     delegate,
     task,
     daemon,

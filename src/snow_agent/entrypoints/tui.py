@@ -80,7 +80,7 @@ def launch(
                 "agent_chat_not_interactive",
                 "The interactive assistant needs an interactive terminal.",
                 next_steps=(
-                    "Run 'snow-agent agent run PROMPT [--json]' for"
+                    "Run 'snow -p PROMPT [--json]' for"
                     " non-interactive one-shot tasks.",
                 ),
             )

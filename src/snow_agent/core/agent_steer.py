@@ -1,4 +1,4 @@
-"""Local one-line Steer protocol for a foreground agent run."""
+"""Local one-line Steer protocol for a foreground snow -p."""
 
 from __future__ import annotations
 

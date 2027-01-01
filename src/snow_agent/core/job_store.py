@@ -1,8 +1,6 @@
 """SQLite store for automation jobs and their run history.
 
-Jobs live in a dedicated ``jobs.sqlite3`` beside the other stores —
-deliberately not inside ``config.json`` (whose strict three-key shape is a
-tested contract) nor ``tasks.sqlite3`` (the delegation queue's write lock).
+Jobs live in a dedicated ``jobs.sqlite3`` beside the other stores.
 WAL mode and a busy timeout keep concurrent daemon ticks and CLI writes
 safe. Every public method is transactional; run history is pruned per job
 to a bounded window.

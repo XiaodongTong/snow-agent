@@ -1325,7 +1325,7 @@ def test_sessions_pty_resume_across_processes(tmp_path: Path) -> None:
 @pytest.mark.e2e
 @pytest.mark.skipif(os.name != "posix", reason="the PTY harness is POSIX-only")
 def test_sessions_pty_in_use_refusal_and_recovery(tmp_path: Path) -> None:
-    """An open chat holds the session: `agent run --session` fails, then recovers."""
+    """An open chat holds the session: `snow -p --session` fails, then recovers."""
     from test_agent_first_run_e2e import (
         _ENTER,
         LocalEndpoints,
@@ -1345,7 +1345,7 @@ def test_sessions_pty_in_use_refusal_and_recovery(tmp_path: Path) -> None:
     # Seed one stored session via a one-shot run.
     seed = subprocess.run(
         [
-            sys.executable, "-m", "snow_agent", "agent", "run",
+            sys.executable, "-m", "snow_agent", "-p",
             "seed turn", "--json",
         ],
         capture_output=True, text=True, env={**os.environ, **env}, cwd=workspace,
@@ -1359,7 +1359,7 @@ def test_sessions_pty_in_use_refusal_and_recovery(tmp_path: Path) -> None:
         holder.wait_for("/workspace")
         blocked = subprocess.run(
             [
-                sys.executable, "-m", "snow_agent", "agent", "run",
+                sys.executable, "-m", "snow_agent", "-p",
                 "--session", sid, "blocked attempt", "--json",
             ],
             capture_output=True, text=True, env={**os.environ, **env}, cwd=workspace,
@@ -1380,7 +1380,7 @@ def test_sessions_pty_in_use_refusal_and_recovery(tmp_path: Path) -> None:
 
     retry = subprocess.run(
         [
-            sys.executable, "-m", "snow_agent", "agent", "run",
+            sys.executable, "-m", "snow_agent", "-p",
             "--session", sid, "after release", "--json",
         ],
         capture_output=True, text=True, env={**os.environ, **env}, cwd=workspace,

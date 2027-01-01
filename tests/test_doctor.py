@@ -168,15 +168,15 @@ def test_doctor_search_unknown_id_warns(snow_config: Path) -> None:
     snow_config.mkdir(parents=True, exist_ok=True)
     key = snow_config / "tavily.key"
     key.write_text("search-key\n", encoding="utf-8")
-    (snow_config / "search.yaml").write_text(
+    (snow_config / "config.yaml").write_text(
         yaml.safe_dump(
-            {
+            {"web_search": {
                 "default_provider": "tavily",
                 "providers": [
                     {"id": "tavily", "api_key_file": str(key)},
                     {"id": "ghost-provider", "api_key_file": str(key)},
                 ],
-            }
+            }}
         ),
         encoding="utf-8",
     )

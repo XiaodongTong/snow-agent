@@ -6,7 +6,7 @@ independent read-only reviewer decide whether to continue, and their
 structured findings become the next round's feedback. This module owns the
 pure domain layer - frozen snapshots and events, spec/budget validation,
 stall fingerprints, reviewer verdict parsing and the round prompts - with no
-I/O, no asyncio and no Textual, so the interactive chat and ``agent run
+I/O, no asyncio and no Textual, so the interactive chat and ``snow -p
 --goal`` drive the exact same state machine. Orchestration (processes,
 sessions) lives in :mod:`~snow_agent.core.agent_goal_verify`; logging here
 records metadata and enumerations only, never the objective, steering,
@@ -940,7 +940,7 @@ def round_to_public_dict(record: GoalRoundRecord) -> dict[str, Any]:
 
 
 def goal_to_public_dict(snapshot: GoalSnapshot) -> dict[str, Any]:
-    """The ``goal`` object of ``agent run --goal --json`` and error details."""
+    """The ``goal`` object of ``snow -p --goal --json`` and error details."""
     last = snapshot.rounds[-1] if snapshot.rounds else None
     return {
         "goal_id": snapshot.goal_id,

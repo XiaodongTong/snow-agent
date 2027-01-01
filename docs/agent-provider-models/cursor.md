@@ -22,6 +22,6 @@ Snow 从 `Default model:` 或 `(default)` 读取 `default`。日期版 Cursor �
 
 ## 启动与续接
 
-显式传入任意选模参数时，整次任务使用调用方的选择。否则按执行端 `task_config.yaml` 中该目标的候选顺序尝试。未配置或列表为空时，沿用目标自身的选择。Grok Build 直接接收 `--model`，思考强度通过 `--reasoning-effort` 传递。日期版 Cursor 使用模型 ID 后缀表示强度。Fast 使用 `-fast` 后缀。没有选模时启动和续接都省略模型参数。
+显式传入任意选模参数时，整次任务使用调用方的选择。否则按执行端 `config.yaml` 的 `task_config` 段中该目标的候选顺序尝试。未配置或列表为空时，沿用目标自身的选择。Grok Build 直接接收 `--model`，思考强度通过 `--reasoning-effort` 传递。日期版 Cursor 使用模型 ID 后缀表示强度。Fast 使用 `-fast` 后缀。没有选模时启动和续接都省略模型参数。
 
 二进制、鉴权与会话参数见 [Grok Build 委派适配](../agent-delegation-research/cursor.md)。

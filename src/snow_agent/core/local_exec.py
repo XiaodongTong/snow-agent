@@ -27,11 +27,7 @@ _DRAIN_DEADLINE_S = 1.0
 
 
 class LocalExecutor:
-    """Runs an :class:`ExecutionRequest` on the local machine without a shell.
-
-    Local runs always capture; text-mode frontends write ``stdout_raw``/
-    ``stderr_raw`` back out after completion.
-    """
+    """Runs an :class:`ExecutionRequest` on the local machine without a shell."""
 
     def execute(self, request: ExecutionRequest, *, capture: bool = True) -> ExecutionResult:
         stopwatch = util.Stopwatch()

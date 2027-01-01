@@ -67,7 +67,8 @@ def _cmd_delegate_config(parsed: ParsedInvocation) -> int:
     import yaml
 
     print(config["path"] if config["exists"] else f"{config['path']} (file missing)")
-    print(yaml.safe_dump({config["key"]: config["entries"]}, sort_keys=False, allow_unicode=True).rstrip())
+    settings = {"task_config": {config["key"]: config["entries"]}}
+    print(yaml.safe_dump(settings, sort_keys=False, allow_unicode=True).rstrip())
     print("Required: model. Optional:", ", ".join(config["optional_fields"]))
     print("Example (in priority order):")
     print(config["example_yaml"])

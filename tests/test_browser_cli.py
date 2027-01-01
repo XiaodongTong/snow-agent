@@ -696,7 +696,7 @@ def test_browser_readonly_shell_commands(command: str) -> None:
         "snow browser run -- screenshot --filename=/tmp/out.png",
         "snow browser run -- screenshot --filename=../out.png",
         "snow browser run -- pdf --output=page.pdf",
-        "snow agent run 'hello'",
+        "snow -p 'hello'",
         "snow",
     ],
 )

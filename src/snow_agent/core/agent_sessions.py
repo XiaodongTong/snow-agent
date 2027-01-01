@@ -762,7 +762,7 @@ class SessionPersistenceController:
                 recovery.reason + "." if recovery else "The session has an unfinished turn.",
                 next_steps=(
                     "Use /retry or /retry cancel in chat, or run"
-                    f" 'snow-agent agent run --session {self.session_id}' to continue.",
+                    f" 'snow -p --session {self.session_id}' to continue.",
                 ),
                 details={
                     "session_id": self.session_id,

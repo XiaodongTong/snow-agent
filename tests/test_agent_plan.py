@@ -261,7 +261,7 @@ def test_plan_tools_need_both_plan_mode_and_an_attached_host(tmp_path: Path) -> 
     tools = AgentTools(tmp_path, config_dir=tmp_path / "config")
     channel = tools.interaction
     assert channel is not None and not channel.attached
-    # agent run never binds a host: the tools stay out even if a mode were set.
+    # snow -p never binds a host: the tools stay out even if a mode were set.
     tools.set_mode(PLAN)
     assert names(tools.schemas()) == READ_ONLY
     assert tools.execute(QUESTION_TOOL, ARGS)["error"]["code"] == "unknown_tool"

@@ -1,6 +1,6 @@
 """CLI handlers for the built-in agent's model and launch commands:
-``agent providers/setup/models`` and ``agent chat/run``. The sibling modules
-own the rest of the family: ``agent_goal.py`` (``run --goal``),
+``agent providers/setup/models`` and ``agent chat`` and ``snow -p``. The sibling modules
+own the rest of the family: ``agent_goal.py`` (``snow -p --goal``),
 ``agent_search.py`` and ``agent_sessions.py``."""
 
 from __future__ import annotations
@@ -117,7 +117,7 @@ def _cmd_agent_chat(parsed: ParsedInvocation) -> int:
             "agent_chat_not_interactive",
             "'agent chat' opens an interactive TUI and needs an interactive terminal.",
             next_steps=(
-                "Run 'snow-agent agent run PROMPT [--json]' for"
+                "Run 'snow -p PROMPT [--json]' for"
                 " non-interactive one-shot tasks.",
             ),
         )
@@ -161,7 +161,7 @@ def _run_prompt(parsed: ParsedInvocation) -> str | None:
     except (OSError, ValueError) as err:
         raise SnowError(
             "invalid_task_input", "Cannot read the prompt from standard input.",
-            next_steps=("Pipe UTF-8 text or pass a quoted prompt to 'snow-agent agent run'.",),
+            next_steps=("Pipe UTF-8 text or pass a quoted prompt to 'snow -p'.",),
         ) from err
 
 
@@ -192,7 +192,7 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
         ):
             raise SnowError(
                 "invalid_arguments", "A prompt is required.",
-                next_steps=("Pass a quoted prompt or pipe text to 'snow-agent agent run'.",),
+                next_steps=("Pass a quoted prompt or pipe text to 'snow -p'.",),
             )
     elif parsed.options.get("--goal"):
         return run_goal_command(parsed, task)
@@ -258,5 +258,5 @@ HANDLERS: dict[tuple[str, ...], Callable[[ParsedInvocation], int]] = {
     ("agent", "setup"): _cmd_agent_setup,
     ("agent", "models"): _cmd_agent_models,
     ("agent", "chat"): _cmd_agent_chat,
-    ("agent", "run"): _cmd_agent_run,
+    ("-p",): _cmd_agent_run,
 }

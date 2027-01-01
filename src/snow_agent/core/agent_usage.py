@@ -474,7 +474,7 @@ class SessionUsageTracker:
         )
 
 
-# ---- usage dict (agent run JSON / job action result) ---------------------------
+# ---- usage dict (snow -p JSON / job action result) ---------------------------
 
 
 #: The canonical all-unknown snapshot for callers of sessions predating
@@ -517,7 +517,7 @@ def attach_requested_usage(details: dict[str, Any], snapshot: ContextUsageSnapsh
 
 
 def usage_to_dict(snapshot: ContextUsageSnapshot) -> dict[str, Any]:
-    """The structured ``usage`` object of an ``agent run`` result."""
+    """The structured ``usage`` object of an ``snow -p`` result."""
     session = snapshot.session_usage
     total = session.total_tokens
     if total is None:
@@ -587,7 +587,7 @@ def format_status_usage(snapshot: ContextUsageSnapshot) -> tuple[str | None, str
 
 
 def format_run_usage_line(usage: Mapping[str, Any]) -> str | None:
-    """The one-line ``agent run`` summary, or ``None`` when nothing to show."""
+    """The one-line ``snow -p`` summary, or ``None`` when nothing to show."""
     if not usage.get("provider_reported"):
         return None
     pieces = []

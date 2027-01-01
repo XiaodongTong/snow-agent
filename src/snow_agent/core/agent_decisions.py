@@ -24,7 +24,7 @@ Two wire protocols are supported, chosen by each endpoint:
   ``input`` and a ``questions`` list of ``predicate`` questions; the answer
   is the ``probability`` of the ``answers`` item named after the question.
 
-The choice lives in ``decision_model.yaml`` (mode ``0600``): the provider,
+The choice lives in ``config.yaml`` under ``decision_model`` (mode ``0600``): the provider,
 the model, the endpoint to call, and either a private ``api_key`` or
 ``key_from``, the id of a chat entry on the same host whose key is read at
 request time. A file written before endpoints were saved still names a
@@ -40,11 +40,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-import yaml
-
 from .agent_models import _PROVIDER_ID_RE, ModelEntry, read_api_key
-from .config import resolve_config_dir
-from .config_yaml import atomic_write_yaml, locked_yaml
+from .config import CONFIG_FILENAME, edit_config, read_section, resolve_config_dir
 from .decision_catalog import (
     PROTOCOLS,
     DecisionCatalog,
@@ -218,7 +215,7 @@ class DecisionChoices:
 
 
 def decision_path() -> Path:
-    return resolve_config_dir(None) / "decision_model.yaml"
+    return resolve_config_dir(None) / CONFIG_FILENAME
 
 
 def _valid(value: object) -> bool:
@@ -245,19 +242,20 @@ def _config_endpoint(
     return DecisionEndpoint(protocol, base_url.rstrip("/"), path)
 
 
-def load_decision_model() -> DecisionModel | None:
+def load_decision_model(*, migrate: bool = True) -> DecisionModel | None:
     try:
-        raw = yaml.safe_load(decision_path().read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError, yaml.YAMLError) as err:
+        raw = read_section(decision_path(), "decision_model", migrate=migrate)
+    except (OSError, SnowError) as err:
         raise SnowError("decision_config_invalid", "Cannot read decision settings.") from err
+    if raw is None:
+        return None
     if isinstance(raw, dict):
         protocol, provider = raw.get("protocol"), raw.get("provider")
         model = raw.get("model")
         key, ref = raw.get("api_key", ""), raw.get("key_from", "")
         if (
-            protocol in PROTOCOLS and _valid(provider) and _PROVIDER_ID_RE.match(provider)
+            isinstance(protocol, str) and protocol in PROTOCOLS
+            and _valid(provider) and _PROVIDER_ID_RE.match(provider)
             and _valid(model)
             and ((_valid(key) and ref == "") or (_valid(ref) and key == ""))
         ):
@@ -283,9 +281,8 @@ def save_decision_model(choice: DecisionModel) -> None:
         doc["api_key"] = choice.key.api_key
     path = decision_path()
     try:
-        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        with locked_yaml(path, path.name + ".lock"):
-            atomic_write_yaml(path, yaml.safe_dump(doc))
+        with edit_config(path, "decision_model") as config:
+            config["decision_model"] = doc
     except OSError as err:
         raise SnowError("decision_config_write_failed", "Cannot save decision model.") from err
 

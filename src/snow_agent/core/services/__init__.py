@@ -4,12 +4,10 @@ The CLI and any future TUI/agent loop call these functions; the behaviour
 lives in the per-domain modules of this package while frontends only parse
 input and render results. This module is the stable surface frontends import:
 call ``services.<operation>()`` here, and add an operation to the module that
-owns its domain (commands, delegation, daemon, providers, search, sessions,
+owns its domain (delegation, daemon, providers, search, sessions,
 agent_run) instead of widening this file.
 """
 
-from ..execution import execute
-from ..probes import check_command
 from ..skills import install_snow_skill
 from ..task_queries import local_task_detail
 from .agent_run import agent_run_goal, agent_run_task
@@ -26,15 +24,7 @@ from .browser import (
     browser_status,
 )
 from .buddies import agent_buddies
-from .commands import (
-    add_command,
-    list_commands,
-    remove_command,
-    resolve_command,
-    run_command,
-    show_command,
-)
-from .config import config_paths, config_show, init_config, run_doctor
+from .config import config_paths, config_show, run_doctor
 from .daemon import daemon_start, daemon_status, daemon_stop, upgrade_package
 from .delegation import (
     append_delegation,
@@ -70,7 +60,6 @@ from .sessions import (
 )
 
 __all__ = [
-    "add_command",
     "agent_list_models",
     "agent_list_providers",
     "agent_buddies",
@@ -101,7 +90,6 @@ __all__ = [
     "browser_setup",
     "browser_status",
     "cancel_delegation",
-    "check_command",
     "config_paths",
     "config_show",
     "daemon_start",
@@ -111,22 +99,15 @@ __all__ = [
     "delegate_models",
     "delegate_targets",
     "delete_delegation",
-    "execute",
-    "init_config",
     "install_snow_skill",
-    "list_commands",
     "list_delegations",
     "local_task_detail",
     "append_delegation",
     "pause_delegation",
     "read_plan_input",
-    "remove_command",
     "report_stage",
-    "resolve_command",
     "resume_delegation",
-    "run_command",
     "run_doctor",
-    "show_command",
     "show_delegation",
     "submit_delegation",
     "upgrade_package",
