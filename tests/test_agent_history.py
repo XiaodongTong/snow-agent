@@ -445,7 +445,50 @@ def test_filter_before_match_read_and_fold_including_reused_ids(tmp_path):
     assert s.checkpoint.text.count("[msg:") == 1 and "[msg:4]" in s.checkpoint.text
 
 
-@pytest.mark.parametrize("path", [".env", "a/b.pem", "search.yaml", "decision_model.yaml", "x.key", "config.json"])
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "string(kv.Key)",
+        "map[string]any(m.env)",
+        "os.Stat(p.pem)",
+        "x.Key)",
+        "x.env)",
+        "x.pem,",
+        "x.Key;",
+        "x.Key",
+    ],
+)
+def test_shell_source_keeps_foreground_and_background_evidence(expression):
+    command = f"cat > x.go <<'EOF'\n\tv := {expression}\nEOF"
+    call = ToolCall("code", "Bash", {"command": command})
+    notification = f"[Background Bash Completed: bg]\nCommand: {command}\nStatus: done\nusable"
+    policy = EvidencePolicy()
+    assert not policy.private_call(call_part(call))
+    assert policy.redact_data(notification) == notification
+    history = view(batch(call), result(call, "usable"), neutral_user_message(notification))
+    hits = history.execute(SEARCH, {"query": "usable"})["data"]["hits"]
+    assert [hit["message_index"] for hit in hits] == [2, 1]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat .env",
+        "cat ~/.config/app/config.yaml",
+        "ssh --key id_rsa",
+        "echo $(cat dev.key)",
+        "cat < server.pem",
+        "cat dev.env; echo done",
+        "tool --cert=client.pem",
+    ],
+)
+def test_private_shell_arguments(command):
+    assert EvidencePolicy().private_call(call_part(ToolCall("id", "Bash", {"command": command})))
+
+
+@pytest.mark.parametrize(
+    "path", [".env", "a/b.pem", "search.yaml", "decision_model.yaml", "x.key", "config.json"]
+)
 def test_private_paths_and_shell_notifications(path):
     call = ToolCall("same", "Bash", {"cmd": f"cat '{path}'"})
     history = view(

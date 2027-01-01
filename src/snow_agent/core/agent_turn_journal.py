@@ -14,6 +14,7 @@ from . import platform_fs as fs
 from .agent_evidence import EvidencePolicy
 from .agent_session_codec import message_to_public_dict, validate_session_id
 from .agent_tool_results import result_json
+from .agent_tool_text import tool_envelope
 from .errors import SnowError
 from .logutil import log_event
 from .model_messages import (
@@ -23,6 +24,17 @@ from .model_messages import (
     ToolResultPart,
     neutral_tool_results,
 )
+
+
+def _redacted_result(content: str) -> dict[str, Any]:
+    result: dict[str, Any] = {"redacted": True}
+    envelope = tool_envelope(content)
+    if envelope and isinstance(envelope["ok"], bool):
+        result["ok"] = envelope["ok"]
+        error = envelope.get("error")
+        if isinstance(error, dict) and isinstance(error.get("code"), str):
+            result["error"] = {"code": error["code"]}
+    return result
 
 
 class TurnJournal:
@@ -125,9 +137,10 @@ class TurnJournal:
         result = ToolResultPart(part["call_id"], part["name"], part.pop("content"))
         clean = self._policy.redact_data(part)
         if call is None or self._policy.private_result(call, result):
-            clean["content"] = result_json({"redacted": True})
+            content = _redacted_result(result.content)
         else:
-            clean["content"] = result_json(self._policy.redact_data(json.loads(result.content)))
+            content = json.loads(result.content)
+        clean["content"] = result_json(self._policy.redact_data(content))
         return clean
 
     def message(self, message: NeutralMessage, **extra: Any) -> None:

@@ -11,11 +11,12 @@ from pathlib import Path
 import pytest
 
 from snow_agent.core import agent_loop
-from snow_agent.core.agent_evidence import EvidencePolicy
 from snow_agent.core.agent_events import ToolCallFinished
+from snow_agent.core.agent_evidence import EvidencePolicy
 from snow_agent.core.agent_runtime import AgentRuntime, RuntimeSpec, TurnEventObserved
 from snow_agent.core.agent_session_store import SessionStore
 from snow_agent.core.agent_sessions import agent_sessions_show
+from snow_agent.core.agent_shell import MAX_BASH_COMMAND_CHARS
 from snow_agent.core.errors import SnowError
 from snow_agent.core.model_messages import (
     AssistantDone,
@@ -41,11 +42,17 @@ PIPE = (
 OLD = "token = tokenizer.decode(ids)\n"
 NEW = "token = tokenizer.decode(ids, skip_special_tokens=True)\n"
 CREDENTIAL_OUTPUT = "clone https://git:hunter2@example.invalid/repo sk-abcdefghijklmnopqw\n"
+LONG_COMMAND = (
+    "cat > x.go <<'EOF'\n\tv := string(kv.Key)\n" + "x" * MAX_BASH_COMMAND_CHARS + "\nEOF"
+)
 WRITE_STEPS = (
     ("Write", {"file_path": "pipeline.py", "content": PIPE}),
     ("Edit", {"file_path": "pipeline.py", "old_string": OLD, "new_string": NEW}),
     ("Read", {"file_path": "pipeline.py"}),
     ("Bash", {"command": f"echo '{CREDENTIAL_OUTPUT.rstrip()}'"}),
+    ("Bash", {"command": LONG_COMMAND}),
+    ("Read", {"file_path": ".env"}),
+    ("Read", {"file_path": "missing.pem"}),
 )
 
 
@@ -260,21 +267,31 @@ def test_rollback_keeps_attempt_and_error_usage(workspace, mode, code, outcome, 
 
 def test_journal_keeps_tool_arguments_and_results_verbatim(workspace, monkeypatch):
     monkeypatch.setattr("snow_agent.core.agent_transport_retry.RETRY_DELAYS_S", ())
+    (workspace / ".env").write_text("private file contents")
     run = asyncio.run(_run(workspace, "write"))
     assert run.error.code == "model_stream_interrupted"
     (path,) = (workspace / "config/sessions").glob("partial-*.jsonl")
     raw = path.read_text()
-    assert KEY not in raw
+    assert KEY not in raw and "private file contents" not in raw and "missing.pem" not in raw
     rows = [json.loads(line) for line in raw.splitlines()]
     messages = [r for r in rows if r["event"] == "message"]
-    assert [m["role"] for m in messages] == ["user"] + ["assistant", "tool"] * 4
+    assert [m["role"] for m in messages] == ["user"] + ["assistant", "tool"] * len(WRITE_STEPS)
     calls = [m["parts"][0] for m in messages[1::2]]
-    results = [json.loads(m["parts"][0]["content"]) for m in messages[2::2]]
+    results = []
+    for call, message in zip(calls, messages[2::2], strict=True):
+        result = message["parts"][0]
+        assert call["call_id"] == result["call_id"]
+        assert call["name"] == result["name"]
+        results.append(json.loads(result["content"]))
     edited = PIPE.replace(OLD, NEW)
     assert [c["name"] for c in calls] == [name for name, _ in WRITE_STEPS]
     assert calls[0]["arguments"] == {"file_path": "pipeline.py", "content": PIPE}
     assert results[0]["data"]["bytes"] == len(PIPE)
-    assert calls[1]["arguments"] == {"file_path": "pipeline.py", "old_string": OLD, "new_string": NEW}
+    assert calls[1]["arguments"] == {
+        "file_path": "pipeline.py",
+        "old_string": OLD,
+        "new_string": NEW,
+    }
     assert results[1]["data"]["bytes"] == len(edited)
     assert [line["text"] for line in results[2]["data"]["lines"]] == edited.splitlines()
     assert calls[2]["arguments"] == {"file_path": "pipeline.py"}
@@ -282,6 +299,17 @@ def test_journal_keeps_tool_arguments_and_results_verbatim(workspace, monkeypatc
     assert results[3]["data"]["stdout"] == (
         "clone https://[redacted]example.invalid/repo [redacted]\n"
     )
+    assert calls[4]["arguments"] == {"command": LONG_COMMAND}
+    assert results[4] == {
+        "ok": False,
+        "error": {
+            "code": "invalid_params",
+            "message": f"Parameter 'command' must be at most {MAX_BASH_COMMAND_CHARS} characters.",
+        },
+    }
+    assert all(c["arguments"] == {"redacted": True} for c in calls[5:])
+    assert results[5] == {"redacted": True, "ok": True}
+    assert results[6] == {"redacted": True, "ok": False, "error": {"code": "not_found"}}
 
 
 def test_journal_policy_masks_only_key_and_known_prefixes():

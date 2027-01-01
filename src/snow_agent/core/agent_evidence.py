@@ -22,10 +22,22 @@ _SECRET = re.compile(_SECRET_NAME + r"""["']?\s*[:= ]\s*[^\n]+""")
 _CREDENTIAL = re.compile(
     r"(?i)\b(?:sk-|tvly-|gh[pousr]_|github_pat_)[a-z0-9_-]{8,}|(?<=://)[^/\s@]+@"
 )
+_CONFIG_NAME = (
+    r"""models\.ya?ml|(?:buddy_decision|decision_model)\.ya?ml|search\.ya?ml|config\.(?:json|ya?ml)"""
+    r"""|\.env(?:\.[^/\\\s"'|;]*)?|id_(?:rsa|ed25519)"""
+)
+_KEY_SUFFIX = r"\.(?:env|pem|key)"
+_KEY_FILE = rf"""[^/\\\s"']+{_KEY_SUFFIX}"""
 _CONFIG = re.compile(
-    r"""(?ix)(?:^|[/\\\s"'=])(?:models\.ya?ml|(?:buddy_decision|decision_model)\.ya?ml|search\.ya?ml|config\.(?:json|ya?ml)"""
-    r"""|\.env(?:\.[^/\\\s"'|;]*)?|[^/\\\s"']+\.(?:env|pem|key)|id_(?:rsa|ed25519))"""
-    r"""(?=$|[\s"':;|&),])"""
+    rf"""(?i)(?:^|[/\\\s"'=])(?:{_CONFIG_NAME}|{_KEY_FILE})(?=$|[\s"':;|&),])"""
+)
+# A bare suffix is ambiguous in inline source. Accept it as a quoted filename,
+# assignment, redirection or shell argument (including inside $(...)).
+_COMMAND_CONFIG = re.compile(
+    rf"""(?i)(?:^|[/\\\s"'=<>|&;])(?:{_CONFIG_NAME})(?=$|[\s"':;|&<>),])"""
+    rf"""|[/\\]{_KEY_FILE}(?=$|[\s"':;|&<>),])"""
+    rf"""|["'][\w.*?@%+ -]+{_KEY_SUFFIX}["']"""
+    rf"""|(?:=|[<>][ \t]*|[\w."'-][ \t]+)[\w.*?@%+-]+{_KEY_SUFFIX}(?=$|[\s"'<>|&;)])"""
 )
 
 
@@ -78,7 +90,7 @@ class EvidencePolicy:
         if isinstance(value, str):
             if value.startswith(BG_COMPLETED_HEADER_PREFIX):
                 header, _, rest = value.partition("\n")
-                if self._private(rest.partition("\nStatus: ")[0]):
+                if self._private_command(rest.partition("\nStatus: ")[0]):
                     return self.redact(header) + "\n[redacted]"
             return self.redact(value)
         if isinstance(value, dict):
@@ -92,10 +104,8 @@ class EvidencePolicy:
             return [self.redact_data(item) for item in value]
         return value
 
-    def _private(self, path: object) -> bool:
-        if not isinstance(path, str):
-            return False
-        return bool(_CONFIG.search(path)) or any(
+    def _private_name(self, path: str) -> bool:
+        return any(
             name
             and re.search(
                 r"""(?:^|[/\\\s"'])""" + re.escape(name) + r"""(?=$|[\s"';|])""", path, re.I
@@ -103,9 +113,19 @@ class EvidencePolicy:
             for name in self.private_names
         )
 
+    def _private(self, path: object) -> bool:
+        return isinstance(path, str) and bool(_CONFIG.search(path) or self._private_name(path))
+
+    def _private_command(self, command: object) -> bool:
+        return isinstance(command, str) and bool(
+            _COMMAND_CONFIG.search(command) or self._private_name(command)
+        )
+
     def private_call(self, call: ToolCallPart) -> bool:
         args, _ = canonical_arguments(canonical_tool_name(call.name), call.arguments)
-        return any(self._private(args.get(k)) for k in ("file_path", "path", "workdir", "command"))
+        return self._private_command(args.get("command")) or any(
+            self._private(args.get(k)) for k in ("file_path", "path", "workdir")
+        )
 
     def private_result(self, call: ToolCallPart, part: ToolResultPart) -> bool:
         if self.private_call(call):
@@ -214,7 +234,7 @@ class EvidencePolicy:
             elif text.startswith(BG_COMPLETED_HEADER_PREFIX):
                 header, _, rest = text.partition("\n")
                 command, separator, output = rest.partition("\nStatus: ")
-                if self._private(command):
+                if self._private_command(command):
                     return None
                 if separator:
                     text = header + separator + output
