@@ -22,6 +22,7 @@ from ...core.agent_goal import (
     DEFAULT_MAX_DURATION_SECONDS,
     DEFAULT_MAX_ROUNDS,
     DEFAULT_MAX_STALLS,
+    MAX_GOAL_CHECK_CHARS,
     MAX_GOAL_CHECKS,
     GoalBudget,
     GoalCriteria,
@@ -29,7 +30,6 @@ from ...core.agent_goal import (
     validate_goal_spec,
 )
 from ...core.agent_images import prompt_tail
-from ...core.agent_shell import MAX_BASH_COMMAND_CHARS
 from ...core.errors import SnowError
 from ...core.util import parse_duration
 from .presentation import SEPARATOR, activity_label, detail_rows, muted
@@ -174,10 +174,10 @@ def _parse_start(text: str) -> GoalCommand:
     for command in checks:
         if not command.strip():
             return GoalCommand(action="start", error="--check values must be non-empty")
-        if len(command) > MAX_BASH_COMMAND_CHARS:
+        if len(command) > MAX_GOAL_CHECK_CHARS:
             return GoalCommand(
                 action="start",
-                error=f"a --check command exceeds the {MAX_BASH_COMMAND_CHARS}-character limit",
+                error=f"a --check command exceeds the {MAX_GOAL_CHECK_CHARS}-character limit",
             )
     if len(checks) > MAX_GOAL_CHECKS:
         return GoalCommand(

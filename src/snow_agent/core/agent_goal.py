@@ -24,7 +24,6 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from .agent_images import join_prompt
-from .agent_shell import MAX_BASH_COMMAND_CHARS
 from .agent_tools import FileChange
 from .errors import SnowError
 
@@ -49,6 +48,7 @@ STOP_REVIEWER_FAILED = "reviewer_failed"
 
 #: Hard caps for one goal's spec (mirrors the CLI option ranges).
 MAX_GOAL_CHECKS = 10
+MAX_GOAL_CHECK_CHARS = 8192
 MAX_ROUNDS_LIMIT = 50
 MAX_STALLS_LIMIT = 10
 MIN_DURATION_SECONDS = 10.0
@@ -253,10 +253,10 @@ def validate_goal_spec(criteria: GoalCriteria, budget: GoalBudget) -> None:
                 "invalid_arguments",
                 "Every --check command must be a non-empty command string.",
             )
-        if len(command) > MAX_BASH_COMMAND_CHARS:
+        if len(command) > MAX_GOAL_CHECK_CHARS:
             raise SnowError(
                 "invalid_arguments",
-                f"A --check command exceeds the {MAX_BASH_COMMAND_CHARS}-character"
+                f"A --check command exceeds the {MAX_GOAL_CHECK_CHARS}-character"
                 " limit.",
             )
     _validate_budget(budget)

@@ -97,6 +97,12 @@ def workspace(tmp_path: Path) -> Path:
 # ---- result envelope -----------------------------------------------------------------
 
 
+def test_bash_accepts_multiline_script_near_command_limit(workspace: Path) -> None:
+    command = "# " + "x" * 14_000 + "\necho complete"
+    data = ok(make_tools(workspace).execute("Bash", {"command": command}))
+    assert data["exit_code"] == 0 and data["stdout"].strip() == "complete"
+
+
 def test_bash_exit_codes_and_streams(workspace: Path) -> None:
     tools = make_tools(workspace)
     data = ok(

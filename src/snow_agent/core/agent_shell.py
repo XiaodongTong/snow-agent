@@ -54,7 +54,7 @@ is split in half before clipping so its final lines survive.
 
 Caps (module constants):
 
-- ``MAX_BASH_COMMAND_CHARS`` characters per command (8192)
+- ``MAX_BASH_COMMAND_CHARS`` characters per command
 - ``MIN_BASH_TIMEOUT_SECONDS`` / ``DEFAULT_BASH_TIMEOUT_SECONDS`` /
   ``MAX_BASH_TIMEOUT_SECONDS`` timeout range (1 / 30 / 600)
 - ``MAX_BASH_HEAD_BYTES`` / ``MAX_BASH_TAIL_BYTES`` head and ring-tail
@@ -92,8 +92,9 @@ from .agent_background import (
 from .agent_tool_cancel import tool_cancelled
 from .agent_tool_results import serialized_bytes
 
-#: Maximum characters accepted for one command string.
-MAX_BASH_COMMAND_CHARS = 8192
+# Allow multiline scripts while leaving room for the PowerShell wrapper
+# and quoting in a 32,767 UTF-16 unit Windows command line.
+MAX_BASH_COMMAND_CHARS = 15 * 1024
 #: Foreground wait seconds applied when the model omits ``timeout``.
 DEFAULT_BASH_TIMEOUT_SECONDS = 30
 #: Smallest accepted ``timeout`` value.
@@ -169,6 +170,7 @@ BASH_SCHEMA: dict[str, Any] = {
                 "description": (
                     "The shell command text; runs with the workspace as cwd"
                     " unless 'workdir' is given."
+                    f" Maximum {MAX_BASH_COMMAND_CHARS} characters including inline scripts."
                 ),
             },
             "workdir": {
