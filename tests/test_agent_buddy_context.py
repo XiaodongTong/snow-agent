@@ -89,7 +89,7 @@ def test_buddy_questions_replies_and_full_jsonl_lookup(tmp_path):
         user_text="request", reply="final decision", delta_messages=main,
     )
     view = BuddyHistoryView(store, sid, len(main))
-    tools = AgentTools(tmp_path, allowed=frozenset({"Read", "Grep"}), history_lines=view.lines)
+    tools = AgentTools(tmp_path, allowed=frozenset({"Read", "Grep"}), history_view=view)
     try:
         # Freeze lookup at submission even though the main chat later advances.
         store.commit_turn(

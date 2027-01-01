@@ -100,7 +100,8 @@ def _build_schemas() -> list[dict[str, Any]]:
                 " \"**/*.ts\", \"src/**/*.tsx\"). Respects .gitignore files,"
                 " does not descend into .git, and skips hidden files and"
                 " directories unless the pattern names one or hidden is true."
-                " Paths are listed one per line, sorted."
+                " Paths are sorted. Large results include a file path and Read offset."
+                " An incomplete search is explicitly reported."
             ),
             "parameters": {
                 "type": "object",
@@ -135,6 +136,8 @@ def _build_schemas() -> list[dict[str, Any]]:
             "description": (
                 "Search file contents by Python regex or literal text. Includes hidden files,"
                 " respects .gitignore and returns matching lines or paths."
+                " Large results include a file path and Read offset."
+                " An incomplete search is explicitly reported."
             ),
             "parameters": {
                 "type": "object",

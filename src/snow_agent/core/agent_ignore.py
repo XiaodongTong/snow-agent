@@ -296,57 +296,68 @@ class IgnoreRules:
 
 
 def iter_files(
-    base: Path, workspace: Path, *, hidden: bool = False
+    base: Path, workspace: Path, *, hidden: bool = False, exclude: Path | None = None,
 ) -> Iterator[tuple[Path, tuple[str, ...]]]:
-    """Yield ``(path, workspace-relative components)`` of the regular files
-    under ``base`` that no ignore file excludes.
+    """Yield regular files in path order, honoring ignore rules and symlinks.
 
-    Symlinks are followed: directory symlinks are traversed (guarded by a
-    visited set of ``(st_dev, st_ino)`` directory ids so a loop back through
-    an ancestor terminates) and file symlinks are listed when they point at a
-    regular file. ``.git`` is never entered, not even when ``base`` lies
-    inside one, and, unless ``hidden`` is set, neither is any other entry
-    whose name starts with a dot. Unreadable directories are skipped silently.
+    Directory identities prevent loops and .git is never traversed. An
+    internal output directory can be excluded while searching its ancestors.
     """
     if ".git" in map(os.path.normcase, base.parts):
         return
-    stack: list[tuple[Path, IgnoreRules, tuple[str, ...]]] = [
-        (base, IgnoreRules.for_directory(workspace, base), _relative(workspace, base))
-    ]
     visited: set[tuple[int, int]] = set()
-    while stack:
-        if tool_cancelled():
-            return
-        directory, rules, parts = stack.pop()
+
+    def children(directory: Path, rules: IgnoreRules, parts: tuple[str, ...]) -> Iterator[
+        tuple[str, Path, tuple[str, ...], bool]
+    ]:
         try:
             marker = os.stat(directory)
             identity = (marker.st_dev, marker.st_ino)
             if identity in visited:
-                continue
-            visited.add(identity)
-            entries = list(os.scandir(directory))
-        except OSError:
-            continue
-        for entry in entries:
-            if tool_cancelled():
                 return
-            name = entry.name
-            if os.path.normcase(name) == ".git" or (not hidden and name.startswith(".")):
-                continue
-            try:
-                is_dir = entry.is_dir(follow_symlinks=True)
-                if not is_dir and not entry.is_file(follow_symlinks=True):
-                    continue
-            except OSError:
-                continue
-            child = parts + (name,)
-            if rules.ignored(child, is_dir):
-                continue
-            path = Path(entry.path)
-            if is_dir:
-                stack.append((path, rules.enter(path, workspace), child))
-            else:
-                yield path, child
+            visited.add(identity)
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if tool_cancelled():
+                        return
+                    name = entry.name
+                    if os.path.normcase(name) == ".git" or (not hidden and name.startswith(".")):
+                        continue
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=True)
+                        if not is_dir and not entry.is_file(follow_symlinks=True):
+                            continue
+                    except OSError:
+                        continue
+                    child = parts + (name,)
+                    if rules.ignored(child, is_dir):
+                        continue
+                    path = Path(entry.path)
+                    if is_dir and exclude is not None and (
+                        path == exclude or (entry.is_symlink() and path.resolve() == exclude)
+                    ):
+                        continue
+                    yield name + ("/" if is_dir else ""), path, child, is_dir
+        except OSError:
+            return
+
+    def ordered_children(directory: Path, rules: IgnoreRules, parts: tuple[str, ...]):
+        return iter(sorted(children(directory, rules, parts), key=lambda entry: entry[0]))
+
+    rules = IgnoreRules.for_directory(workspace, base)
+    stack = [(rules, ordered_children(base, rules, _relative(workspace, base)))]
+    while stack and not tool_cancelled():
+        rules, entries = stack[-1]
+        entry = next(entries, None)
+        if entry is None:
+            stack.pop()
+            continue
+        _, path, child, is_dir = entry
+        if is_dir:
+            subsections = rules.enter(path, workspace)
+            stack.append((subsections, ordered_children(path, subsections, child)))
+        else:
+            yield path, child
 
 
 __all__ = [

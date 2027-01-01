@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import os
 import stat as stat_module
+import time
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,8 @@ import pytest
 
 from snow_agent.core import agent_edit, agent_tools
 from snow_agent.core.agent_loop import LoopLimits
+from snow_agent.core.agent_models import ModelEntry
+from snow_agent.core.agent_search import listing_bytes, match_bytes
 from snow_agent.core.agent_shell import (
     MAX_BASH_COMMAND_CHARS,
     MAX_BASH_TIMEOUT_SECONDS,
@@ -34,13 +37,14 @@ from snow_agent.core.agent_tool_results import result_json, serialized_bytes
 from snow_agent.core.agent_tool_text import MAX_TOOL_TEXT_BYTES, tool_result_text
 from snow_agent.core.agent_tools import (
     MAX_GLOB_ENTRIES,
-    MAX_GREP_MATCHES,
     MAX_READ_LINES,
     MAX_WRITE_BYTES,
     FileChange,
     WorkspaceTools,
 )
 from snow_agent.core.errors import SnowError
+from snow_agent.core.model_adapter import OpenAIModelAdapter
+from snow_agent.core.model_messages import ToolCall
 
 
 @pytest.fixture()
@@ -995,49 +999,137 @@ def test_no_sensitive_path_api_remains(workspace: Path) -> None:
 # ---- truncation caps ---------------------------------------------------------------------
 
 
-def test_glob_cap_truncated(workspace: Path) -> None:
-    for index in range(MAX_GLOB_ENTRIES + 3):
-        (workspace / f"gen-{index:04d}.txt").write_text("x\n", encoding="utf-8")
+def test_glob_saves_all_sorted_results_for_read(workspace: Path) -> None:
+    expected = [f"gen-{index:04d}.txt" for index in range(MAX_GLOB_ENTRIES + 3)]
+    for path in expected:
+        (workspace / path).write_text("x\n", encoding="utf-8")
     tools = make_tools(workspace)
-    data = ok(tools.execute("Glob", {"pattern": "*.txt"}))
-    assert len(data["paths"]) == MAX_GLOB_ENTRIES
+    result = tools.execute("Glob", {"pattern": "gen*.txt"})
+    data = ok(result)
+    assert data["paths"] == expected[:MAX_GLOB_ENTRIES]
     assert data["truncated"] is True
-    assert "note" in data
+    assert data["search_complete"] is True
+    assert data["total_results"] == len(expected)
+    assert Path(data["saved_path"]).read_text().splitlines() == expected
+    assert data["next"] == MAX_GLOB_ENTRIES + 1
+    page = ok(tools.execute("Read", {"file_path": data["saved_path"], "offset": data["next"]}))
+    assert [row["text"] for row in page["lines"]] == expected[MAX_GLOB_ENTRIES:]
 
 
-def test_grep_match_cap_truncated(workspace: Path) -> None:
-    lines = [f"needle {i}\n" for i in range(MAX_GREP_MATCHES + 2)]
-    (workspace / "many.txt").write_text("".join(lines), encoding="utf-8")
-    tools = make_tools(workspace)
-    data = ok(tools.execute("Grep", {"pattern": "needle", "glob": "many.txt"}))
-    assert len(data["matches"]) == MAX_GREP_MATCHES
-    assert data["truncated"] is True
-    assert "note" in data
-
-
-def test_grep_per_file_scan_cap_truncated(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch
+def test_grep_saves_results_beyond_inline_matches_and_read_skip_budget(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(agent_tools, "MAX_GREP_SCAN_BYTES", 32)
-    (workspace / "big.txt").write_text("needle early\n" + "y" * 200 + "\nneedle late\n")
+    line = "needle " + "x" * 800
+    (workspace / "many.txt").write_text((line + "\n") * 150, encoding="utf-8")
+    monkeypatch.setattr(agent_tools, "MAX_READ_SKIP_BYTES", 16 * 1024)
     tools = make_tools(workspace)
-    data = ok(tools.execute("Grep", {"pattern": "needle", "glob": "big.txt"}))
-    assert [m["text"] for m in data["matches"]] == ["needle early"]
-    assert data["truncated"] is True
-    assert "note" in data
+    result = tools.execute("Grep", {"pattern": "needle", "path": "many.txt"})
+    data = ok(result)
+    assert data["search_complete"] is True and data["total_results"] == 150
+    assert data["next"] == len(data["matches"]) + 1
+    saved = Path(data["saved_path"])
+    assert saved.read_text().splitlines() == [f"many.txt:{n}: {line}" for n in range(1, 151)]
+    assert saved.read_bytes().find(f"many.txt:{data['next']}: ".encode()) > 16 * 1024
+
+    # Reopen the workspace toolset to exercise paging from a persisted result.
+    reopened = make_tools(workspace)
+    offset = data["next"]
+    while offset <= 150:
+        page = ok(reopened.execute("Read", {
+            "file_path": str(saved), "offset": offset, "limit": 3,
+        }))
+        for row in page["lines"]:
+            assert row == {"line": offset, "text": f"many.txt:{offset}: {line}"}
+            offset += 1
+        assert page.get("next") == (offset if offset <= 150 else None)
+    past = ok(reopened.execute("Read", {"file_path": str(saved), "offset": 151}))
+    assert "150 lines" in past["note"]
+    assert str(saved) in _search_request_text("Grep", result)
 
 
-def test_grep_total_scan_cap_truncated(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch
+def test_grep_finds_matches_past_former_file_total_and_line_limits(workspace: Path) -> None:
+    wide_line = b"x" * (1024 * 1024 + 5)
+    with (workspace / "a-big.txt").open("wb") as handle:
+        for _ in range(65):
+            handle.write(wide_line + b"\n")
+        handle.write(wide_line + b" needle here\n")
+    (workspace / "z-next.txt").write_text("needle again\n", encoding="utf-8")
+    result = make_tools(workspace).execute("Grep", {"pattern": "needle", "glob": "*.txt"})
+    data = ok(result)
+    assert data["truncated"] is False
+    assert [(row["path"], row["line"]) for row in data["matches"]] == [
+        ("a-big.txt", 66), ("z-next.txt", 1),
+    ]
+    assert data["matches"][0]["text"].endswith("needle here")
+
+
+def _search_request_text(tool: str, result: dict) -> str:
+    adapter = OpenAIModelAdapter(ModelEntry(
+        id="test/model", provider="test", protocol="openai",
+        base_url="https://example.com/v1", model="model", api_key_path=Path("test.env"),
+    ))
+    call = ToolCall("search-call", tool, {"pattern": "test"})
+    history = adapter.tool_results_message([call], [result])
+    return adapter.encode_history(history)[0]["content"]
+
+
+@pytest.mark.parametrize("before_timeout", [0, 3])
+def test_grep_timeout_delivers_partial_results_to_model(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, before_timeout: int,
 ) -> None:
-    monkeypatch.setattr(agent_tools, "MAX_GREP_TOTAL_SCAN_BYTES", 40)
-    (workspace / "one.txt").write_text("hit one\n" + "a" * 30)
-    (workspace / "two.txt").write_text("b" * 40 + "\nhit two\n")
+    # The search process must stop even while a regex call is still running.
+    monkeypatch.setattr(agent_tools, "SEARCH_TIMEOUT_SECONDS", 1.5)
+    monkeypatch.setattr(agent_tools, "MAX_GREP_MATCHES", 1)
+    (workspace / "slow.txt").write_text(
+        "hit\n" * before_timeout + "a" * 80 + "!\n", encoding="utf-8",
+    )
     tools = make_tools(workspace)
-    data = ok(tools.execute("Grep", {"pattern": "hit", "glob": "*.txt"}))
-    assert [m["path"] for m in data["matches"]] == ["one.txt"]
-    assert data["truncated"] is True
-    assert "note" in data
+    started = time.monotonic()
+    result = tools.execute("Grep", {"pattern": r"hit|^(a+)+$", "path": "slow.txt"})
+    assert time.monotonic() - started < 5
+    data = ok(result)
+    assert data["search_complete"] is False
+    assert data["timed_out"] is True and data["total_results"] == before_timeout
+    model_text = _search_request_text("Grep", result)
+    assert "Search incomplete" in model_text and "timed out" in model_text
+    if before_timeout:
+        assert "Line 1: hit" in model_text
+        assert data["saved_path"] in model_text and "offset: 2" in model_text
+        page = ok(tools.execute("Read", {"file_path": data["saved_path"], "offset": 2}))
+        assert [row["text"] for row in page["lines"]] == ["slow.txt:2: hit", "slow.txt:3: hit"]
+    else:
+        assert "No matches in the searched portion" in model_text
+
+
+def test_glob_timeout_keeps_found_paths(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(agent_tools, "SEARCH_TIMEOUT_SECONDS", 1.5)
+    (workspace / "0-hit.txt").touch()
+    (workspace / ("a" * 80 + "!")).touch()
+    pattern = "{0-hit.txt," + "a*" * 30 + "z}"
+    result = make_tools(workspace).execute("Glob", {"pattern": pattern})
+    data = ok(result)
+    assert data["paths"] == ["0-hit.txt"]
+    assert data["timed_out"] is True and data["search_complete"] is False
+    assert "Search incomplete" in _search_request_text("Glob", result)
+
+
+def test_grep_discards_invalid_utf8_hits_after_spilling(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(agent_tools, "MAX_GREP_MATCHES", 1)
+    (workspace / "a.txt").write_text("hit good a\n")
+    (workspace / "b.txt").write_bytes(b"hit good b\nhit good b second\n")
+    (workspace / "c.txt").write_bytes(b"hit bad\n" * 100 + b"\xff\n")
+    (workspace / "d.txt").write_text("hit good d\n")
+    result = make_tools(workspace).execute("Grep", {"pattern": "hit", "glob": "*.txt"})
+    data = ok(result)
+    assert data["total_results"] == 4
+    assert Path(data["saved_path"]).read_text().splitlines() == [
+        "a.txt:1: hit good a", "b.txt:1: hit good b", "b.txt:2: hit good b second",
+        "d.txt:1: hit good d",
+    ]
 
 
 def test_read_line_cap_truncated(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1215,10 +1307,10 @@ def test_grep_listing_caps_count_the_model_text(
     result = tools.execute("Grep", {"pattern": "重试", "path": "cjk.md"})
     data = ok(result)
     assert 0 < len(data["matches"]) < 300
-    assert data["note"] == "Stopped at the output size limit."
+    assert data["search_complete"] is True and data["total_results"] == 300
     assert data["truncated"] is True
-    counted = sum(agent_tools._match_bytes(m["line"], m["text"]) for m in data["matches"])
-    counted += agent_tools._listing_bytes(data["matches"][0]["path"])
+    counted = sum(match_bytes(m["line"], m["text"]) for m in data["matches"])
+    counted += listing_bytes(data["matches"][0]["path"])
     assert counted <= 700
     # the heading above the matches and the truncation notice ride on top
     model_bytes = len(tool_result_text("Grep", result_json(result)).encode("utf-8"))
@@ -1229,7 +1321,7 @@ def test_grep_listing_caps_count_the_model_text(
     monkeypatch.setattr(agent_tools, "MAX_GREP_OUTPUT_BYTES", 60)
     data = ok(tools.execute("Grep", {"pattern": "hit", "output_mode": "files_with_matches"}))
     assert 0 < len(data["files"]) < 20
-    assert sum(agent_tools._listing_bytes(path) for path in data["files"]) <= 60
+    assert sum(listing_bytes(path) for path in data["files"]) <= 60
     assert data["truncated"] is True
 
 
@@ -1244,8 +1336,8 @@ def test_glob_listing_cap_counts_the_model_text(
     data = ok(tools.execute("Glob", {"pattern": "*.txt"}))
     assert 0 < len(data["paths"]) < 50
     assert data["truncated"] is True
-    assert sum(agent_tools._listing_bytes(path) for path in data["paths"]) <= 200
-    assert data["note"] == f"Result truncated to the first {len(data['paths'])} matching paths."
+    assert sum(listing_bytes(path) for path in data["paths"]) <= 200
+    assert data["search_complete"] is True and data["total_results"] == 51
 
 
 def test_grep_match_line_up_to_2000_chars_is_shown_whole(workspace: Path) -> None:
@@ -1266,7 +1358,7 @@ def test_grep_match_line_up_to_2000_chars_is_shown_whole(workspace: Path) -> Non
 # ---- per-line cap and per-call skip budget -----------------------------------------------
 
 
-def test_read_and_grep_line_cap_truncated(workspace: Path, monkeypatch) -> None:
+def test_read_line_cap_does_not_limit_grep(workspace: Path, monkeypatch) -> None:
     monkeypatch.setattr(agent_tools, "MAX_LINE_BYTES", 64)
     (workspace / "one-line.txt").write_text("needle" + "x" * 200, encoding="utf-8")
     tools = make_tools(workspace)
@@ -1277,8 +1369,7 @@ def test_read_and_grep_line_cap_truncated(workspace: Path, monkeypatch) -> None:
     assert "per-line limit" in data["note"]
     grep = ok(tools.execute("Grep", {"pattern": "needle", "glob": "one-line.txt"}))
     assert [match["line"] for match in grep["matches"]] == [1]
-    assert grep["truncated"] is True
-    assert "per-line limit" in grep["note"]
+    assert grep["truncated"] is False
 
 
 def test_read_line_cap_preserves_line_numbering(
@@ -1310,7 +1401,7 @@ def test_read_skip_budget_returns_truncated_marker(
     assert "per-call limit" in data["note"]
 
 
-def test_read_and_grep_bounded_on_huge_single_line(workspace: Path) -> None:
+def test_read_caps_and_grep_matches_huge_single_line(workspace: Path) -> None:
     big = "needle" + "x" * (agent_tools.MAX_LINE_BYTES + 4096)
     (workspace / "huge.txt").write_text(big, encoding="utf-8")
     tools = make_tools(workspace)
@@ -1322,8 +1413,7 @@ def test_read_and_grep_bounded_on_huge_single_line(workspace: Path) -> None:
     grep = ok(tools.execute("Grep", {"pattern": "needle", "glob": "huge.txt"}))
     assert [match["line"] for match in grep["matches"]] == [1]
     assert len(grep["matches"][0]["text"]) <= agent_tools.MAX_MATCH_TEXT_CHARS + 1
-    assert grep["truncated"] is True
-    assert "note" in grep
+    assert grep["truncated"] is False
 
 
 # ---- tool selection and parameter validation ---------------------------------------------

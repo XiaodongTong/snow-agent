@@ -95,7 +95,7 @@ def side_spec(
             mode=mode,
             allowed=allowed_tools if allowed_tools is not None else READ_ONLY_TOOLS | {"Bash"},
             interactive=False,
-            history_lines=lookup.lines if lookup else None,
+            history_view=lookup,
         )
 
     def session_for_question(entry, tools, *, primer, thinking, **kwargs):

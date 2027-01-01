@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from .agent_evidence import EvidencePolicy
 from .agent_result_freshness import OBSERVED_TOOLS, Freshness, Observation, StaleResult
 from .agent_tool_params import canonical_arguments
-from .agent_tool_text import tool_envelope, tool_result_text
+from .agent_tool_text import search_continuation, tool_envelope, tool_result_text
 from .agent_usage import estimate_text_tokens
 from .model_messages import NeutralMessage, ToolCallPart, ToolResultPart
 from .web_search import DEFAULT_SEARCH_RESULTS
@@ -85,7 +85,7 @@ def _listing(name: str, data: dict) -> Excerpt | None:
     else:
         return None
     details = f"{name} returned {count} {kind}"
-    total = data.get("total")
+    total = data.get("total_results", data.get("total"))
     if type(total) is int and total >= count:
         details += f" of {total} total"
     elif data.get("truncated"):
@@ -296,8 +296,12 @@ def compact_results(
         if index >= newest_step:
             continue
         notes = [_details(part.name, data, excerpt)]
-        if data.get("truncated"):
+        if data.get("search_complete") is False:
+            notes.append("Search incomplete.")
+        elif data.get("truncated") and data.get("search_complete") is None:
             notes.append("Original result incomplete or truncated.")
+        if part.name in {"Glob", "Grep"} and (continuation := search_continuation(data)):
+            notes.append(continuation)
         notes.extend(str(note) for note in (data.get("note"), envelope.get("note")) if note)
         if stale is not None:
             stale_notes = _stale_notes(stale, excerpt, recall)

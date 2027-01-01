@@ -49,6 +49,7 @@ from .agent_plan import (
     parse_questions,
 )
 from .agent_project_instructions import ProjectInstructions
+from .agent_search import HistoryView
 from .agent_shell import fit_bash_notes
 from .agent_skills import (
     SUBAGENT_EXCLUDED_SKILLS,
@@ -61,7 +62,7 @@ from .agent_skills import (
 )
 from .agent_subagent_roles import SubagentRoles, load_subagent_roles
 from .agent_tool_schemas import HISTORY_SCHEMAS, TASK_STOP_SCHEMA
-from .agent_tools import FileChange, HistoryLines, WorkspaceTools
+from .agent_tools import FileChange, WorkspaceTools
 from .agent_web_tools import WebTools
 from .agent_worktree import (
     ENTER_WORKTREE_SCHEMA,
@@ -119,7 +120,7 @@ class AgentTools:
         excluded_skills: Collection[SkillExclusion] = (),
         mode: str = AUTO,
         interactive: bool = True,
-        history_lines: HistoryLines | None = None,
+        history_view: HistoryView | None = None,
         worktree: WorktreeContext | None = None,
     ) -> None:
         self._config_dir = resolve_config_dir(config_dir)
@@ -133,12 +134,13 @@ class AgentTools:
             InteractionChannel() if interactive else None
         )
         self._excluded_skills = _merge_exclusions(excluded_skills)
-        self._history_lines = history_lines
+        self._history_view = history_view
         self._turn_token: object | None = None
         self._worktree: WorktreeContext | None = worktree
         self._worktree_switch_blocker: Callable[[], str | None] | None = None
         self._workspace = WorkspaceTools(
-            root, read_guard=self._check_read_allowed, history_lines=history_lines,
+            root, read_guard=self._check_read_allowed, history_view=history_view,
+            config_dir=self._config_dir,
         )
         self.project = ProjectInstructions(self._workspace.root)
         self._workspace.set_instruction_hooks(self._authorize_write, self.project.scope_note)
@@ -170,7 +172,8 @@ class AgentTools:
             target_cwd,
             background=self._workspace.background,
             read_guard=self._check_read_allowed,
-            history_lines=self._history_lines,
+            history_view=self._history_view,
+            config_dir=self._config_dir,
         )
         new_project = ProjectInstructions(new_workspace.root)
         new_workspace.set_turn_token(self._turn_token)

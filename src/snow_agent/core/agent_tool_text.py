@@ -50,16 +50,46 @@ def _count(number: int, singular: str, plural: str | None = None) -> str:
     return f"{number} {singular if number == 1 else plural or singular + 's'}"
 
 
+def search_continuation(data: dict[str, Any]) -> str:
+    """Keep the result file and its Read cursor together in request text."""
+    saved = data.get("saved_path")
+    following = data.get("next")
+    if isinstance(saved, str) and type(following) is int:
+        return f"Search results saved to {saved}. Continue with Read at offset: {following}."
+    return ""
+
+
+def _search_text(lines: list[str], data: dict[str, Any], count: int) -> str:
+    status = []
+    note = data.get("note")
+    complete = data.get("search_complete")
+    if complete is False:
+        status.append("Search incomplete.")
+    elif complete is None and data.get("truncated") and note:
+        status.append("Search may be incomplete.")
+    if note:
+        status.append(str(note))
+    total = data.get("total_results")
+    if type(total) is int and total > count:
+        status.append(f"Showing {count} of {total} results found.")
+    elif complete is None and data.get("truncated") and not note and count:
+        return "\n".join([*lines, "", _TRUNCATED.format(count=count)])
+    elif complete is None and data.get("truncated") and not note:
+        status.append("Search may be incomplete.")
+    if continuation := search_continuation(data):
+        status.append(continuation)
+    if not status:
+        return "\n".join(lines)
+    # Keep completion and continuation visible even for a long inline page.
+    return "\n".join([" ".join(status), *lines])
+
+
 def _glob(data: dict[str, Any]) -> str:
     paths = [str(path) for path in data.get("paths") or []]
-    note = data.get("note")
-    if not paths:
-        # An empty listing says why when the pattern named a missing directory.
+    if not paths and not data.get("truncated"):
+        note = data.get("note")
         return f"No files found ({str(note).rstrip('.')})" if note else "No files found"
-    lines = list(paths)
-    if data.get("truncated"):
-        lines += ["", _TRUNCATED.format(count=len(paths))]
-    return "\n".join(lines)
+    return _search_text(paths, data, len(paths))
 
 
 def _grep(data: dict[str, Any]) -> str:
@@ -75,11 +105,11 @@ def _grep(data: dict[str, Any]) -> str:
                 current = item.get("path")
                 lines.append(f"{current}:")
             lines.append(f"  Line {item.get('line')}: {item.get('text', '')}")
+    elif data.get("truncated"):
+        lines = ["No matches in the searched portion."] if not data.get("total_results") else []
     else:
-        return "No matches found"
-    if data.get("truncated"):
-        lines += ["", _TRUNCATED.format(count=len(files or matches))]
-    return "\n".join(lines)
+        lines = ["No matches found"]
+    return _search_text(lines, data, len(files or matches))
 
 
 def _read(data: dict[str, Any]) -> str:

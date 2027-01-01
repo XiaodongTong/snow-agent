@@ -90,7 +90,30 @@ def test_grep() -> None:
             "truncated": True,
             "note": "Stopped at the 200-file limit.",
         },
-    ) == "Found 2 files\nsrc/a.py\nsrc/b.py\n\n" + _TRUNCATED.format(count=2)
+    ) == (
+        "Search may be incomplete. Stopped at the 200-file limit.\n"
+        "Found 2 files\nsrc/a.py\nsrc/b.py"
+    )
+
+
+def test_legacy_grep_reports_scan_limits_with_and_without_matches() -> None:
+    original = {
+        "files": [], "truncated": True, "note": "File 'large.txt' was not fully scanned.",
+    }
+    for matches in ([], [{"path": "small.txt", "line": 1, "text": "hit"}]):
+        rendered = text("Grep", {**original, "matches": matches})
+        assert "Search may be incomplete" in rendered
+        assert original["note"] in rendered
+    assert text("Grep", {**original, "matches": []}).endswith(
+        "No matches in the searched portion."
+    )
+
+
+def test_glob_renders_timeout_when_no_paths_were_found() -> None:
+    assert text("Glob", {
+        "paths": [], "truncated": True, "search_complete": False, "timed_out": True,
+        "note": "Search timed out after 30 seconds.",
+    }) == "Search incomplete. Search timed out after 30 seconds."
 
 
 def test_read() -> None:
