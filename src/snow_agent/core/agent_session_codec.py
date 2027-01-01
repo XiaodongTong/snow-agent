@@ -199,10 +199,8 @@ def deserialize_part(doc: Any) -> NeutralPart:
         raise _corrupt("A message part must be a JSON object.")
     ptype = doc.get("type")
     if ptype == "image":
-        if doc.get("media_type") != "image/png":
-            raise _corrupt("Unsupported image type.")
         try:
-            return ImagePart(doc.get("number"), doc.get("data"))
+            return ImagePart(doc.get("number"), doc.get("data"), doc.get("media_type"))
         except ValueError as err:
             raise _corrupt("Invalid image attachment.") from err
     if ptype == "text":

@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
+from .agent_image_normalization import (
+    MAX_BASE64_BYTES,
+    MAX_EDGE,
+    MAX_SOURCE_BYTES,
+    ImageTooLarge,
+    jpeg_dimensions,
+    normalize_png,
+)
+
+# Stored PNGs from older sessions were limited by decoded byte length.
+_LEGACY_PNG_BYTES = 5 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PNG_IHDR_PREFIX = PNG_SIGNATURE + b"\0\0\0\rIHDR"
 
@@ -19,8 +29,6 @@ def is_png_bytes(data: bytes) -> bool:
 
 def validate_png_bytes(raw: bytes) -> tuple[int, int]:
     """Validate PNG bytes against the image attachment rules; return ``(width, height)``."""
-    if len(raw) > MAX_IMAGE_BYTES:
-        raise ValueError("Expected a PNG up to 5 MiB.")
     if not raw.startswith(_PNG_IHDR_PREFIX):
         raise ValueError("Invalid PNG.")
     width, height = (int.from_bytes(raw[i : i + 4], "big") for i in (16, 20))
@@ -34,7 +42,7 @@ class ImagePart:
     number: int
     data: str = field(repr=False)
     type: str = field(default="image", init=False)
-    media_type: str = field(default="image/png", init=False)
+    media_type: str = "image/png"
     width: int = field(init=False, compare=False)
     height: int = field(init=False, compare=False)
     size_bytes: int = field(init=False, compare=False)
@@ -43,10 +51,18 @@ class ImagePart:
     def __post_init__(self) -> None:
         if type(self.number) is not int or self.number < 1:
             raise ValueError("Invalid image number.")
-        if not isinstance(self.data, str) or len(self.data) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
-            raise ValueError("Expected a PNG up to 5 MiB.")
+        # History and IPC already contain the chosen bytes. Never re-encode them.
+        if not isinstance(self.data, str) or len(self.data) > 4 * ((_LEGACY_PNG_BYTES + 2) // 3):
+            raise ValueError("Invalid image data.")
         raw = base64.b64decode(self.data, validate=True)
-        width, height = validate_png_bytes(raw)
+        if self.media_type == "image/png" and len(raw) <= _LEGACY_PNG_BYTES:
+            width, height = validate_png_bytes(raw)
+        elif self.media_type == "image/jpeg" and len(self.data) <= MAX_BASE64_BYTES:
+            width, height = jpeg_dimensions(raw)
+            if max(width, height) > MAX_EDGE:
+                raise ValueError("Oversized JPEG attachment.")
+        else:
+            raise ValueError("Invalid image attachment.")
         # A rough patch count for local budgeting. Actual usage comes from the provider.
         patches = ((width + 31) // 32) * ((height + 31) // 32)
         object.__setattr__(self, "width", width)
@@ -72,38 +88,36 @@ class PngReadError(ValueError):
         self.message = message
 
 
-def read_png_bytes(target: Path, rel: str, st_size: int) -> bytes:
-    """Read and validate one local PNG file within ``MAX_IMAGE_BYTES``."""
-    if st_size > MAX_IMAGE_BYTES:
-        raise PngReadError(
-            "image_too_large",
-            f"Image {rel!r} is {st_size} bytes, exceeding the"
-            f" {MAX_IMAGE_BYTES}-byte (5 MiB) limit.",
-        )
+def _check_source_size(size: int) -> None:
+    if size > MAX_SOURCE_BYTES:
+        raise ImageTooLarge(f"PNG source exceeds {MAX_SOURCE_BYTES // (1024 * 1024)} MiB.")
+
+
+def png_image_part(number: int | Callable[[], int], raw: bytes) -> ImagePart:
+    """Normalize a fresh attachment before allocating its label."""
+    _check_source_size(len(raw))
+    payload = normalize_png(raw, *validate_png_bytes(raw))
+    media_type = "image/png" if is_png_bytes(payload) else "image/jpeg"
+    return ImagePart(
+        number() if callable(number) else number,
+        base64.b64encode(payload).decode("ascii"),
+        media_type,
+    )
+
+
+def read_png_image(target: Path, rel: str, st_size: int, number: Callable[[], int]) -> ImagePart:
+    """Read a bounded source file and return the exact attachment sent to the model."""
     try:
+        _check_source_size(st_size)
         with open(target, "rb") as handle:
-            raw = handle.read(MAX_IMAGE_BYTES + 1)
+            raw = handle.read(MAX_SOURCE_BYTES + 1)
+        return png_image_part(number, raw)
     except OSError as err:
         raise PngReadError("io_error", f"Cannot open {rel!r} for reading.") from err
-    if len(raw) > MAX_IMAGE_BYTES:
-        raise PngReadError(
-            "image_too_large",
-            f"Image {rel!r} exceeds the {MAX_IMAGE_BYTES}-byte (5 MiB) limit.",
-        )
-    try:
-        validate_png_bytes(raw)
+    except ImageTooLarge as err:
+        raise PngReadError("image_too_large", f"Image {rel!r}: {err}") from err
     except ValueError as err:
-        raise PngReadError(
-            "invalid_image",
-            f"File {rel!r} is not a valid PNG image: {err}",
-        ) from err
-    return raw
-
-
-def png_image_part(number: int, raw: bytes) -> ImagePart:
-    """Validate raw PNG bytes and wrap them as an :class:`ImagePart`."""
-    validate_png_bytes(raw)
-    return ImagePart(number, base64.b64encode(raw).decode("ascii"))
+        raise PngReadError("invalid_image", f"File {rel!r} is not a valid PNG image.") from err
 
 
 def png_read_data(

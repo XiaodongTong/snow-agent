@@ -67,9 +67,8 @@ from .agent_images import (
     ImagePart,
     PngReadError,
     is_png_bytes,
-    png_image_part,
     png_read_data,
-    read_png_bytes,
+    read_png_image,
 )
 from .agent_project_instructions import note_access
 from .agent_shell import BashTool, RunBashLimits, fit_bash_notes
@@ -1116,12 +1115,11 @@ class WorkspaceTools:
         if tool_cancelled():
             raise ToolFailure("cancelled", "Reading stopped.")
         try:
-            raw = read_png_bytes(target, rel, st.st_size)
+            image = read_png_image(target, rel, st.st_size, self._next_image_number)
         except PngReadError as err:
             raise ToolFailure(err.code, err.message) from err
         if tool_cancelled():
             raise ToolFailure("cancelled", "Reading stopped.")
-        image = png_image_part(self._next_image_number(), raw)
         self._set_last_images((image,))
         return self.annotate_scope(png_read_data(rel, image, offset=offset, limit=limit), target)
 

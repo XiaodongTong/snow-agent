@@ -119,7 +119,7 @@ def _read_image(data: dict) -> ImageRead | None:
     width, height, size = data.get("width"), data.get("height"), data.get("bytes")
     if (
         path is None
-        or data.get("media_type") != "image/png"
+        or data.get("media_type") not in ("image/png", "image/jpeg")
         or "lines" in data
         or type(width) is not int
         or width < 1

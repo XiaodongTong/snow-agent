@@ -10,6 +10,7 @@ import subprocess
 from dataclasses import replace
 
 import pytest
+from PIL import Image
 from textual import events
 
 from _agent_tui_harness import (
@@ -21,6 +22,7 @@ from _agent_tui_harness import (
     transcript,
     wait_until,
 )
+from snow_agent.core import chat_wire
 from snow_agent.core.agent_context import message_tokens
 from snow_agent.core.agent_events import TurnFinished
 from snow_agent.core.agent_evidence import EvidencePolicy
@@ -165,8 +167,32 @@ def test_clipboard_adapter(monkeypatch):
     with pytest.raises(clipboard.ClipboardError, match="Invalid"):
         clipboard.read_image(2)
     result(b"", 2)
-    with pytest.raises(clipboard.ClipboardError, match="5 MiB"):
+    with pytest.raises(clipboard.ClipboardError, match="64 MiB"):
         clipboard.read_image(2)
+
+
+def test_paste_and_read_share_one_normalized_attachment(tmp_path, monkeypatch):
+    path = tmp_path / "pasted-image-123.png"
+    Image.new("RGB", (2400, 900)).save(path, compress_level=0)
+    raw = path.read_bytes()
+    assert len(raw) > 5 * 1024 * 1024
+    monkeypatch.setattr(clipboard.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(clipboard, "_command", lambda: ["xclip"])
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0, raw)
+    )
+    tools = WorkspaceTools(tmp_path)
+    assert tools.execute("Read", {"file_path": path.name})["ok"]
+    (image,) = tools.take_last_images()
+    assert clipboard.read_image(1) == clipboard.read_terminal_image(1, path) == image
+    assert (image.width, image.height, image.media_type) == (2000, 750, "image/jpeg")
+    text = ImagePrompt(image.label, (ImageSpan(0, image),))
+    restored = chat_wire.unpack(chat_wire.pack(text))
+    assert images_of(restored) == images_of(text)
+    message = neutral_user_message(restored)
+    assert deserialize_message(serialize_message(message)) == message
+    pending = PendingRequest(Recovery("minute"), (message,), (), text, "auto")
+    assert decode_pending(encode_pending(pending)).messages == (message,)
 
 
 def test_restore_recovery_summary_and_public_history(tmp_path):

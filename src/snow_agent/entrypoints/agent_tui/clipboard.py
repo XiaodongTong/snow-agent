@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import os
 import re
 import shutil
@@ -14,7 +13,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from ...core import platform_fs as fs
-from ...core.agent_images import MAX_IMAGE_BYTES, ImagePart
+from ...core.agent_image_normalization import MAX_SOURCE_BYTES, ImageTooLarge
+from ...core.agent_images import ImagePart, png_image_part
 
 # AppKit also handles screenshots offered only as TIFF. Write binary data
 # directly to stdout so neither shell quoting nor text decoding touches it.
@@ -92,7 +92,7 @@ def read_terminal_image(number: int, path: Path) -> ImagePart:
         with os.fdopen(fs.open_regular(path, os.O_RDONLY), "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ClipboardError("Expected a regular PNG file. Try ctrl+v.")
-            data = stream.read(MAX_IMAGE_BYTES + 1)
+            data = stream.read(MAX_SOURCE_BYTES + 1)
     except (OSError, RuntimeError):
         raise ClipboardError("Cannot read the terminal's temporary image. Try ctrl+v.") from None
     return _png(number, data)
@@ -113,7 +113,7 @@ def _command() -> list[str]:
 
 def read_image(number: int) -> ImagePart | None:
     command = _command()
-    command[-1] = command[-1].replace("MAX_BYTES", str(MAX_IMAGE_BYTES))
+    command[-1] = command[-1].replace("MAX_BYTES", str(MAX_SOURCE_BYTES))
     try:
         result = subprocess.run(
             command,
@@ -127,7 +127,7 @@ def read_image(number: int) -> ImagePart | None:
     except (OSError, subprocess.TimeoutExpired):
         raise ClipboardError("Could not read the system clipboard.") from None
     if result.returncode == 2:
-        raise ClipboardError("Clipboard image exceeds 5 MiB. Copy a smaller image.")
+        raise ClipboardError(f"Clipboard image exceeds {MAX_SOURCE_BYTES // (1024 * 1024)} MiB.")
     if result.returncode and command[0] not in ("wl-paste", "xclip"):
         raise ClipboardError("Could not read the clipboard image.")
     if result.returncode or not result.stdout:
@@ -136,9 +136,9 @@ def read_image(number: int) -> ImagePart | None:
 
 
 def _png(number: int, data: bytes) -> ImagePart:
-    if len(data) > MAX_IMAGE_BYTES:
-        raise ClipboardError("Clipboard image exceeds 5 MiB. Copy a smaller image.")
     try:
-        return ImagePart(number, base64.b64encode(data).decode("ascii"))
+        return png_image_part(number, data)
+    except ImageTooLarge as err:
+        raise ClipboardError(f"{err} Copy a smaller image.") from None
     except ValueError:
         raise ClipboardError("Invalid clipboard image. Try copying a PNG screenshot.") from None

@@ -24,7 +24,7 @@ from .errors import SnowError
 from .runtime_exec import module_command
 
 MAX_LINE = 16 * 1024 * 1024
-# Commands may carry several individually validated 5 MiB PNGs as base64.
+# Commands may carry several individually validated Base64 image attachments.
 MAX_COMMAND = 64 * 1024 * 1024
 
 

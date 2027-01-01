@@ -10,19 +10,27 @@ import json
 import struct
 import zlib
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import httpx2
 import pytest
+from PIL import Image
 
-from snow_agent.core import model_anthropic, model_openai, model_openai_responses
+from snow_agent.core import (
+    agent_image_normalization,
+    model_anthropic,
+    model_openai,
+    model_openai_responses,
+)
 from snow_agent.core.agent_capability_tools import AgentTools
 from snow_agent.core.agent_context import message_tokens, prepare_request
 from snow_agent.core.agent_events import CompactionProgress, TurnFinished
 from snow_agent.core.agent_evidence import EvidencePolicy
 from snow_agent.core.agent_history import HistoryView
-from snow_agent.core.agent_images import MAX_IMAGE_BYTES, ImagePart, png_image_part
+from snow_agent.core.agent_image_normalization import MAX_BASE64_BYTES, MAX_SOURCE_BYTES
+from snow_agent.core.agent_images import ImagePart, png_image_part
 from snow_agent.core.agent_loop import AgentSession
 from snow_agent.core.agent_result_compaction import compact_results
 from snow_agent.core.agent_result_freshness import Freshness, Observation
@@ -50,6 +58,7 @@ from snow_agent.core.model_messages import (
     ToolResultPart,
     neutral_tool_results,
     neutral_user_message,
+    normalize_neutral_message,
 )
 from snow_agent.entrypoints.agent_tui.tool_render import render_tool_finished
 from test_agent_compaction import response_bytes
@@ -116,7 +125,8 @@ def test_read_schema_matches_whole_png_attachment(tmp_path: Path) -> None:
     read = next(schema for schema in tools.schemas() if schema["name"] == "Read")
     description = read["description"]
     assert "UTF-8" in description and "PNG" in description
-    assert "5 MiB" in description and MAX_IMAGE_BYTES == 5 * 1024 * 1024
+    assert "5 MiB of Base64" in description and "2000x2000" in description
+    assert "JPEG" in description and MAX_BASE64_BYTES == 5 * 1024 * 1024
     assert "offset and limit apply only to text" in description
 
     raw = _make_png()
@@ -202,13 +212,21 @@ def test_read_png_validation_errors_and_binary_fallback(tmp_path: Path) -> None:
     (ws / "corrupt.png").write_bytes(b"not actually a png")
     raw_valid = _make_png(8, 8)
     (ws / "truncated.png").write_bytes(raw_valid[:-16])  # missing IEND
-    (ws / "oversized.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * MAX_IMAGE_BYTES)
-    (ws / "oversized_magic").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * MAX_IMAGE_BYTES)
+    for name in ("oversized.png", "oversized_magic"):
+        with (ws / name).open("wb") as stream:
+            stream.write(raw_valid)
+            stream.truncate(MAX_SOURCE_BYTES + 1)
+    # Valid headers with corrupt compressed pixels must also fail before numbering.
+    (ws / "bad_pixels.png").write_bytes(raw_valid.replace(b"IDAT", b"xDAT"))
+    bomb = _make_png()[:16] + struct.pack(">II", 100000, 100000) + raw_valid[24:]
+    (ws / "bomb.png").write_bytes(bomb)
     (ws / "other.bin").write_bytes(b"\xff\xfe\x00binary")
 
     tools = WorkspaceTools(ws)
     for name, expected_code in (
         ("corrupt.png", "invalid_image"),
+        ("bad_pixels.png", "invalid_image"),
+        ("bomb.png", "image_too_large"),
         ("truncated.png", "invalid_image"),
         ("oversized.png", "image_too_large"),
         ("oversized_magic", "image_too_large"),
@@ -253,6 +271,104 @@ def test_read_image_text_rendering_and_tui_summary(tmp_path: Path) -> None:
     expanded_text = "\n".join(str(row[0]) for row in expanded)
     assert "shot.png" in compact_text
     assert img.data not in compact_text and img.data not in expanded_text
+
+
+def _padded_png(raw: bytes, length: int) -> bytes:
+    # A private ancillary chunk lets us exercise exact Base64 thresholds.
+    padding = _png_chunk(b"paDd", bytes(length - len(raw) - 12))
+    return raw[:-12] + padding + raw[-12:]
+
+
+def test_opportunistic_jpeg_thresholds_and_no_size_regression() -> None:
+    threshold = 384 * 1024 * 3 // 4
+    for raw in (
+        _padded_png(_make_png(512, 256), threshold),
+        _padded_png(_make_png(512, 128), threshold + 1),
+    ):
+        assert base64.b64decode(png_image_part(1, raw).data) == raw
+    opaque = _padded_png(_make_png(512, 129), threshold + 1)
+    image = png_image_part(1, opaque)
+    assert image.media_type == "image/jpeg" and image.size_bytes < len(opaque)
+    assert (image.width, image.height) == (512, 129)
+
+    # A high-frequency pattern compresses better as PNG than as JPEG.
+    pattern = Image.frombytes("L", (1600, 1600), b"\x00\xff" * (800 * 1600))
+    buf = BytesIO()
+    pattern.save(buf, "PNG")
+    raw = _padded_png(buf.getvalue(), threshold + 1)
+    assert base64.b64decode(png_image_part(2, raw).data) == raw
+
+
+def test_transparency_sampling_and_png_first_resize() -> None:
+    for alpha, expected in ((249, "image/png"), (250, "image/jpeg")):
+        source = Image.new("RGBA", (512, 256), (20, 40, 60, alpha))
+        buf = BytesIO()
+        source.save(buf, "PNG", compress_level=0)
+        raw = buf.getvalue()
+        image = png_image_part(1, raw)
+        assert image.media_type == expected
+        if alpha == 249:
+            assert base64.b64decode(image.data) == raw
+
+    palette = Image.new("P", (1001, 4000), 0)
+    buf = BytesIO()
+    palette.save(buf, "PNG", transparency=0)
+    image = png_image_part(2, buf.getvalue())
+    assert image.media_type == "image/png" and (image.width, image.height) == (501, 2000)
+    with Image.open(BytesIO(base64.b64decode(image.data))) as resized:
+        assert resized.convert("RGBA").getpixel((0, 0))[3] == 0
+    thin = png_image_part(3, _make_png(8000, 1))
+    assert (thin.width, thin.height, thin.media_type) == (2000, 1, "image/png")
+
+
+def test_base64_limit_and_quality_before_further_downscaling(monkeypatch) -> None:
+    # The original small PNG fits in binary but exceeds 5 MiB on the wire.
+    raw = _padded_png(_make_png(256, 128), MAX_BASE64_BYTES * 3 // 4 + 1)
+    image = png_image_part(1, raw)
+    assert image.media_type == "image/png" and len(image.data) <= MAX_BASE64_BYTES
+    assert (image.width, image.height) == (256, 128)
+
+    # Force all encoders at the first resolution to exceed the wire budget.
+    attempts = []
+    encode = agent_image_normalization._encode
+
+    def limited(frame, quality):
+        attempts.append((frame.size, quality))
+        if frame.size == (2000, 1000):
+            return raw
+        return encode(frame, quality)
+
+    monkeypatch.setattr(agent_image_normalization, "_encode", limited)
+    image = png_image_part(2, _make_png(2200, 1100))
+    assert attempts == [((2000, 1000), q) for q in (80, 70, 55, 40, None)] + [((1500, 750), 80)]
+    assert (image.width, image.height, image.media_type) == (1500, 750, "image/jpeg")
+
+
+def test_read_large_source_and_replay_stored_attachments(tmp_path: Path) -> None:
+    raw = _padded_png(_make_png(1800, 1200), 6 * 1024 * 1024)
+    path = tmp_path / "frame.png"
+    path.write_bytes(raw)
+    tools = WorkspaceTools(tmp_path)
+    result = tools.execute("Read", {"file_path": path.name})
+    (image,) = tools.take_last_images()
+    assert len(image.data) <= MAX_BASE64_BYTES
+    assert result == _image_read_envelope(path.name, image)
+    assert (image.media_type, image.width, image.height) == ("image/jpeg", 1800, 1200)
+    assert path.read_bytes() == raw
+    assert "1800x1200, image/jpeg" in tool_result_text("Read", result_json(result))
+    call = ToolCall("call", "Read", {"file_path": path.name})
+    (msg,) = neutral_tool_results([call], [result], [(image,)])
+    encoded = serialize_message(msg)
+    assert deserialize_message(encoded) == msg
+    assert image.data not in json.dumps(message_to_public_dict(msg))
+    with pytest.raises(SnowError, match="Invalid image"):
+        deserialize_message(encoded.replace("image/jpeg", "image/png"))
+    # Legacy sessions may carry a PNG whose encoded size exceeds today's limit.
+    old = _padded_png(_make_png(2500, 32), 4 * 1024 * 1024)
+    legacy = ImagePart(1, base64.b64encode(old).decode("ascii"))
+    original = NeutralMessage("user", (legacy,))
+    assert deserialize_message(serialize_message(original)) == original
+    assert png_image_part(1, old).width == 2000
 
 
 # ---- 2. Protocol encoding across all 3 adapters -----------------------------
@@ -573,7 +689,7 @@ def test_agent_session_end_to_end_parallel_read_png_and_text(
     browser_dir.mkdir(parents=True)
 
     raw_a = _make_png(200, 100, (10, 20, 30))
-    raw_b = _make_png(300, 150, (200, 100, 50))
+    raw_b = _make_png(2400, 1200, (200, 100, 50))
     (ws / "a.png").write_bytes(raw_a)
     (ws / "readme.txt").write_text("hello world\n", encoding="utf-8")
     shot_b = browser_dir / "b.png"
@@ -620,24 +736,31 @@ def test_agent_session_end_to_end_parallel_read_png_and_text(
     assert isinstance(p_t, ToolResultPart) and p_t.images == ()
     assert isinstance(p_b, ToolResultPart) and len(p_b.images) == 1
     assert p_a.images[0].data == base64.b64encode(raw_a).decode("ascii")
-    assert p_b.images[0].data == base64.b64encode(raw_b).decode("ascii")
+    frame = p_b.images[0]
+    assert (frame.width, frame.height, frame.media_type) == (2000, 1000, "image/jpeg")
+    assert frame.estimated_tokens == 63 * 32
+    assert frame.data != base64.b64encode(raw_b).decode("ascii")
     assert p_a.images[0].data not in p_a.content
     assert p_b.images[0].data not in p_b.content
 
     # Check the second wire request carried both images properly.
     second_req = requests[1]
     b64_a = base64.b64encode(raw_a).decode("ascii")
-    b64_b = base64.b64encode(raw_b).decode("ascii")
+    b64_b = frame.data
     if protocol == "messages":
         tool_blocks = second_req["messages"][-1]["content"]
         assert tool_blocks[0]["content"][1]["source"]["data"] == b64_a
         assert isinstance(tool_blocks[1]["content"], str)
-        assert tool_blocks[2]["content"][1]["source"]["data"] == b64_b
+        assert tool_blocks[2]["content"][1]["source"] == {
+            "type": "base64", "media_type": "image/jpeg", "data": b64_b,
+        }
+        decoded = normalize_neutral_message(second_req["messages"][-1])
+        assert decoded[2].parts[0].images[0].data_url == frame.data_url
     elif protocol == "responses":
         outputs = [i for i in second_req["input"] if i.get("type") == "function_call_output"]
         assert outputs[0]["output"][1]["image_url"] == f"data:image/png;base64,{b64_a}"
         assert isinstance(outputs[1]["output"], str)
-        assert outputs[2]["output"][1]["image_url"] == f"data:image/png;base64,{b64_b}"
+        assert outputs[2]["output"][1]["image_url"] == f"data:image/jpeg;base64,{b64_b}"
     else:
         msgs = second_req["messages"]
         assert msgs[-1]["role"] == "user"
@@ -645,7 +768,7 @@ def test_agent_session_end_to_end_parallel_read_png_and_text(
         assert msgs[-3]["role"] == "tool" and isinstance(msgs[-3]["content"], str)
         assert msgs[-2]["role"] == "tool" and isinstance(msgs[-2]["content"], str)
         urls = [b["image_url"]["url"] for b in msgs[-1]["content"] if b["type"] == "image_url"]
-        assert urls == [f"data:image/png;base64,{b64_a}", f"data:image/png;base64,{b64_b}"]
+        assert urls == [f"data:image/png;base64,{b64_a}", f"data:image/jpeg;base64,{b64_b}"]
 
 
 # ---- 4. Persistence, backward compatibility, evidence & budgeting -----------
@@ -799,11 +922,11 @@ def test_context_budget_counts_tool_result_image_tokens() -> None:
     assert req_with.budget.input_tokens - req_without.budget.input_tokens == img.estimated_tokens
 
 
-# ---- 5. Compaction & freshness strip old consumed screenshots ---------------
+# ---- 5. Compaction & freshness preserve screenshot prefixes ---------------
 
 
-def test_compaction_strips_old_consumed_images_and_keeps_latest() -> None:
-    raw_old = _make_png(1280, 720, (10, 10, 10))
+def test_compaction_preserves_every_screenshot_and_protocol_prefix() -> None:
+    raw_old = _make_png(2560, 1440, (10, 10, 10))
     raw_mid = _make_png(1280, 720, (20, 20, 20))
     raw_new = _make_png(1280, 720, (30, 30, 30))
     img_old = png_image_part(1, raw_old)
@@ -835,37 +958,12 @@ def test_compaction_strips_old_consumed_images_and_keeps_latest() -> None:
         cancelled=lambda: False,
     )
 
-    # Both older consumed screenshot reads (msg 2 and msg 4) have images stripped!
-    assert set(replacements) == {2, 4}
-    for idx in (2, 4):
-        part = replacements[idx].parts[0]
-        assert isinstance(part, ToolResultPart)
-        assert part.images == ()
-        assert part.request_text is not None
-        assert "shot.png" in part.request_text
-        assert "1280x720" in part.request_text
-        assert "omitted" in part.request_text.lower()
-        assert img_old.data not in part.request_text
-        assert img_mid.data not in part.request_text
-
-    # msg 2 notes that shot.png was read again at msg 4.
-    assert "[msg:4]" in replacements[2].parts[0].request_text
-
-    # Latest screenshot (msg 6) stays untouched with its ImagePart intact!
-    assert 6 not in replacements
-    assert messages[6].parts[0].images == (img_new,)
-
-    # Original neutral history is completely untouched.
-    assert messages[2].parts[0].images == (img_old,)
-    assert messages[4].parts[0].images == (img_mid,)
-
-    # Prepared request drops token count substantially and emits ZERO base64 for old images
-    # across all 3 protocol encoders.
+    assert replacements == {}
     raw_req = prepare_request(messages, (), primer_count=0, context_window=4000)
     compacted_req = prepare_request(
         messages, (), primer_count=0, context_window=4000, replacements=replacements
     )
-    assert raw_req.budget.input_tokens - compacted_req.budget.input_tokens > 1600
+    assert raw_req.budget == compacted_req.budget
 
     for adapter in (
         OpenAIModelAdapter(ENTRY),
@@ -873,9 +971,8 @@ def test_compaction_strips_old_consumed_images_and_keeps_latest() -> None:
         AnthropicModelAdapter(replace(ENTRY, protocol="anthropic")),
     ):
         wire = json.dumps(adapter.encode_history(compacted_req.messages))
-        assert img_old.data not in wire
-        assert img_mid.data not in wire
-        assert img_new.data in wire
+        assert wire == json.dumps(adapter.encode_history(raw_req.messages))
+        assert all(wire.count(img.data) == 1 for img in (img_old, img_mid, img_new))
 
 
 def test_freshness_detects_reread_and_removed_image() -> None:
@@ -908,10 +1005,10 @@ def test_freshness_detects_reread_and_removed_image() -> None:
     assert any("removed" in fact and "[msg:5]" in fact for fact in stale.facts)
 
 
-def test_agent_session_auto_compaction_strips_old_screenshots(
+def test_agent_session_auto_compaction_shortens_text_and_preserves_screenshots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Automatic compaction triggers on screenshot tokens and strips old images."""
+    """Exercise the actual local reduction path with a large text result and four frames."""
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     imgs = [png_image_part(i, _make_png(1280, 720, (i * 20, 40, 80))) for i in range(1, 5)]
     calls = [ToolCall(f"c{i}", "Read", {"file_path": f"shot_{i}.png"}) for i in range(1, 5)]
@@ -923,6 +1020,16 @@ def test_agent_session_auto_compaction_strips_old_screenshots(
                 [call], [_image_read_envelope(call.arguments["file_path"], img)], [(img,)]
             )
         )
+    text_call = ToolCall("log", "Read", {"file_path": "log.txt"})
+    initial.append(_call_msg(text_call))
+    log = {
+        "path": "log.txt",
+        "start_line": 1,
+        "lines": [{"line": i, "text": "a" * 500} for i in range(1, 101)],
+        "total_lines": 100,
+        "truncated": False,
+    }
+    initial.extend(neutral_tool_results([text_call], [{"ok": True, "data": log}]))
     initial.append(NeutralMessage("assistant", (TextPart("Checked all 4 pages."),)))
 
     requests: list[dict[str, Any]] = []
@@ -933,13 +1040,11 @@ def test_agent_session_auto_compaction_strips_old_screenshots(
             self.reply(200, "text/event-stream", response_bytes("messages", "All clear."))
 
     with _loopback(Handler) as url:
-        # Four screenshots (3680 tokens) plus tools (~2000) exceed 80% of
-        # the window. Without the images, leave room below the 60% target.
         entry = replace(
             ENTRY,
             base_url=url + "/v1",
             protocol="anthropic",
-            context_window=6000,
+            context_window=18000,
         )
         session = AgentSession(entry, AgentTools(tmp_path), initial_history=tuple(initial))
         session._adapter = AnthropicModelAdapter(entry)
@@ -947,12 +1052,13 @@ def test_agent_session_auto_compaction_strips_old_screenshots(
 
     assert isinstance(events[-1], TurnFinished)
     compactions = [e for e in events if isinstance(e, CompactionProgress)]
-    assert any(e.status == "reduced" and e.reduced_results == 4 for e in compactions)
+    assert any(e.status == "reduced" and e.reduced_results == 1 for e in compactions)
     assert session.usage_snapshot.summary_requests == 0
     wire = json.dumps(requests[0])
+    assert "Snow compacted Read result" in wire
     for img in imgs:
-        assert img.data not in wire
+        assert wire.count(img.data) == 1
     # Original session history retains all ImageParts untouched.
     tool_msgs = [m for m in session.conversation_history if m.role == "tool"]
-    assert [m.parts[0].images[0] for m in tool_msgs] == imgs
+    assert [img for m in tool_msgs for img in m.parts[0].images] == imgs
 

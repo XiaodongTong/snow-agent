@@ -360,11 +360,13 @@ def _anthropic_tool_result_part(block: Mapping[str, Any]) -> ToolResultPart:
                 if (
                     isinstance(source, Mapping)
                     and source.get("type") == "base64"
-                    and source.get("media_type") == "image/png"
+                    and source.get("media_type") in ("image/png", "image/jpeg")
                     and isinstance(source.get("data"), str)
                 ):
                     try:
-                        images.append(ImagePart(len(images) + 1, source["data"]))
+                        images.append(
+                            ImagePart(len(images) + 1, source["data"], source["media_type"])
+                        )
                     except ValueError:
                         pass
         content = "\n".join(texts)

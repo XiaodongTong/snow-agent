@@ -84,13 +84,13 @@ def _grep(data: dict[str, Any]) -> str:
 
 def _read(data: dict[str, Any]) -> str:
     path = data.get("path", "")
-    if data.get("media_type") == "image/png" and "lines" not in data:
+    if data.get("media_type") in ("image/png", "image/jpeg") and "lines" not in data:
         meta: list[str] = []
         width = data.get("width")
         height = data.get("height")
         if type(width) is int and type(height) is int:
             meta.append(f"{width}x{height}")
-        meta.append("image/png")
+        meta.append(data["media_type"])
         size = data.get("bytes")
         if type(size) is int:
             meta.append(f"{size} bytes")
