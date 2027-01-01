@@ -563,6 +563,7 @@ class AgentSession:
         if self._rule_loader is not None:
             self._rules = self._rule_loader()
             self._write_primer()
+        transport = TransportRetries.from_config(getattr(self._tools, "config_dir", None))
         if pending is not None:
             self.set_mode(pending.mode)
         self._running = True
@@ -697,7 +698,6 @@ class AgentSession:
             request_no = sum(m.role == "assistant" for m in pending.messages) if pending else 0
             retry_at = recovery.retry_at if recovery is not None else None
             report_retry = False
-            transport = TransportRetries()
             continuation = pending.continuation if pending else ResponseContinuation()
             if resuming:
                 await save_boundary()

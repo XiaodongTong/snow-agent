@@ -992,8 +992,8 @@ tag: blue
 - 推理状态随会话、未完成轮次和限额续接记录保存。Chat Completions 带工具时逐条回传同来源助手消息实际收到的 `reasoning_content` 文本和 `reasoning_details` 数组。使用自定义中转站或模型别名时无需额外配置。网关明确拒绝其中某个字段时，Snow 仅在本次请求中省略该字段重试。Responses 使用原生加密项续接。旧会话中来源不明的推理只保留在本地。`agent sessions show --messages` 可查看原有思考文本，导出不含结构化推理数组、Responses 加密项和内部来源指纹。
 - **输出上限与续写**。Anthropic 的 `stop_reason=max_tokens`、Chat Completions 的 `finish_reason=length`、Responses 的 `status=incomplete` 且 `incomplete_details.reason=max_output_tokens` 都表示触及输出上限。前两次连续触顶时，Snow 保留有效正文和已配对的工具结果。没有工具结果时，下一次请求附加一条内部用户消息。若本次响应留下正文，提示模型从中断处继续、简短思考、拆分剩余工作，省去道歉、回顾和重复。若本次响应在给出正文或工具调用前就触顶，提示模型本次推理不在上下文中，要求立即调用工具或给出简短回答。限额暂停后恢复时沿用相应提示。内部提示与仅有思考的截断响应不写入会话历史，所有请求都计入用量。连续的正文片段按顺序拼接为答复，工具调用前的说明保留在会话中。
 - 触顶响应内的完整工具调用照常执行，参数截断的调用不执行，能配对时以 `tool_arguments_truncated` 反馈给模型，要求拆成更小的调用并重新提供完整 JSON。工具结果直接驱动下一次请求。连续第三次触顶时，在执行该响应中的工具前停止并返回 `model_response_truncated`。已执行的文件改动仍列在 `error.details.files`。收到未触顶的完整响应后重新计数，传输重试不计数，模型限流暂停与恢复沿用计数。未触顶且没有有效正文或工具调用的响应直接报 `model_empty_response`。
-- 当前模型请求遇到 HTTP 529 时，Snow 在本轮内按 1、2、4 秒退避重试。断流、缺少完成信号、连接被拒、协议错误或读错误按 0.05、0.25、0.7 秒退避。两类故障共用 3 次重试机会，按本次故障和重试序号选择等待时间。请求成功后，下一步重新计数。鉴权、限额、其他 HTTP 状态、停顿或连接超时、上下文超限按各自规则处理。
-- 重试沿用已配对的工具结果和本轮进度，不重放已执行的工具，也不执行未完成响应中的工具调用。取消会停止等待和重试，Steer 会立即结束等待并随下一次请求发出。重试期间不打印错误，未打印的思考和回答片段会被丢弃，已写入终端的行保留。耗尽重试后报告最后一次错误，若仍为 HTTP 529，错误中会注明重试次数。
+- 当前模型请求遇到 HTTP 529 时，Snow 默认在本轮内按 1、2、4 秒退避重试。断流、缺少完成信号、连接被拒、协议错误或读错误默认按 2、4、8 秒退避。两类故障共用 3 次重试机会，按本次故障和重试序号选择等待时间。可在主配置 `config.yaml` 中设置 `agent.transport_retry_timeout`（如 `60s`、`2m` 或裸秒数）覆盖单次失败模型请求的重试时间窗：窗口内按退避序列递增并保持末档间隔（8 秒或 4 秒）继续重试，末次等待裁剪至剩余时间。该设置与 `snow -p --timeout`（整次运行的墙钟总时限）相互独立。请求成功后，下一步重新计数。鉴权、限额、其他 HTTP 状态、证书校验失败、停顿或连接超时、上下文超限按各自规则处理，不进入传输重试。
+- 重试沿用已配对的工具结果和本轮进度，每次只重发失败的模型请求，不重放已执行的工具，也不执行未完成响应中的工具调用。取消会停止等待和重试，Steer 会立即结束等待并随下一次请求发出。重试期间不打印错误，未打印的思考和回答片段会被丢弃，已写入终端的行保留。耗尽重试后，已配对的工具调用和结果保留在未完成轮次中（失败轮不计入已提交轮次），错误 `details.session_id` 和 `next_steps` 给出所属会话与 `snow -p --session <id>` 续跑指引；若仍为 HTTP 529，错误中会注明重试次数。
 - 失败或取消时，已提交的会话历史保持轮前快照，未完成的步骤单独保存。续接时沿用已配对的结果。取消会停止模型流和工具批，未启动的调用不再执行，已启动的前台命令和联网请求会被打断，待执行中的工具退出后结束本轮。一轮运行中再次提交返回 `turn_in_progress`。单项工具执行异常以 `tool_execution_failed` 返回模型，其他结果照常交付。工具批无法完成配对时整轮失败并恢复历史。本轮已注入的 Steer 随快照一并回滚，终态事件以 `rolled_back_steers` 列出（仅元信息，不含正文），仍在 Inbox 中未消费的项不受影响。
 
 agent 命令组的错误码：
@@ -1037,13 +1037,15 @@ agent 命令组的错误码：
 | `model_recovery_pending` / `model_recovery_not_found` | 会话正在等待先前请求，或没有可续接的请求 | 有待恢复请求时先续接或取消 |
 | `turn_in_progress` / `turn_cancelled` | 重复提交 / 轮次被取消，含 `snow -p` 被 Ctrl+C 中断（退出码 1，正在运行的命令随之终止）；改动文件在 `details.files` | 等当前轮结束或重新提交 |
 
-设置 `SNOW_AGENT_LOG_LEVEL=INFO` 后，`agent_model_response` 逐次记录 `wire_api`、`stop_reason`、供应商上报的 `output_tokens`、`reasoning_tokens` 和 Responses 的 `status`。Anthropic 兼容接口的 `usage.output_tokens_details.thinking_tokens` 计入 `reasoning_tokens`，这部分已包含在总输出中。未知结束原因记为 `unknown`。排查模型传输时，查看 `agent_model_error` 的 `wire_api`、`phase`、`category`、`code` 及实际收到的 HTTP 状态；没有 HTTP 状态的传输失败带 `cause`（最底层异常的类名，如 `SSLCertVerificationError`、`gaierror`），`--json` 的 `error.details` 带同一个 `cause`，证书失败另有 `verify_code`，外部 harness 可据此自动归类。HTTP 529 的结构化 `trace_id` 或 `request_id` 可用时，`trace_fingerprint` 记录其 SHA-256 前 16 个十六进制字符，便于比对。`agent_transport_retry` 记录重试序号和计划等待秒数。后台 Bash 失败有独立的退出码和 stderr 摘要。聊天中可用 `ctrl+o` 展开当前会话的工具详情。Git 传输失败时先核对原命令、远端和目标目录，再独立复测相应的 clone 或 fetch。
+设置 `SNOW_AGENT_LOG_LEVEL=INFO` 后，`agent_model_response` 逐次记录 `wire_api`、`stop_reason`、供应商上报的 `output_tokens`、`reasoning_tokens` 和 Responses 的 `status`。Anthropic 兼容接口的 `usage.output_tokens_details.thinking_tokens` 计入 `reasoning_tokens`，这部分已包含在总输出中。未知结束原因记为 `unknown`。排查模型传输时，查看 `agent_model_error` 的 `wire_api`、`phase`、`category`、`code` 及实际收到的 HTTP 状态；没有 HTTP 状态的传输失败带 `cause`（最底层异常的类名，如 `SSLCertVerificationError`、`gaierror`），`--json` 的 `error.details` 带同一个 `cause`，证书失败另有 `verify_code`，外部 harness 可据此自动归类。HTTP 529 的结构化 `trace_id` 或 `request_id` 可用时，`trace_fingerprint` 记录其 SHA-256 前 16 个十六进制字符，便于比对。`agent_transport_retry` 记录重试序号、计划等待秒数及剩余次数（默认模式）或时间窗与剩余秒数（配置了 `agent.transport_retry_timeout` 时）。后台 Bash 失败有独立的退出码和 stderr 摘要。聊天中可用 `ctrl+o` 展开当前会话的工具详情。Git 传输失败时先核对原命令、远端和目标目录，再独立复测相应的 clone 或 fetch。
 
 ## config：只读配置查看
 
-主配置 `config.yaml` 在保存设置或迁入已有配置时按需创建。`task_config` 按委派目标保存候选模型，`web_search` 保存 WebSearch 供应商和默认选择，`decision_model` 保存 Buddy 决策模型与凭据来源。各段独立更新，共用配置目录。聊天模型仍由 `models.yaml` 提供。
+主配置 `config.yaml` 在保存设置或迁入已有配置时按需创建。`agent` 保存内置 Agent 运行配置（当前支持 `transport_retry_timeout`，用于自定义单个模型请求瞬时传输失败的重试时间窗，与 `snow -p --timeout` 独立），`task_config` 按委派目标保存候选模型，`web_search` 保存 WebSearch 供应商和默认选择，`decision_model` 保存 Buddy 决策模型与凭据来源。各段独立更新，共用配置目录。聊天模型仍由 `models.yaml` 提供。
 
 ```yaml
+agent:
+  transport_retry_timeout: 2m
 task_config:
   snow: []
 web_search:
@@ -1062,13 +1064,14 @@ decision_model:
 snow-agent config path
 snow-agent config path --json
 snow-agent config show
+snow-agent config show --section agent
 snow-agent config show --section web_search
 snow-agent config show --section models
 snow-agent config show --section models --config ./llm/models.yaml --json
 ```
 
 - `config path` 输出配置目录与来源（`env:SNOW_AGENT_CONFIG_DIR` / `default_dev` / `default_release`）、开发/发布运行时判定，以及每个核心文件（config.yaml、models.yaml、rules.yaml、tasks.sqlite3、agent_sessions.sqlite3、sessions/、jobs.sqlite3、provider-catalog.json、daemon.pid、logs/、tasks/）的 `[exists|missing]` 与权限位。严格只读：缺失的目录与文件不会被创建。
-- `config show --section` 取 `all`（默认）`| paths | env | task_config | models | web_search | decision_model | jobs | daemon`；非法值报 `invalid_option_value`。models 分区只显示密钥来源与是否已配置（`key_source`/`key_configured`）与自定义 header 名称列表；env 分区中 URL 形态的值剥离 `user:pass@`。
+- `config show --section` 取 `all`（默认）`| paths | env | agent | task_config | models | web_search | decision_model | jobs | daemon`；非法值报 `invalid_option_value`。models 分区只显示密钥来源与是否已配置（`key_source`/`key_configured`）与自定义 header 名称列表；env 分区中 URL 形态的值剥离 `user:pass@`。
 - 单个文件损坏只把对应分区标为 `status: "invalid"` 并附 `error:{code, message, next_steps}`，其余分区照常输出。
 
 ## doctor：结构化健康诊断

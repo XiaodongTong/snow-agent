@@ -38,6 +38,7 @@ _SECTIONS = (
     "all",
     "paths",
     "env",
+    "agent",
     "task_config",
     "decision_model",
     "models",
@@ -163,7 +164,7 @@ def inspect_config(
         out["env"] = _env_section()
     if _subsection("paths", section):
         out["paths"] = inspect_paths()["paths"]
-    for key in ("task_config", "decision_model"):
+    for key in ("agent", "task_config", "decision_model"):
         if _subsection(key, section):
             out.setdefault("effective", {})[key] = _settings_section(key)
     if _subsection("models", section):
@@ -185,12 +186,23 @@ def _runtime_version() -> str:
 
 def _settings_section(name: str) -> dict[str, Any]:
     from .agent_decisions import load_decision_model
+    from .agent_transport_retry import (
+        RETRY_DELAYS_S,
+        parse_transport_retry_timeout,
+    )
     from .task_config import task_config_entries
 
     path = ConfigStore().config_path
     result: dict[str, Any] = {"status": "missing", "config_path": str(path)}
     try:
-        if name == "decision_model":
+        if name == "agent":
+            data = read_section(path, name, migrate=False)
+            timeout_s = parse_transport_retry_timeout(data, path)
+            result["transport_retry_timeout_s"] = timeout_s
+            result["default_transport_retry_delays_s"] = list(RETRY_DELAYS_S)
+            if data is not None:
+                result["status"] = "ok"
+        elif name == "decision_model":
             choice = load_decision_model(migrate=False)
             if choice is not None:
                 result.update(

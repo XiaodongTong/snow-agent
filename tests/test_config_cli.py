@@ -227,3 +227,37 @@ def test_config_show_daemon_reads_pid_file_without_side_effects(
     payload = _json(capsys)
     assert payload["effective"]["daemon"]["running"] is True
     assert payload["effective"]["daemon"]["pid"] == os.getpid()
+
+
+def test_config_show_agent_section_reports_default_configured_and_invalid(
+    snow_config: Path, capsys: pytest.CaptureFixture
+) -> None:
+    assert run_cli(["config", "show", "--section", "agent", "--json"]) == 0
+    payload = _json(capsys)
+    assert payload["effective"]["agent"]["status"] == "missing"
+    assert payload["effective"]["agent"]["transport_retry_timeout_s"] is None
+    assert payload["effective"]["agent"]["default_transport_retry_delays_s"] == [2.0, 4.0, 8.0]
+    assert not snow_config.exists()
+
+    snow_config.mkdir(parents=True)
+    (snow_config / "config.yaml").write_text(
+        "agent:\n  transport_retry_timeout: 90s\n", encoding="utf-8"
+    )
+    assert run_cli(["config", "show", "--section", "agent", "--json"]) == 0
+    payload = _json(capsys)
+    assert payload["effective"]["agent"]["status"] == "ok"
+    assert payload["effective"]["agent"]["transport_retry_timeout_s"] == 90.0
+
+    assert run_cli(["config", "show", "--section", "agent"]) == 0
+    text = capsys.readouterr().out
+    assert "transport retry timeout: 90s" in text
+
+    (snow_config / "config.yaml").write_text(
+        "agent:\n  transport_retry_timeout: -1s\ntask_config: {snow: [{model: local}]}\n",
+        encoding="utf-8",
+    )
+    assert run_cli(["config", "show", "--json"]) == 0
+    effective = _json(capsys)["effective"]
+    assert effective["agent"]["status"] == "invalid"
+    assert effective["agent"]["error"]["code"] == "config_invalid"
+    assert effective["task_config"]["status"] == "ok"

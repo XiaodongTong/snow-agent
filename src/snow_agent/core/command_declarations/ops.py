@@ -38,7 +38,8 @@ CONFIG_SHOW = _leaf(
     ),
     details=(
         "Renders the runtime identity, the relevant environment variables,"
-        " the file paths and the effective configuration: task defaults, decision model,"
+        " the file paths and the effective configuration: built-in agent settings,"
+        " task defaults, decision model,"
         " agent models (key presence and provider header names only), search"
         " providers, job store counts and the task-daemon liveness. Strictly"
         " read-only and redacted: API keys, key files and custom header values"
@@ -50,7 +51,8 @@ CONFIG_SHOW = _leaf(
         _value(
             "--section",
             "SECTION",
-            "all | paths | env | task_config | models | web_search | decision_model | jobs | daemon.",
+            "all | paths | env | agent | task_config | models | web_search"
+            " | decision_model | jobs | daemon.",
             default="all",
         ),
         _value(
@@ -68,7 +70,9 @@ CONFIG_SHOW = _leaf(
         "stdout: one section per block with key-value rows (text mode);"
         " --json: {schema_version, ok, section, runtime:{version,"
         " dev_runtime, config_dir, config_dir_source}, env:{<VAR>:"
-        " {set, value}}, paths:{...}, effective:{task_config:{status, agents},"
+        " {set, value}}, paths:{...}, effective:{agent:{status, config_path,"
+        " transport_retry_timeout_s, default_transport_retry_delays_s},"
+        " task_config:{status, agents},"
         " decision_model:{status, provider, model, key_source}, models:{status, config_path, default_model, model_count,"
         " providers:[{id, name, protocol, base_url, key_source,"
         " key_configured, model_count, header_names}]}, web_search:{status,"

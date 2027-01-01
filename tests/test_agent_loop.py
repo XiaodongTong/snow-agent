@@ -879,6 +879,201 @@ def test_cancel_during_transport_backoff_does_not_send_again(tmp_path, monkeypat
     assert session.history_len == 0
 
 
+def test_default_transport_retry_delays_are_2_4_8_and_only_resend_failed_request(
+    tmp_path, monkeypatch
+):
+    assert agent_transport_retry.RETRY_DELAYS_S == (2.0, 4.0, 8.0)
+    sleeps: list[float] = []
+    retry_logs: list[dict[str, Any]] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    def capture_log(event: str, **fields: Any) -> None:
+        if event == "agent_transport_retry":
+            retry_logs.append(fields)
+
+    monkeypatch.setattr(agent_transport_retry.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(agent_transport_retry, "log_event", capture_log)
+
+    call = AdapterToolCall(
+        call_id="c1", name="Write", arguments={"file_path": "once.txt", "content": "ok"}
+    )
+    blip = SnowError("model_request_failed", "connection reset", details={"transient": True})
+    session, fake, tools = _make_session(
+        tmp_path,
+        monkeypatch,
+        [_tool_request(call), blip, _cut_stream(), blip, _final("recovered")],
+    )
+    events = _collect(session)
+    assert isinstance(events[-1], TurnFinished)
+    assert events[-1].reply == "recovered"
+    assert sleeps == [2.0, 4.0, 8.0]
+    assert sum(isinstance(event, TransportRetry) for event in events) == 3
+    assert sum(isinstance(event, ToolCallStarted) for event in events) == 1
+    assert len(fake.requests) == 5
+    assert (tmp_path / "once.txt").read_text() == "ok"
+    assert not (tmp_path / "unexpected.txt").exists()
+    assert tools.changed_files() == (FileChange("once.txt", "created"),)
+    assert [
+        (r["attempt"], r["max_attempts"], r["remaining_attempts"], r["delay_s"])
+        for r in retry_logs
+    ] == [(1, 3, 2, 2.0), (2, 3, 1, 4.0), (3, 3, 0, 8.0)]
+
+
+def test_transport_retry_timeout_in_config_recovers_past_three_failures(
+    tmp_path, snow_config, monkeypatch
+):
+    snow_config.mkdir(parents=True, exist_ok=True)
+    (snow_config / "config.yaml").write_text(
+        "agent:\n  transport_retry_timeout: 25s\n", encoding="utf-8"
+    )
+    now = 100.0
+    sleeps: list[float] = []
+    retry_logs: list[dict[str, Any]] = []
+
+    async def fake_sleep(delay: float) -> None:
+        nonlocal now
+        sleeps.append(delay)
+        now += delay
+
+    def capture_log(event: str, **fields: Any) -> None:
+        if event == "agent_transport_retry":
+            retry_logs.append(fields)
+
+    monkeypatch.setattr(agent_transport_retry.time, "monotonic", lambda: now)
+    monkeypatch.setattr(agent_transport_retry.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(agent_transport_retry, "log_event", capture_log)
+
+    call = AdapterToolCall(
+        call_id="c1", name="Write", arguments={"file_path": "step.txt", "content": "1"}
+    )
+    blip = SnowError("model_request_failed", "blip", details={"transient": True})
+    session, fake, _tools = _make_session(
+        tmp_path,
+        monkeypatch,
+        [_tool_request(call), blip, blip, _cut_stream(), blip, _final("done")],
+    )
+    events = _collect(session)
+    assert isinstance(events[-1], TurnFinished)
+    assert events[-1].reply == "done"
+    assert sleeps == [2.0, 4.0, 8.0, 8.0]
+    assert sum(isinstance(event, TransportRetry) for event in events) == 4
+    assert sum(isinstance(event, ToolCallStarted) for event in events) == 1
+    assert len(fake.requests) == 6
+    assert not (tmp_path / "unexpected.txt").exists()
+    assert [
+        (r["attempt"], r["delay_s"], r["timeout_s"], r["remaining_s"]) for r in retry_logs
+    ] == [
+        (1, 2.0, 25.0, 25.0),
+        (2, 4.0, 25.0, 23.0),
+        (3, 8.0, 25.0, 19.0),
+        (4, 8.0, 25.0, 11.0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("raw_timeout", "expected_sleeps"),
+    [
+        ("1s", [1.0]),
+        ("10s", [2.0, 4.0, 4.0]),
+        ("25s", [2.0, 4.0, 8.0, 8.0, 3.0]),
+    ],
+)
+def test_transport_retry_timeout_exhaustion_is_bounded_by_config_window(
+    tmp_path, snow_config, monkeypatch, raw_timeout, expected_sleeps
+):
+    snow_config.mkdir(parents=True, exist_ok=True)
+    (snow_config / "config.yaml").write_text(
+        f"agent:\n  transport_retry_timeout: {raw_timeout}\n", encoding="utf-8"
+    )
+    now = 50.0
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        nonlocal now
+        sleeps.append(delay)
+        now += delay
+
+    monkeypatch.setattr(agent_transport_retry.time, "monotonic", lambda: now)
+    monkeypatch.setattr(agent_transport_retry.asyncio, "sleep", fake_sleep)
+
+    blip = SnowError("model_request_failed", "down", details={"transient": True})
+    session, fake, _tools = _make_session(tmp_path, monkeypatch, [blip] * 12)
+    events = _collect(session)
+    assert isinstance(events[-1], TurnFailed)
+    assert events[-1].code == "model_request_failed"
+    assert events[-1].details.get("transient") is True
+    assert sleeps == expected_sleeps
+    assert len(fake.requests) == len(expected_sleeps) + 1
+    assert session.history_len == 0
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_transport_retry_config_timeout_wakes_immediately_for_cancel_or_steer(
+    tmp_path, snow_config, monkeypatch, cancel
+):
+    snow_config.mkdir(parents=True, exist_ok=True)
+    (snow_config / "config.yaml").write_text(
+        "agent:\n  transport_retry_timeout: 120s\n", encoding="utf-8"
+    )
+    waiting = asyncio.Event()
+    monkeypatch.setattr(
+        agent_transport_retry,
+        "log_event",
+        lambda event, **kw: waiting.set() if event == "agent_transport_retry" else None,
+    )
+    blip = SnowError("model_request_failed", "reset", details={"transient": True})
+    session, fake, _tools = _make_session(tmp_path, monkeypatch, [blip, _final("steered")])
+
+    async def drive() -> list:
+        runner = asyncio.create_task(_collect_async(session))
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        if cancel:
+            session.cancel()
+        else:
+            session.inbox.enqueue("redirect now", "steer")
+        return await asyncio.wait_for(runner, timeout=2)
+
+    started = time.monotonic()
+    events = asyncio.run(drive())
+    assert time.monotonic() - started < 1.5
+    if cancel:
+        assert isinstance(events[-1], TurnCancelled)
+        assert len(fake.requests) == 1
+        assert session.history_len == 0
+    else:
+        assert isinstance(events[-1], TurnFinished)
+        assert len(fake.requests) == 2
+        assert sum(isinstance(event, SteerInjected) for event in events) == 1
+        assert any(
+            m.get("role") == "user" and "redirect now" in str(m.get("content", ""))
+            for m in fake.requests[1]["history"]
+        )
+
+
+@pytest.mark.parametrize(
+    "yaml_text",
+    [
+        "agent: not-a-mapping\n",
+        "agent:\n  transport_retry_timeout: 0\n",
+        "agent:\n  transport_retry_timeout: -5s\n",
+        "agent:\n  transport_retry_timeout: true\n",
+        "agent:\n  transport_retry_timeout: bogus\n",
+    ],
+)
+def test_invalid_transport_retry_timeout_config_raises_before_request(
+    tmp_path, snow_config, monkeypatch, yaml_text
+):
+    snow_config.mkdir(parents=True, exist_ok=True)
+    (snow_config / "config.yaml").write_text(yaml_text, encoding="utf-8")
+    session, fake, _tools = _make_session(tmp_path, monkeypatch, [_final("unused")])
+    with pytest.raises(SnowError) as exc:
+        _collect(session)
+    assert exc.value.code == "config_invalid"
+    assert fake.requests == []
+
+
 async def _collect_async(session: AgentSession) -> list:
     events = []
     async for event in session.run_turn("task", "key-1"):

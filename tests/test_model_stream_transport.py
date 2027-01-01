@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import logging
 import os
@@ -11,6 +12,7 @@ import random
 import shlex
 import subprocess
 import threading
+import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,6 +23,7 @@ import httpx2
 import pytest
 from openai import APIConnectionError, AsyncOpenAI
 
+from _platform_checks import shell_command
 from _tls_harness import Chain, make_chain, remove_system_store, speak_tls
 from snow_agent.cli.app import run_cli
 from snow_agent.core import (
@@ -363,7 +366,13 @@ def test_untrusted_certificate_is_named_by_its_cause(
     }]
 
 
-def test_an_untrusted_certificate_ends_the_turn_without_retries(tmp_path, capsys, info_logs):
+def test_an_untrusted_certificate_ends_the_turn_without_retries(
+    tmp_path, snow_config, capsys, info_logs
+):
+    snow_config.mkdir(parents=True, exist_ok=True)
+    (snow_config / "config.yaml").write_text(
+        "agent:\n  transport_retry_timeout: 60s\n", encoding="utf-8"
+    )
     with _model_endpoint(401, chain=make_chain(tmp_path / "chain")) as (url, requests):
         tools = WorkspaceTools(tmp_path)
         try:
@@ -673,6 +682,274 @@ def test_agent_run_json_stream_interruption(
     assert unfinished.request.user_text == _USER
     assert _model_errors(output.err)[0]["code"] == "model_stream_interrupted"
     assert all(marker not in str(output) for marker in (_KEY, _QUERY, _BODY, _USER))
+
+
+@contextmanager
+def _tool_and_stream_endpoint(script: list[str], *, bash_command: str):
+    """Loopback OpenAI Chat Completions server for tool execution + stream faults."""
+    requests: list[dict] = []
+
+    class Handler(_QuietHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(body)
+            mode = script[min(len(requests), len(script)) - 1]
+            if mode == "before_headers":
+                self.close_connection = True
+                return
+            if mode == "bash_tool":
+                frames = (
+                    _sse(
+                        _chat_chunk(
+                            {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_bash_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "Bash",
+                                            "arguments": json.dumps({"command": bash_command}),
+                                        },
+                                    }
+                                ]
+                            }
+                        ),
+                        _chat_chunk({}, "tool_calls"),
+                    )
+                    + b"data: [DONE]\n\n"
+                )
+                self.reply(200, "text/event-stream", frames)
+                return
+            if mode == "half_tool_truncated":
+                # Only half of a Write call arrives before the connection cuts off.
+                frames = _sse(
+                    _chat_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_half_tool",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "Write",
+                                        "arguments": '{"path":"unexpected.txt","cont',
+                                    },
+                                }
+                            ]
+                        }
+                    )
+                )
+                self.reply(200, "text/event-stream", frames, missing=32)
+                return
+            if mode == "final":
+                frames = (
+                    _sse(
+                        _chat_chunk({"content": "completed cleanly"}),
+                        _chat_chunk({}, "stop"),
+                    )
+                    + b"data: [DONE]\n\n"
+                )
+                self.reply(200, "text/event-stream", frames)
+                return
+            raise AssertionError(f"unexpected scripted mode: {mode!r}")
+
+    with _loopback(Handler) as url:
+        yield f"{url}/v1", requests
+
+
+def _write_loopback_models(tmp_path: Path, url: str) -> tuple[Path, Path]:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+    (tmp_path / "key.txt").write_text(_KEY, encoding="utf-8")
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        "models:\n"
+        "  - id: local-model\n"
+        "    model: local-model\n"
+        "    provider: loopback\n"
+        "    protocol: openai\n"
+        f"    base_url: {url}\n"
+        "    api_key_file: key.txt\n",
+        encoding="utf-8",
+    )
+    return workspace, config
+
+
+def test_agent_run_auto_recovers_after_transient_stream_cut_and_keeps_tool_once(
+    tmp_path, snow_config, capsys, info_logs, monkeypatch
+):
+    snow_config.mkdir(parents=True, exist_ok=True)
+    (snow_config / "config.yaml").write_text(
+        "agent:\n  transport_retry_timeout: 10s\n", encoding="utf-8"
+    )
+    monkeypatch.setattr("snow_agent.core.agent_transport_retry.RETRY_DELAYS_S", (0.01, 0.01, 0.01))
+    cmd = shell_command(
+        "printf x >> count.txt && printf ran",
+        "Add-Content -NoNewline -Encoding ascii count.txt x; Write-Output ran",
+    )
+    script = [
+        "bash_tool",
+        "before_headers",
+        "half_tool_truncated",
+        "before_headers",
+        "half_tool_truncated",
+        "final",
+    ]
+    with _tool_and_stream_endpoint(script, bash_command=cmd) as (url, requests):
+        workspace, config = _write_loopback_models(tmp_path, url)
+        code = run_cli(
+            ["-p", "--config", str(config), "--cwd", str(workspace), "run step", "--json"]
+        )
+    assert code == 0
+    output = capsys.readouterr()
+    payload = json.loads(output.out)
+    assert payload["ok"] is True
+    assert payload["reply"] == "completed cleanly"
+    assert payload["files"] == [{"path": "count.txt", "change": "created"}]
+    assert (workspace / "count.txt").read_text(encoding="utf-8") == "x"
+    assert not (workspace / "unexpected.txt").exists()
+    assert len(requests) == 6
+    retries = [
+        json.loads(line.split("agent_transport_retry ", 1)[1])
+        for line in output.err.splitlines()
+        if "agent_transport_retry " in line
+    ]
+    assert [r["attempt"] for r in retries] == [1, 2, 3, 4]
+    assert all(r["timeout_s"] == 10.0 and r["remaining_s"] > 0 for r in retries)
+    saved = SessionStore(snow_config).load_session(payload["session_id"])
+    assert saved.turn_count == 1 and saved.unfinished is None
+
+
+def test_agent_run_exhausted_stream_cut_saves_progress_and_resumes_same_session(
+    tmp_path, snow_config, capsys, info_logs, monkeypatch
+):
+    monkeypatch.setattr("snow_agent.core.agent_transport_retry.RETRY_DELAYS_S", (0.01, 0.01, 0.01))
+    cmd = shell_command(
+        "printf x >> count.txt && printf ran",
+        "Add-Content -NoNewline -Encoding ascii count.txt x; Write-Output ran",
+    )
+    # Request 1 completes Bash; request 2 cuts mid-tool-call for initial + 3 retries;
+    # resumed session gets the final answer on request 6.
+    script = [
+        "bash_tool",
+        "half_tool_truncated",
+        "half_tool_truncated",
+        "half_tool_truncated",
+        "half_tool_truncated",
+        "final",
+    ]
+    with _tool_and_stream_endpoint(script, bash_command=cmd) as (url, requests):
+        workspace, config = _write_loopback_models(tmp_path, url)
+        code = run_cli(
+            ["-p", "--config", str(config), "--cwd", str(workspace), "run step", "--json"]
+        )
+        assert code == 1
+        failed = json.loads(capsys.readouterr().out)
+        assert failed["ok"] is False
+        assert failed["error"]["code"] == "model_stream_interrupted"
+        sid = failed["error"]["details"]["session_id"]
+        assert sid.startswith("s-")
+        assert failed["error"]["details"]["files"] == [{"path": "count.txt", "change": "created"}]
+        assert any(f"snow -p --session {sid}" in step for step in failed["error"]["next_steps"])
+        assert len(requests) == 5
+        assert (workspace / "count.txt").read_text(encoding="utf-8") == "x"
+        assert not (workspace / "unexpected.txt").exists()
+
+        # The failed turn stays unfinished (not committed) with the paired tool result saved.
+        assert run_cli(["agent", "sessions", "show", sid, "--messages", "--json"]) == 0
+        before = json.loads(capsys.readouterr().out)
+        assert before["session"]["turn_count"] == 0
+        assert before["session"]["message_count"] == 0
+        assert before["messages"] == [] and before["turns"] == []
+        assert before["unfinished"]["state"] == "failed"
+        assert before["unfinished"]["error_code"] == "model_stream_interrupted"
+        assert before["unfinished"]["tool_call_count"] == 1
+        assert before["unfinished"]["files"] == [{"path": "count.txt", "change": "created"}]
+
+        # Reopen the same session via the CLI without re-running the completed tool.
+        monkeypatch.setattr("sys.stdin", io.StringIO(""))
+        code = run_cli(["-p", "--config", str(config), "--session", sid, "--json"])
+        assert code == 0
+        resumed = json.loads(capsys.readouterr().out)
+
+    assert resumed["ok"] is True
+    assert resumed["session_id"] == sid
+    assert resumed["reply"] == "completed cleanly"
+    assert resumed["files"] == [{"path": "count.txt", "change": "created"}]
+    assert (workspace / "count.txt").read_text(encoding="utf-8") == "x"
+    assert not (workspace / "unexpected.txt").exists()
+    assert len(requests) == 6
+    resumed_messages = requests[-1]["messages"]
+    tool_results = [m for m in resumed_messages if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in tool_results] == ["call_bash_1"]
+    assert "call_half_tool" not in json.dumps(resumed_messages)
+
+    assert run_cli(["agent", "sessions", "show", sid, "--messages", "--json"]) == 0
+    after = json.loads(capsys.readouterr().out)
+    assert after["session"]["turn_count"] == 1
+    assert "unfinished" not in after
+    assert [m["role"] for m in after["messages"]] == ["user", "assistant", "tool", "assistant"]
+
+
+def test_transport_retry_timeout_and_cli_timeout_are_independent(
+    tmp_path, snow_config, capsys, monkeypatch
+):
+    snow_config.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("snow_agent.core.agent_transport_retry.RETRY_DELAYS_S", (0.2, 0.2, 0.2))
+    with _model_endpoint("before_headers") as (url, requests):
+        workspace, config = _write_loopback_models(tmp_path, url)
+
+        # Long retry timeout in config.yaml, short --timeout on CLI -> CLI run budget wins.
+        (snow_config / "config.yaml").write_text(
+            "agent:\n  transport_retry_timeout: 30s\n", encoding="utf-8"
+        )
+        started = time.monotonic()
+        code = run_cli(
+            [
+                "-p",
+                "--config",
+                str(config),
+                "--cwd",
+                str(workspace),
+                "--timeout",
+                "0.12s",
+                "run",
+                "--json",
+            ]
+        )
+        elapsed = time.monotonic() - started
+        assert code == 1
+        assert elapsed < 2.0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["error"]["code"] == "agent_run_timeout"
+
+        # Short retry timeout in config.yaml, long --timeout on CLI -> retry timeout stops first.
+        requests.clear()
+        (snow_config / "config.yaml").write_text(
+            "agent:\n  transport_retry_timeout: 0.05s\n", encoding="utf-8"
+        )
+        started = time.monotonic()
+        code = run_cli(
+            [
+                "-p",
+                "--config",
+                str(config),
+                "--cwd",
+                str(workspace),
+                "--timeout",
+                "30s",
+                "run",
+                "--json",
+            ]
+        )
+        elapsed = time.monotonic() - started
+        assert code == 1
+        assert elapsed < 2.0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["error"]["code"] == "model_request_failed"
+        assert payload["error"]["details"].get("transient") is True
+        assert len(requests) == 2
 
 
 def _git(cwd: Path, *args: str, **kwargs) -> bytes:

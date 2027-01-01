@@ -408,9 +408,15 @@ def _open_turn_stream(
 def _attach_pending_details(err: SnowError, persistence: Any) -> None:
     pending = getattr(persistence, "pending", None) if persistence is not None else None
     if pending is not None:
-        err.details.setdefault("session_id", persistence.session_id)
+        sid = persistence.session_id
+        err.details.setdefault("session_id", sid)
         if pending.recovery is not None:
             err.details.setdefault("recovery", pending.recovery.public())
+        elif sid and not any(sid in step for step in err.next_steps):
+            err.next_steps = (
+                *err.next_steps,
+                f"Resume with 'snow -p --session {sid}', or use /retry in chat.",
+            )
 
 
 def _cancelled_error(files: tuple[dict[str, str], ...]) -> SnowError:

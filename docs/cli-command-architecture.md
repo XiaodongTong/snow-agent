@@ -78,15 +78,15 @@ snow-agent job list --json            # 结构化结果输出
 
 ### 4.1 `config`：只读脱敏配置查看
 
-`snow-agent config path` 输出激活配置目录（及来源：`SNOW_AGENT_CONFIG_DIR` 环境变量、开发默认 `~/.snow-agent-dev` 或发布默认 `~/.snow-agent`）与每个核心文件的存在性与权限元数据；`snow-agent config show [--section SECTION] [--config PATH]` 分区输出运行时身份、相关环境变量（URL 形态的值剥离 `user:pass@`）、文件路径与生效配置：task_config、decision_model、models（密钥只报 `key_source`/`key_configured`，自定义 headers 只报名称列表）、web_search、jobs 与 daemon（从 pid 文件判活）。
+`snow-agent config path` 输出激活配置目录（及来源：`SNOW_AGENT_CONFIG_DIR` 环境变量、开发默认 `~/.snow-agent-dev` 或发布默认 `~/.snow-agent`）与每个核心文件的存在性与权限元数据；`snow-agent config show [--section SECTION] [--config PATH]` 分区输出运行时身份、相关环境变量（URL 形态的值剥离 `user:pass@`）、文件路径与生效配置：agent、task_config、decision_model、models（密钥只报 `key_source`/`key_configured`，自定义 headers 只报名称列表）、web_search、jobs 与 daemon（从 pid 文件判活）。
 
-`core/config.py` 管理按需创建的 `config.yaml`。委派、WebSearch 和决策模型分别读取 `task_config`、`web_search`、`decision_model`。保存时先加锁，再合并配置并原子替换文件。`models.yaml` 由模型配置模块单独管理。
+`core/config.py` 管理按需创建的 `config.yaml`。内置 Agent 传输重试、委派、WebSearch 和决策模型分别读取 `agent`、`task_config`、`web_search`、`decision_model`。保存时先加锁，再合并配置并原子替换文件。`models.yaml` 由模型配置模块单独管理。
 
 核心约束（`core/config_inspect.py`）：
 
 - **严格只读零副作用**：不创建任何目录或文件；对空目录执行 `config path` / `config show` 后目标目录仍不存在（测试断言保护）。
 - **分区容错**：单个文件损坏只把该分区标为 `status: "invalid"` 并附脱敏错误，其余分区照常输出。
-- `--section` 取值 `all|paths|env|task_config|models|web_search|decision_model|jobs|daemon`，非法值报 `invalid_option_value`。
+- `--section` 取值 `all|paths|env|agent|task_config|models|web_search|decision_model|jobs|daemon`，非法值报 `invalid_option_value`。
 
 ### 4.2 `doctor`：离线优先的结构化诊断树
 
@@ -259,7 +259,7 @@ snow -p '从 notes/ 生成 summary.md' --goal --check 'test -s summary.md' --no-
   - Chat Completions 带工具时，按助手消息原样回传同源的非空 `reasoning_content` 和按流顺序保存的 `reasoning_details` 对象数组。回传依据是实际响应字段，适用于自定义端点和模型别名。建流时收到 400 或 422 明确拒绝某个扩展字段时，仅从本次请求副本移除该字段重试，每个字段至多一次。
   - Responses 请求包含 `reasoning.encrypted_content`。按 `output_index` 合并 `response.output_item.done` 与 `response.completed.output`，保留有 ID 和加密内容的完整原生推理项、助手消息的 `phase` 及函数调用的相对顺序。展示摘要只用于思考展示与历史导出。来源指纹、Responses 加密项和 `phase` 仅供内部续接。
 - **模型传输诊断**。OpenAI 两条路由按 SDK 是否已返回响应流区分 `create_stream` 和 `read_stream`。远端协议错误或读连接异常在创建阶段报 `model_request_failed`，在读取阶段报 `model_stream_interrupted`。正常 EOF 缺少协议完成信号时也报 `model_stream_interrupted`。INFO 级 `agent_model_error` 记录 `wire_api`、`phase`、`category`、`code` 和实际收到的 `status_code`；没有 HTTP 状态的传输失败另带 `cause`，即最底层异常的类名。HTTP 529 可附带结构化追踪标识的短哈希。证书校验失败单独归为 `certificate` 并报 `model_certificate_verification_failed`：httpx2 把握手阶段的证书失败折进 `ConnectError`，`model_transport.py` 沿 `__cause__`、`__context__` 以及作为参数携带的异常对象找到 `SSLCertVerificationError`；它每次重试都会同样失败，因此不重试。该错误的 `details` 带 `cause` 与 `verify_code`（可用时），`message` 与 `next_steps` 指向根证书。模型请求以任意 `model_*` 错误码结束轮次时，传输层的 `details`（`model_id`、`provider`、`status_code`、`cause` 等）随错误信封一起返回，与 `details.files` 并列。日志排除异常原文、上游正文、原始追踪标识、请求头、URL 和用户内容。
-- **轮内传输重试**。适配器关闭 SDK 重试。鉴权和限额信号优先分类，其余 HTTP 529 由 `model_transport.py` 标记为可重试的 `model_request_failed`。`agent_transport_retry.py` 为每个尚未完成的模型请求共用 3 次重试机会，HTTP 529 按 1、2、4 秒退避，断流、缺少完成信号及连接类失败按 0.05、0.25、0.7 秒退避；证书校验失败不在重试之列。请求成功后重置计数。取消和 Steer 可打断等待。循环保留已配对的工具结果，丢弃失败响应的工具调用和未打印片段。普通失败按轮次回滚历史并重新交付已领取的后台通知，限额续接期间的失败按原有规则保留待恢复请求。
+- **轮内传输重试**。适配器关闭 SDK 重试。鉴权和限额信号优先分类，其余 HTTP 529 由 `model_transport.py` 标记为可重试的 `model_request_failed`。`agent_transport_retry.py` 默认为每个尚未完成的模型请求共用 3 次重试机会，HTTP 529 按 1、2、4 秒退避，断流、缺少完成信号及连接类失败按 2、4、8 秒退避；若 `config.yaml` 配置了 `agent.transport_retry_timeout`（与 `snow -p --timeout` 独立），则从该次失败模型请求首次出错起在时间窗内按退避序列（触及末档后保持末档间隔，末次裁剪至剩余时间）持续重试；证书校验失败不在重试之列。请求成功后重置计数与窗口。取消和 Steer 立即打断等待。循环保留已配对的工具结果，丢弃失败响应的工具调用和未打印片段。重试耗尽后，已提交历史保持轮前快照，已配对的工具调用与结果保存在 `session_unfinished_turns`（失败轮保持未完成状态），可通过 `snow -p --session <id>` 或聊天内 `/retry` 续接而不重复执行已完成工具；已领取的后台通知照常重新交付，限额续接期间的失败按原有规则保留待恢复请求。
 
 - **工具批调度**（`core/agent_tool_batch.py`）。一个模型响应构成一批。每个 `AgentSession` 默认并行启动全部无冲突调用，不设并发上限（同步调用各自在独立线程上执行，不受默认线程池大小节流；`Subagent` 并发运行异步任务并在全部完成后按序返回）。同一规范化文件路径上的写-写与读-写操作按原调用顺序加锁串行（同文件多 `Read` 与不同文件 `Write`/`Edit` 均并行，等待某文件锁的调用不阻塞同批无关调用）。交互与会话状态工具（`AskUserQuestion`、`SubmitPlan`、`EnterWorktree`、`TaskStop`）为独占屏障，须等此前调用全部结束才单独执行，返回后才放行后续调用；`EnterWorktree` 批准并切入后置 `hold_all = "worktree_switched"` 跳过同批后续全部调用，被拒、取消或失败时置 `hold_effects = "worktree_rejected"` 跳过同批后续 `_EFFECTS`（`Write`/`Edit`/`Bash`/`Subagent`）调用。缺 `AGENTS.md` 链的 `Write`/`Edit` 预检阻止同批后续 `_EFFECTS` 先行启动，失败后同样按 `hold_effects` 跳过。一次响应中的历史召回共享响应前的快照；结果始终按原调用顺序配对。
   - 完成事件可乱序，TUI 按调用 ID 更新对应记录。每项耗时独立测量，批耗时取最早开始到最晚结束的时间跨度。工具执行异常转为该项的失败结果，保留其他结果。按原序配对整批后才更新进度、注入 Steer 和后台通知，限额续接与压缩使用完整配对。

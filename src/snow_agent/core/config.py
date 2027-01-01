@@ -114,7 +114,10 @@ def read_section(path: Path, section: str, *, migrate: bool = True) -> Any:
     document = _document(path)
     if section in document:
         return document[section]
-    source = path.parent / _LEGACY_FILES[section]
+    legacy = _LEGACY_FILES.get(section)
+    if legacy is None:
+        return None
+    source = path.parent / legacy
     if not migrate:
         return _read_yaml(source)
     if not source.is_file():

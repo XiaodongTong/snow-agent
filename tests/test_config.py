@@ -114,10 +114,11 @@ def test_config_merge_keeps_existing_sections_and_unknown_keys(tmp_path):
     from snow_agent.core.search_config import save_search_provider
 
     path = tmp_path / "config.yaml"
-    path.write_text("task_config: {snow: []}\nextra: true")
+    path.write_text("agent:\n  transport_retry_timeout: 60s\ntask_config: {snow: []}\nextra: true")
     (tmp_path / "task_config.yaml").write_text("snow: [{model: legacy}]")
     save_search_provider(path, "exa", api_key="secret")
     saved = yaml.safe_load(path.read_text())
+    assert saved["agent"] == {"transport_retry_timeout": "60s"}
     assert saved["task_config"] == {"snow": []}
     assert saved["extra"] is True
     path.write_text("broken: [")

@@ -27,7 +27,9 @@ def _cmd_config_path(parsed: ParsedInvocation) -> int:
     return 0
 
 
-_SECTION_ORDER = ("task_config", "models", "web_search", "decision_model", "jobs", "daemon")
+_SECTION_ORDER = (
+    "agent", "task_config", "models", "web_search", "decision_model", "jobs", "daemon",
+)
 
 
 def _cmd_config_show(parsed: ParsedInvocation) -> int:
@@ -72,6 +74,15 @@ def _render_settings(section: dict[str, Any]) -> list[str]:
     lines = [f"status: {section['status']}", f"config: {section['config_path']}"]
     if "error" in section:
         lines.append(f"error: {section['error']['message']}")
+    if "transport_retry_timeout_s" in section:
+        timeout_s = section["transport_retry_timeout_s"]
+        if timeout_s is not None:
+            lines.append(f"transport retry timeout: {timeout_s:g}s")
+        else:
+            delays = ", ".join(
+                f"{delay:g}s" for delay in section.get("default_transport_retry_delays_s") or ()
+            )
+            lines.append(f"transport retry timeout: default ({delays})")
     if "model" in section:
         lines.append(f"model: {section['provider']}/{section['model']} ({section['key_source']})")
     for agent, entries in section.get("agents", {}).items():
@@ -135,6 +146,7 @@ def _render_daemon(section: dict[str, Any]) -> list[str]:
 
 
 _SECTION_RENDERERS = {
+    "agent": _render_settings,
     "task_config": _render_settings,
     "decision_model": _render_settings,
     "models": _render_models,
