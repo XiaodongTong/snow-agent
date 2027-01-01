@@ -64,7 +64,8 @@ class Completed:
 
 
 def execute_tool_call(
-    tools: Any, call: Call, view: Any, max_bytes: int
+    tools: Any, call: Call, view: Any, max_bytes: int,
+    *, record_write: Callable[[object], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Execute one call and consume display metadata on the same worker thread."""
     display = None
@@ -80,6 +81,10 @@ def execute_tool_call(
                 "error": {"code": "tool_execution_failed", "message": "Tool execution failed."},
             }
         if call.name in ("Write", "Edit"):
+            # Record the successful tool result even when the response sent
+            # to the model will be clipped or cancellation suppresses delivery.
+            if record_write is not None and result.get("ok"):
+                record_write(result.get("data"))
             take_display = getattr(tools, "take_last_display", None)
             if callable(take_display):
                 display = take_display()

@@ -189,6 +189,7 @@ class PendingRequest:
     mode: str
     owner: str = "turn"
     continuation: ResponseContinuation = ResponseContinuation()
+    files_incomplete: bool = False
 
     def latest_reply(self) -> str:
         for message in reversed(self.messages):
@@ -209,6 +210,7 @@ def request_data(request: PendingRequest) -> dict[str, Any]:
     return {
         "messages": [json.loads(serialize_message(msg)) for msg in request.messages],
         "files": [asdict(file) for file in request.files],
+        **({"files_incomplete": True} if request.files_incomplete else {}),
         "user_text": request.user_text,
         "mode": request.mode,
         "owner": request.owner,
@@ -262,7 +264,7 @@ def decode_request_data(data: dict[str, Any], recovery: Recovery | None) -> Pend
                 continuation = replace(continuation, empty_response=True)
         return PendingRequest(
             recovery, messages, files, data["user_text"], data["mode"], data["owner"],
-            continuation,
+            continuation, files_incomplete=data.get("files_incomplete") is True,
         )
     except (AttributeError, KeyError, TypeError, ValueError) as err:
         raise SnowError("session_corrupt", "The saved model request could not be read.") from err

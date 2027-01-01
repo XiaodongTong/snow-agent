@@ -89,6 +89,7 @@ from .agent_background import (
 from .agent_background import (
     BackgroundCommandManager,
 )
+from .agent_shell_writes import trace_writes
 from .agent_tool_cancel import tool_cancelled
 from .agent_tool_results import serialized_bytes
 
@@ -756,11 +757,15 @@ class BashTool:
     ) -> dict[str, Any]:
         started_at = time.monotonic()
         try:
-            argv = self._shell_argv(command)
+            script, env = trace_writes(
+                command, self._subprocess_env(), root=self._root,
+                bash=not pp.WINDOWS and os.access("/bin/bash", os.X_OK),
+            )
+            argv = self._shell_argv(script)
             proc = pp.spawn_managed(
                 argv,
                 cwd=str(self._root if cwd is None else cwd),
-                env=self._subprocess_env(),
+                env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

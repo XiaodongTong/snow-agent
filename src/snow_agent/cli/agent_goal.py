@@ -159,7 +159,9 @@ def _render_goal_result(result: dict[str, Any]) -> None:
         print("files:")
         for change in files:
             print(f"  {change['path']} ({change['change']})")
-    else:
+    if result.get("files_incomplete"):
+        print("File list may be incomplete. Some shell writes could not be verified.")
+    elif not result["files"]:
         print("no files changed")
     from ..core.agent_usage import format_run_usage_line
 

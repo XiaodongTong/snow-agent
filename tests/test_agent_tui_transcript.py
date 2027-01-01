@@ -2022,3 +2022,20 @@ def test_committed_text_keeps_the_rows_the_page_showed(styled: bool) -> None:
     # The styles of the folded rows survive.
     assert ("\x1b[" in committed) is styled
     assert strip_sgr(committed) == "".join(row.plain + "\n" for row in shown)
+
+
+def test_incomplete_file_list_warning_survives_replay() -> None:
+    from snow_agent.core.agent_session_store import ReplayTurn
+    from snow_agent.core.model_messages import NeutralMessage, TextPart
+
+    writer, live = make_writer(width=80)
+    writer.begin_turn("edit")
+    feed(writer, TurnFinished("done", (FileChange("x", "modified"),), files_incomplete=True))
+    turn = ReplayTurn((
+        NeutralMessage("user", (TextPart("edit"),)),
+        NeutralMessage("assistant", (TextPart("done"),)),
+    ), ({"path": "x", "change": "modified"},), None, files_incomplete=True)
+    writer, replay = make_writer(width=80)
+    writer.replay_session("id", [turn], total_turns=1, model_id="m")
+    for output in (live, replay):
+        assert strip_sgr(output.text).count("File list may be incomplete.") == 1

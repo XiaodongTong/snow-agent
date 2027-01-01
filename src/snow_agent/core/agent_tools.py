@@ -534,7 +534,7 @@ class WorkspaceTools:
         """Record the first change to ``rel``; later changes keep the original kind.
 
         The direct tool ledger preserves the first kind across a session.
-        Turn results separately compare the workspace in TurnChanges.
+        TurnChanges reconciles this turn’s attributed paths separately.
         """
         if all(existing.path != rel for existing in self._changes):
             self._changes.append(FileChange(rel, change))

@@ -356,6 +356,7 @@ class TaskAccumulator:
 
     mode: Literal["turn", "goal"] = "turn"
     files: list[dict[str, str]] = field(default_factory=list)
+    files_incomplete: bool = False
     reply: str = ""
     error: SnowError | None = None
     persist_error: SnowError | None = None
@@ -365,6 +366,7 @@ class TaskAccumulator:
     def reset(self, mode: Literal["turn", "goal"], goal: GoalState) -> None:
         self.mode = mode
         self.files = []
+        self.files_incomplete = False
         self.reply = ""
         self.error = None
         self.persist_error = None
@@ -374,6 +376,7 @@ class TaskAccumulator:
 
     def record(self, result: TurnExecutionResult) -> None:
         merge_file_entries(self.files, result.files)
+        self.files_incomplete |= getattr(result.terminal_event, "files_incomplete", False)
         if result.outcome == "finished":
             self.reply = result.reply
             self.committed |= result.committed
@@ -386,6 +389,7 @@ class TaskAccumulator:
         if result is None:
             return
         merge_file_entries(self.files, result.files)
+        self.files_incomplete |= getattr(result.terminal_event, "files_incomplete", False)
         if result.outcome == "finished":
             self.reply = result.reply
             if result.persist_error is not None:

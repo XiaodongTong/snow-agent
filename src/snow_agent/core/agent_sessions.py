@@ -124,6 +124,7 @@ def turn_to_public_dict(turn: TurnRecord) -> dict[str, Any]:
         "reply_preview": turn.reply_preview,
         "tool_call_count": turn.tool_call_count,
         "files": [dict(item) for item in turn.files],
+        **({"files_incomplete": True} if turn.files_incomplete else {}),
         "created_at": turn.created_at,
     }
 
@@ -843,6 +844,7 @@ class SessionPersistenceController:
         user_text: str,
         reply: str,
         files: Any = (),
+        files_incomplete: bool = False,
         entry: Any | None = None,
         thinking: ThinkingChoice | None = None,
         transcript: str | None = None,
@@ -894,6 +896,7 @@ class SessionPersistenceController:
             user_text=user_text,
             reply=reply,
             files=files_payload,
+            **({"files_incomplete": True} if files_incomplete else {}),
             delta_messages=delta,
             transcript=transcript,
             worktree=self._worktree_dict(),

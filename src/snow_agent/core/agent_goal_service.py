@@ -163,6 +163,7 @@ def agent_run_goal(
         "model": {"id": entry.id, "provider": entry.provider, "model": entry.model},
         "reply": outcome.reply,
         "files": [dict(item) for item in outcome.files],
+        **({"files_incomplete": True} if outcome.files_incomplete else {}),
         "goal": goal_to_public_dict(outcome.goal),
         "usage": (
             usage_to_dict(outcome.usage) if outcome.usage is not None else empty_usage_dict()

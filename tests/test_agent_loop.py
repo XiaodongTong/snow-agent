@@ -4388,3 +4388,145 @@ def test_nested_repository_changes_follow_its_own_status(tmp_path, monkeypatch):
     ])
     assert _collect(session)[-1].files == (FileChange(target, "modified"),)
     assert _collect(session)[-1].files == ()
+
+
+@pytest.mark.parametrize("git", [True, False])
+@pytest.mark.parametrize("write_here", [True, False])
+def test_overlap_only_the_writing_window_owns_each_path(tmp_path, monkeypatch, git, write_here):
+    """A Python query is opaque to the shell classifier. It waits for a second
+    Snow session to write, then actually reads the changed file in the first.
+    """
+    root = tmp_path / "repo"
+    if git:
+        _committed_repo(root)
+    else:
+        root.mkdir()
+    # A one-entry directory scan could never reach this existing target.
+    monkeypatch.setattr(agent_workspace_changes, "MAX_ENTRIES", 1)
+    deep = root / "a/b/c/d/e/f"
+    deep.mkdir(parents=True)
+    (deep / "mine.txt").write_text("original")
+    (root / "unrelated").write_text("pre-existing")
+    if git:
+        _git(root, "add", "a")
+        _git(root, "commit", "-qm", "deep")
+    script = """
+import time
+from pathlib import Path
+Path('../ready').touch()
+deadline = time.monotonic() + 8
+while not Path('other.txt').exists() and time.monotonic() < deadline:
+    time.sleep(.01)
+print(Path('other.txt').read_text())
+"""
+    if write_here:
+        script += "p = Path('a/b/c/d/e/f/mine.txt')\np.write_text(p.read_text() + ' updated')\n"
+    (tmp_path / "request.py").write_text(script)
+    command = shell_command(
+        f"'{sys.executable}' - < ../request.py", f"& '{sys.executable}' ../request.py"
+    )
+    reader, _, reader_tools = _make_session(root, monkeypatch, [
+        _tool_request(AdapterToolCall("look", "Bash", {"command": command})), _final("ok"),
+    ])
+    writer, _, writer_tools = _make_session(root, monkeypatch, [
+        _tool_request(AdapterToolCall("own", "Write", {
+            "file_path": "other.txt", "content": "from second window",
+        })), _final("done"),
+    ])
+
+    async def run():
+        first = []
+        active = asyncio.create_task(_collect_rest(reader.run_turn("inspect", "key"), first))
+        try:
+            async def wait_ready():
+                while not (tmp_path / "ready").exists():
+                    await asyncio.sleep(.01)
+            await asyncio.wait_for(wait_ready(), timeout=5)
+            assert not active.done()
+            second = []
+            await _collect_rest(writer.run_turn("write", "key"), second)
+            await asyncio.wait_for(active, timeout=10)
+            assert second[-1].files == (FileChange("other.txt", "created"),)
+            assert "from second window" in next(
+                event.result["data"]["stdout"] for event in first
+                if isinstance(event, ToolCallFinished)
+            )
+            assert first[-1].files == (
+                (FileChange("a/b/c/d/e/f/mine.txt", "modified"),) if write_here else ()
+            )
+        finally:
+            reader.cancel()
+            await asyncio.gather(active, return_exceptions=True)
+            reader_tools.close()
+            writer_tools.close()
+
+    asyncio.run(run())
+
+
+def test_deep_bash_output_is_independent_of_directory_size(tmp_path, monkeypatch):
+    root = _committed_repo(tmp_path / "repo")
+    monkeypatch.setattr(agent_workspace_changes, "MAX_ENTRIES", 1)
+    target = root / "a/b/c/d/e/f/g.txt"
+    target.parent.mkdir(parents=True)
+    target.write_text("v1")
+    _git(root, "add", "a")
+    _git(root, "commit", "-qm", "deep")
+    (root / "tracked.txt").write_text("not ours")
+    run = AdapterToolCall("change", "Bash", {
+        "workdir": "a/b/c",
+        "command": shell_command("printf v2 > d/e/f/g.txt", "Set-Content d/e/f/g.txt v2"),
+    })
+    session, _, _ = _make_session(root, monkeypatch, [_tool_request(run), _final("done")])
+    event = _collect(session)[-1]
+    assert event.files == (FileChange("a/b/c/d/e/f/g.txt", "modified"),)
+    if sys.platform != "win32":
+        assert not event.files_incomplete
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Bash syntax")
+def test_python_heredoc_only_executed_writes_are_attributed(tmp_path, monkeypatch):
+    root = _committed_repo(tmp_path / "repo")
+    (root / "foreign").write_text("preexisting dirty file")
+    (root / "tracked.txt").write_text("already dirty")
+    cmd = f"""false && echo wrong > foreign
+cp nonexistent foreign 2>/dev/null
+'{sys.executable}' - <<'PYTHON'
+from pathlib import Path
+for name in ('tracked.txt', 'created.txt'):
+    Path(name).write_text('from python')
+if False:
+    Path('foreign').write_text('wrong')
+print(Path('foreign').read_text())
+PYTHON"""
+    session, _, _ = _make_session(root, monkeypatch, [
+        _tool_request(AdapterToolCall("run", "Bash", {"command": cmd})), _final("done"),
+    ])
+    assert _collect(session)[-1].files == (
+        FileChange("tracked.txt", "modified"), FileChange("created.txt", "created"),
+    )
+    assert (root / "foreign").read_text() == "preexisting dirty file"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Bash heredocs")
+def test_shell_write_budget_and_heredoc_body_are_separate_from_direct_writes(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_workspace_changes, "MAX_ENTRIES", 1)
+    (tmp_path / "foreign").write_text("from another window")
+    command = """cat > 'first file' <<'END'
+echo fake > foreign
+END
+cat <<'END' > second
+more
+END"""
+    session, _, _ = _make_session(tmp_path, monkeypatch, [
+        _tool_request(
+            AdapterToolCall("one", "Bash", {"command": command}),
+            AdapterToolCall("two", "Write", {"file_path": "direct", "content": "ok"}),
+        ), _final("done"),
+    ], limits=LoopLimits(max_tool_result_bytes=48))
+    finished = _collect(session)[-1]
+    assert finished.files == (
+        FileChange("first file", "created"), FileChange("direct", "created"),
+    )
+    assert finished.files_incomplete
+    assert (tmp_path / "second").read_text() == "more\n"
+    assert (tmp_path / "foreign").read_text() == "from another window"

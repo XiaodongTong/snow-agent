@@ -38,6 +38,7 @@ class UnfinishedTurn:
             "reply_preview": derive_turn_preview(self.request.latest_reply()),
             "tool_call_count": count_tool_calls(self.request.messages),
             "files": [asdict(file) for file in self.request.files],
+            **({"files_incomplete": True} if self.request.files_incomplete else {}),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             **({"error_code": self.error_code} if self.error_code else {}),

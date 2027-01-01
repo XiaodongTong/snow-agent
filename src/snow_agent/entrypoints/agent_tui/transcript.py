@@ -103,7 +103,10 @@ class UnfinishedReplay(ReplayTurn):
         if record.error_code:
             reason += f" [{record.error_code}]"
         files = tuple({"path": f.path, "change": f.change} for f in record.request.files)
-        return cls(record.request.messages, files, None, reason=reason)
+        return cls(
+            record.request.messages, files, None, reason=reason,
+            files_incomplete=record.request.files_incomplete,
+        )
 
 
 def replay_groups(turns: Iterable[ReplayTurn]):
@@ -245,6 +248,10 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
             self._rolled_back_note(len(event.rolled_back_steers), "the cancelled turn")
             self._files_note(event.files)
 
+        if isinstance(event, (TurnFinished, TurnFailed, TurnCancelled)):
+            if event.files and event.files_incomplete:
+                self.post_line("File list may be incomplete.", "note")
+
     def finish_turn(self) -> None:
         """End the turn: flush pending text and in-flight calls, reset state.
 
@@ -348,6 +355,8 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
             self._show_event(TurnFailed("incomplete_turn", "No final answer recorded.", (), files))
         else:
             self._show_event(TurnFinished(continued_reply(turn.messages, reply), files))
+        if files and turn.files_incomplete:
+            self.post_line("File list may be incomplete.", "note")
         # Detail redraw rebuilds messages, but timing belongs only to the transcript.
         if turn.transcript and "Total time: " in turn.transcript:
             footer = _TIME_FOOTER.search(_TRANSCRIPT_SGR.sub("", turn.transcript))

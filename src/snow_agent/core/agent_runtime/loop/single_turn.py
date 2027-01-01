@@ -294,6 +294,7 @@ async def stream_single_turn(
                     user_text=turn.user_text,
                     reply=terminal.reply,
                     files=terminal.files,
+                    **({"files_incomplete": True} if terminal.files_incomplete else {}),
                     entry=entry,
                     thinking=thinking,
                 )

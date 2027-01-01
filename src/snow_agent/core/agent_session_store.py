@@ -105,6 +105,7 @@ class TurnRecord:
     tool_call_count: int
     files: tuple[dict[str, str], ...]
     created_at: str
+    files_incomplete: bool = False
 
 
 @dataclass(frozen=True)
@@ -128,6 +129,7 @@ class ReplayTurn:
     files: tuple[dict[str, str], ...]
     transcript: str | None
     buddy: BuddyReply | None = None
+    files_incomplete: bool = False
 
 
 def _with_buddy_replies(turns, replies, fork) -> tuple[ReplayTurn, ...]:
@@ -193,8 +195,12 @@ def _session_title(conn: sqlite3.Connection, row: sqlite3.Row) -> str:
     return sid
 
 
-def _turn_files(raw: str) -> tuple[dict[str, str], ...]:
-    return tuple(item for item in json.loads(raw or "[]") if isinstance(item, dict))
+def _file_fields(raw: str) -> dict[str, Any]:
+    rows = json.loads(raw or "[]")
+    return {
+        "files": tuple(item for item in rows if isinstance(item, dict)),
+        "files_incomplete": "files_incomplete" in rows,
+    }
 
 
 def _corrupt(message: str, session_id: str | None = None) -> SnowError:
@@ -490,7 +496,8 @@ class SessionStore:
                         " WHERE session_id=? ORDER BY turn_no DESC LIMIT 1", (session_id,),
                     ).fetchone()
                     summary = (
-                        derive_session_summary(last[0], _turn_files(last[1])) if last else None
+                        derive_session_summary(last[0], _file_fields(last[1])["files"])
+                        if last else None
                     )
                     conn.execute(
                         "UPDATE sessions SET summary=? WHERE session_id=?", (summary, session_id)
@@ -561,6 +568,7 @@ class SessionStore:
         reply: str,
         files: Any,
         delta_messages: Any,
+        files_incomplete: bool = False,
         buddy_positions: tuple[tuple[int, int], ...] = (),
         checkpoint: Checkpoint | None = None,
         history: tuple[NeutralMessage, ...] = (),
@@ -580,12 +588,14 @@ class SessionStore:
                 " final assistant message.",
                 session_id,
             )
+        # v8 readers and forks retain the array and only expose dicts as files.
+        # A non-path marker also survives turns with no attributed paths.
         files_json = json.dumps(
             [
                 {"path": str(item.get("path", "")), "change": str(item.get("change", ""))}
                 for item in (files or ())
                 if isinstance(item, dict)
-            ],
+            ] + (["files_incomplete"] if files_incomplete else []),
             ensure_ascii=False,
         )
         thinking_json = serialize_thinking(thinking)
@@ -1014,7 +1024,7 @@ class SessionStore:
             turns=_with_buddy_replies((
                 ReplayTurn(
                     messages=tuple(by_turn.get(item["turn_no"], ())),
-                    files=_turn_files(item["files_json"]),
+                    **_file_fields(item["files_json"]),
                     transcript=item["rendered"],
                 )
                 for item in turn_rows
@@ -1141,7 +1151,7 @@ class SessionStore:
                 user_preview=item["user_preview"],
                 reply_preview=item["reply_preview"],
                 tool_call_count=int(item["tool_call_count"]),
-                files=_turn_files(item["files_json"]),
+                **_file_fields(item["files_json"]),
                 created_at=item["created_at"],
             )
             for item in reversed(turn_rows)

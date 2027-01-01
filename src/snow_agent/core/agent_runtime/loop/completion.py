@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from ...agent_usage import attach_requested_usage
@@ -52,6 +53,10 @@ async def wait_for_completion(
             expired=activity.deadline_reached,
         )
         if outcome is not None:
+            if task.files_incomplete:
+                outcome = replace(outcome, files_incomplete=True)
+                if outcome.error is not None:
+                    outcome.error.details["files_incomplete"] = True
             await events.emit(TaskCompleted(outcome))
             return outcome
         if activity.closed:

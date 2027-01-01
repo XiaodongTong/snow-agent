@@ -795,3 +795,19 @@ def test_bash_changes_in_unborn_repo_match_run_and_session(
             assert code == 0
             assert (f"  {name} ({change})" if change else "no files changed") in output
         assert target.read_bytes() == after
+
+
+def test_incomplete_shell_coverage_survives_session_show(models_yaml, workspace, monkeypatch, capsys):
+    from test_agent_goal_cli import StepAdapter
+
+    steps = [("call", "Bash", {"command": "git --version"}), ("say", "done")]
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda entry, *_: StepAdapter(entry, steps))
+    args = ("agent", "run", "--config", str(models_yaml), "--cwd", str(workspace), "run")
+    code, result = json_out(capsys, *args, "--json")
+    assert code == 0 and result["files"] == [] and result["files_incomplete"] is True
+    code, saved = json_out(capsys, "agent", "sessions", "show", result["session_id"], "--json")
+    assert code == 0
+    assert saved["turns"][0]["files"] == []
+    assert saved["turns"][0]["files_incomplete"] is True
+    code, out, _ = cli(capsys, *args)
+    assert code == 0 and "File list may be incomplete" in out and "no files changed" not in out

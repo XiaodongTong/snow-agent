@@ -196,6 +196,7 @@ class RuntimeOutcome:
     executed: bool = True
     notes: tuple[str, ...] = field(default=())
     deadline_reached: bool = False
+    files_incomplete: bool = False
 
 
 __all__ = [

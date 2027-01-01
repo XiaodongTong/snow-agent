@@ -140,7 +140,7 @@ class AgentSession:
         subagent_tree: SubagentTree | None = None,
         depth: int = 0,
         session_id: str | None = None,
-        changes_sink: Callable[[str, str, Any], None] | None = None,
+        changes_sink: Callable[[dict[str, str], bool], None] | None = None,
     ) -> None:
         self._entry = entry
         self._tools = tools
@@ -571,10 +571,9 @@ class AgentSession:
         retried = False
         snapshot = self.conversation_history
         changes = TurnChanges(self._observer, exclude=journal.path if journal else None)
+        changes.incomplete = bool(pending and pending.files_incomplete)
         self._active_changes = changes
         self._usage_tracker.begin_turn()
-        # A fresh event per turn keeps the flag bound to the running loop
-        # and drops stale cancellation requests from between turns.
         self._cancel_event = asyncio.Event()
         turn_token = object()
         self._set_tools_turn_token(turn_token)
@@ -634,7 +633,7 @@ class AgentSession:
             request = PendingRequest(
                 schedule, delta,
                 saved_files if saved_files is not None else await files(final=False),
-                original, self.mode, recovery_owner, continuation,
+                original, self.mode, recovery_owner, continuation, changes.incomplete,
             )
             if schedule is not None:
                 # Keep the controller's quota record in sync before it converts
@@ -663,12 +662,12 @@ class AgentSession:
                     error.code, error.message, tuple(error.next_steps), saved_files,
                     rolled_back_steers=tuple(injected_steers),
                     usage=self._usage_tracker.snapshot(), rolled_back_notifications=rolled_bg,
-                    details=error.details,
+                    details=error.details, files_incomplete=changes.incomplete,
                 )
             return TurnCancelled(
                 saved_files, rolled_back_steers=tuple(injected_steers),
                 usage=self._usage_tracker.snapshot(), rolled_back_notifications=rolled_bg,
-                terminated_background=terminated_bg,
+                terminated_background=terminated_bg, files_incomplete=changes.incomplete,
             )
 
         self._journal = journal
@@ -861,7 +860,7 @@ class AgentSession:
                     yield TurnFailed(
                         failure.code, failure.message, failure.next_steps, saved_files,
                         usage=self._usage_tracker.snapshot(), recovery=recovery,
-                        details=failure.details,
+                        details=failure.details, files_incomplete=changes.incomplete,
                     )
                     return
                 text = "".join(step.text)
@@ -933,7 +932,9 @@ class AgentSession:
                         return
                     await save_boundary(finished_files)
                     reply = continued_reply(self._history, reply)
-                    yield TurnFinished(reply, finished_files, usage=commit())
+                    yield TurnFinished(
+                        reply, finished_files, usage=commit(), files_incomplete=changes.incomplete
+                    )
                     return
 
                 completed, completed_images = step.completed, step.images
@@ -962,9 +963,7 @@ class AgentSession:
                             if journal is not None:
                                 journal.tool(call, bounded, event.index, duration_ms)
                             completed[event.index] = bounded
-                            # Settled before the next call is admitted, so nothing
-                            # else of this turn runs inside a Bash observation.
-                            await changes.after_tool(call.name, bounded)
+                            changes.collect()
                             yield ToolCallFinished.from_result(
                                 call, bounded, duration_ms, event.display
                             )
@@ -1026,8 +1025,6 @@ class AgentSession:
             self._journal = None
             self._active_changes = None
             self._set_tools_turn_token(None)
-            # Exit paths without a terminal event leave a running call unobserved.
-            changes.abandon()
             if not committed:
                 self._requeue_background(turn_token)
 
@@ -1055,9 +1052,12 @@ class AgentSession:
         view: HistoryView | None,
         images_by_call: dict[int, tuple[ImagePart, ...]] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        result, display = execute_tool_call(
-            self._tools, call, view, self._limits.max_tool_result_bytes
-        )
+        changes = self._active_changes
+        with self._observer.observe():
+            result, display = execute_tool_call(
+                self._tools, call, view, self._limits.max_tool_result_bytes,
+                record_write=changes.record_write if changes is not None else None,
+            )
         images = self._take_tool_images()
         if images_by_call is not None and images and result.get("ok") is True:
             images_by_call[id(call)] = images

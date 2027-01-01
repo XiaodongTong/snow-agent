@@ -3,8 +3,8 @@
 This serves change attribution, not permissions. A command is read-only
 here only when every simple command in it is a known read-only program
 called without expansions, substitutions, background jobs or redirections
-that could write. Anything else is opaque: it is observed as potentially
-writing, so an unclear construct only widens observation.
+that could write. Other commands may need write tracking. An unknown command
+is never evidence that a particular path belongs to this session.
 """
 
 from __future__ import annotations

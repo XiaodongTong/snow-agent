@@ -136,8 +136,8 @@ class TurnFinished:
 
     ``files`` lists what the turn changed (``FileChange`` entries with
     ``path`` and ``change`` of ``"created"`` / ``"modified"``), in
-    first-observed order. Subprocess writes count once observed between
-    the start and the exit of one of the turn's Bash calls. ``usage`` carries
+    first-observed order. Only attributed writes count. An opaque shell
+    command may leave ``files_incomplete`` true. ``usage`` carries
     the session usage snapshot at turn end, or ``None`` when the running
     session predates usage tracking.
     """
@@ -145,6 +145,7 @@ class TurnFinished:
     reply: str
     files: tuple[FileChange, ...]
     usage: ContextUsageSnapshot | None = None
+    files_incomplete: bool = False
 
 
 @dataclass(frozen=True)
@@ -192,6 +193,7 @@ class TurnFailed:
     rolled_back_notifications: tuple[BackgroundDelivery, ...] = ()
     recovery: Recovery | None = None
     details: dict[str, Any] | None = None
+    files_incomplete: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,6 +212,7 @@ class TurnCancelled:
     usage: ContextUsageSnapshot | None = None
     rolled_back_notifications: tuple[BackgroundDelivery, ...] = ()
     terminated_background: tuple[BackgroundCommandInfo, ...] = ()
+    files_incomplete: bool = False
 
 
 TurnEvent = (
