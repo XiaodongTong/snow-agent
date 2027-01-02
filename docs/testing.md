@@ -4,6 +4,8 @@
 
 在 GitHub Actions 手动运行 `Windows verification` 可在 `windows-latest` 上分别用 Python 3.10 至 3.13 执行默认套件和隔离安装检查，并用 Python 3.12 构建和冒烟验证独立 ZIP。该工作流只有仓库读取权限，不发布版本。
 
+调试 Windows 安装时，可在 `Windows verification` 的 `release-run` 输入同版本的 Release 运行 ID。工作流复用该次运行的可执行包和 npm 包，从当前 Git ref 生成安装脚本，再验证 PowerShell 和 npm 安装、首次配置向导及 daemon 启停。
+
 在 Windows Terminal 下用 PowerShell 7 和 Windows PowerShell 5.1 分别检查首跑、中文组词、换行与发送、Plan 切换、图片粘贴、窗口缩放、断开接入和退出工作区提示。用 `snow daemon start`、`status` 和 `stop` 检查脱离终端的运行状态。
 
 运行 `python script/run_tests.py`。POSIX PTY 用例在 Windows 跳过，`test_agent_tui_terminal_win.py` 在各平台覆盖控制台模式、输入记录、游标、缩放与 EOF。`test_platform_primitives.py` 覆盖跨进程锁、原子发布、进程身份与清理、回环认证。Windows 发布前用 `python -m build`、`python script/check_distribution.py dist/*.whl dist/*.tar.gz` 和 `python script/build_standalone.py --mode onedir --target windows-x86_64` 验证两个入口与资源。

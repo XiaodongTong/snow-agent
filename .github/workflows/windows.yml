@@ -2,12 +2,17 @@ name: Windows verification
 
 on:
   workflow_dispatch:
+    inputs:
+      release-run:
+        description: Optional Release run ID with artifacts of the current version to verify
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   verify:
+    if: inputs.release-run == ''
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -34,3 +39,34 @@ jobs:
           python -m pip install pyinstaller
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python script/build_standalone.py --mode onedir --target windows-x86_64 --output-dir dist-standalone
+
+  verify-release-installers:
+    if: inputs.release-run != ''
+    runs-on: windows-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release-run }}
+          name: release-github
+          path: release/github
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release-run }}
+          name: release-npm
+          path: release/npm
+      - run: python script/release_artifacts.py render-installers release/github
+      - run: python -m pip install pywinpty
+      - run: python script/check_installers.py release --target windows-x86_64

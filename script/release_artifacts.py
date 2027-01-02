@@ -33,6 +33,14 @@ def registry_metadata(url: str):
         raise
 
 
+def render_installers(output: Path) -> None:
+    tag = f"v{package_version()}"
+    output.mkdir(parents=True, exist_ok=True)
+    for name in ("install.sh", "install.ps1"):
+        source = (ROOT / "script" / name).read_text(encoding="utf-8")
+        (output / name).write_text(source.replace("@SNOW_RELEASE_TAG@", tag), encoding="utf-8")
+
+
 def assemble(archives: Path, output: Path) -> None:
     tag = f"v{package_version()}"
     output.mkdir(parents=True, exist_ok=True)
@@ -46,9 +54,7 @@ def assemble(archives: Path, output: Path) -> None:
         shutil.copy2(archive, output)
         checksums.append(f"{checksum}  {name}\n")
     (output / "SHA256SUMS.txt").write_text("".join(checksums), encoding="utf-8")
-    for name in ("install.sh", "install.ps1"):
-        source = (ROOT / "script" / name).read_text(encoding="utf-8")
-        (output / name).write_text(source.replace("@SNOW_RELEASE_TAG@", tag), encoding="utf-8")
+    render_installers(output)
 
 
 def prepare_pypi(directory: Path) -> None:
@@ -136,15 +142,19 @@ def main() -> None:
     assembly = commands.add_parser("assemble")
     assembly.add_argument("archives", type=Path)
     assembly.add_argument("output", type=Path)
-    for command in ("prepare-pypi", "publish-npm", "stage-github"):
+    for command in ("render-installers", "prepare-pypi", "publish-npm", "stage-github"):
         commands.add_parser(command).add_argument("directory", type=Path)
     args = parser.parse_args()
     if args.command == "assemble":
         assemble(args.archives, args.output)
     else:
-        {"prepare-pypi": prepare_pypi, "publish-npm": publish_npm, "stage-github": stage_github}[
-            args.command
-        ](args.directory)
+        actions = {
+            "render-installers": render_installers,
+            "prepare-pypi": prepare_pypi,
+            "publish-npm": publish_npm,
+            "stage-github": stage_github,
+        }
+        actions[args.command](args.directory)
 
 
 if __name__ == "__main__":

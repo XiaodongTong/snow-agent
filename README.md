@@ -47,16 +47,13 @@
 
 ## 安装
 
-独立包覆盖 macOS Apple Silicon（M1 及更新机型）、Linux x86_64（glibc，Ubuntu 22.04 构建基线）和 Windows x64。安装后可运行 `snow` 或 `snow-agent`。
+任选一种方式安装。装好后运行 `snow --version` 验证，再运行 `snow` 进入首次配置。
 
-### npm（Node.js 20+）
+### 脚本安装（免 Python、免 Node.js）
 
-```bash
-npm install -g snow-agent
-snow --version
-```
+支持 macOS Apple Silicon（M1 及更新机型）、Linux x86_64（glibc，Ubuntu 22.04 构建基线）和 Windows x64。脚本下载并校验对应的可执行包，再把 Snow 加到用户 PATH。升级时重跑对应的安装命令。[GitHub Releases](https://github.com/snow-ai-labs/snow-agent/releases)
 
-### macOS 和 Linux（免 Python、免 Node.js）
+**macOS 和 Linux**
 
 ```sh
 curl -fsSL https://github.com/snow-ai-labs/snow-agent/releases/latest/download/install.sh | sh
@@ -64,28 +61,29 @@ curl -fsSL https://github.com/snow-ai-labs/snow-agent/releases/latest/download/i
 
 如果安装器新增了 PATH 配置，打开新终端后运行 `snow`。
 
-### Windows PowerShell（免 Python、免 Node.js）
+**Windows PowerShell**
 
 ```powershell
 $installer = [IO.Path]::GetTempFileName(); try { Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/snow-ai-labs/snow-agent/releases/latest/download/install.ps1' -OutFile $installer; & ([ScriptBlock]::Create([IO.File]::ReadAllText($installer))) } finally { Remove-Item -LiteralPath $installer }
 ```
 
-在 Windows 10 1903 及以上版本或 Windows 11 上，使用 Windows Terminal 和 PowerShell 7 或 Windows PowerShell 5.1。代码委派和 worktree 需要 Git for Windows。内置 Agent 通过 PowerShell 执行命令。
+使用 Windows 10 1903 及以上版本或 Windows 11 上的 Windows Terminal 和 PowerShell 7 或 Windows PowerShell 5.1。代码委派和 worktree 需要 Git for Windows。
 
-### PyPI 和手动下载
-
-PyPI 安装需要 Python 3.10 或更高版本，也适用于 Windows ARM64。[1.7.5 已发布至 PyPI](https://pypi.org/project/snow-agent/1.7.5/)。
+### PyPI 安装（Python 3.10+）
 
 ```bash
 pip install snow-agent
-snow --version
 ```
 
-Windows 上也可运行 `py -m pip install snow-agent`。Python 安装使用 IANA 时区名时，若系统缺少时区数据，可运行 `py -m pip install tzdata`。
+macOS、Linux 和 Windows 都可使用，Windows ARM64 也可用 `py -m pip install snow-agent`。升级运行 `snow upgrade`。[1.7.5 已发布至 PyPI](https://pypi.org/project/snow-agent/1.7.5/)。
 
-手动安装可到 [GitHub Releases](https://github.com/snow-ai-labs/snow-agent/releases) 下载对应压缩包和 `SHA256SUMS.txt`，核对后完整解压，再把解压目录加入 PATH。
+### npm 安装（Node.js 20+）
 
-用原渠道升级。npm 使用 `npm install -g snow-agent@latest`，脚本安装重跑安装命令，PyPI 安装使用 `snow upgrade`。
+```bash
+npm install -g snow-agent
+```
+
+npm 会为当前平台选取对应的可执行包。升级运行 `npm install -g snow-agent@latest`。如果镜像源还没同步，可在安装命令末尾加上 `--registry=https://registry.npmjs.org`，单次使用官方源。
 
 ## 三分钟上手
 

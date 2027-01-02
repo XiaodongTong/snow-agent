@@ -4,6 +4,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 if ($Version -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
     throw 'Specify a release tag such as v1.2.3.'
 }
@@ -30,21 +31,32 @@ try {
     $url = "https://github.com/snow-ai-labs/snow-agent/releases/download/$Version"
     Invoke-WebRequest -UseBasicParsing -Uri "$url/SHA256SUMS.txt" -OutFile $checksums
     Invoke-WebRequest -UseBasicParsing -Uri "$url/$archive" -OutFile $zipFile
-    $rows = @(Get-Content -LiteralPath $checksums | ForEach-Object {
+    $rows = @([IO.File]::ReadAllLines($checksums) | ForEach-Object {
         $parts = $_.Trim() -split '\s+'
         if ($parts.Count -eq 2 -and $parts[1] -ceq $archive) { $parts[0] }
     })
-    $actual = (Get-FileHash -LiteralPath $zipFile -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($zipFile)
+    try {
+        $actual = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha256.Dispose()
+    }
     if ($rows.Count -ne 1 -or $rows[0] -cne $actual) {
         throw "SHA-256 verification failed for $archive."
     }
 
-    Expand-Archive -LiteralPath $zipFile -DestinationPath $stage
+    if (!('System.IO.Compression.ZipFile' -as [type])) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+    }
+    $unpacked = Join-Path $stage 'unpacked'
+    [IO.Compression.ZipFile]::ExtractToDirectory($zipFile, $unpacked)
     $key = "$Version-$($actual.Substring(0, 20))"
     $installed = Join-Path $versions $key
     if (![IO.Directory]::Exists($installed)) {
         try {
-            [IO.Directory]::Move((Join-Path $stage $stem), $installed)
+            [IO.Directory]::Move((Join-Path $unpacked $stem), $installed)
         } catch [IO.IOException] {
             if (![IO.Directory]::Exists($installed)) { throw }
         }
