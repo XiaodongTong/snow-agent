@@ -114,8 +114,8 @@ if [ "$has_origin" -eq 0 ]; then
   exit 0
 fi
 
-# 等待 GitHub Actions 发布到 PyPI 并更新本地 snow 版本（超时或测试/工作流未通过则忽略并结束）
-TIMEOUT_SECONDS="${S_TAG_WAIT_TIMEOUT:-300}"
+# 等待各渠道发布完成后更新本机的 PyPI 安装。
+TIMEOUT_SECONDS="${S_TAG_WAIT_TIMEOUT:-900}"
 POLL_INTERVAL="${S_TAG_POLL_INTERVAL:-5}"
 PYPI_URL_BASE="${S_TAG_PYPI_URL_BASE:-https://pypi.org/pypi/snow-agent}"
 
@@ -161,20 +161,27 @@ upgrade_local_snow() {
 
 echo "等待 GitHub Actions Release 工作流与 PyPI 发布 ${NEW_VERSION}（超时 ${TIMEOUT_SECONDS}s）..."
 deadline=$((SECONDS + TIMEOUT_SECONDS))
-pypi_ready=0
+release_ready=0
 
-check_gh_failure() {
+release_and_pypi_ready() {
   local gh_state
   gh_state="$(gh_release_state)"
   case "$gh_state" in
     completed:success)
-      return 0
+      pypi_has_version "$NEW_VERSION"
       ;;
     completed:*)
       local conclusion="${gh_state#completed:}"
       echo "提示: GitHub Actions Release 工作流未通过（conclusion=${conclusion:-unknown}），忽略并结束，跳过本地 snow 更新。"
       exit 0
       ;;
+    unknown)
+      # Without gh access, the public installer asset confirms the draft has been published.
+      curl -fsIL --max-time 10 \
+        "https://github.com/snow-ai-labs/snow-agent/releases/download/$TAG/install.sh" \
+        >/dev/null 2>&1 && pypi_has_version "$NEW_VERSION"
+      ;;
+    *) return 1 ;;
   esac
 }
 
@@ -191,20 +198,15 @@ sleep_until_deadline() {
 }
 
 while [ "$SECONDS" -lt "$deadline" ]; do
-  if pypi_has_version "$NEW_VERSION"; then
-    pypi_ready=1
+  if release_and_pypi_ready; then
+    release_ready=1
     break
   fi
-  check_gh_failure
   sleep_until_deadline || break
 done
 
-if [ "$pypi_ready" -ne 1 ] && pypi_has_version "$NEW_VERSION"; then
-  pypi_ready=1
-fi
-
-if [ "$pypi_ready" -ne 1 ]; then
-  echo "提示: 等待 ${TIMEOUT_SECONDS}s 后仍未检测到 PyPI 新版本 ${NEW_VERSION}，忽略并结束，跳过本地 snow 更新。"
+if [ "$release_ready" -ne 1 ] && ! release_and_pypi_ready; then
+  echo "提示: 等待 ${TIMEOUT_SECONDS}s 后仍未检测到 ${NEW_VERSION} 完成发布，忽略并结束，跳过本地 snow 更新。"
   exit 0
 fi
 

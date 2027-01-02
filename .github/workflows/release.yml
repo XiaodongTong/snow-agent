@@ -1,6 +1,7 @@
 name: Release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
@@ -8,127 +9,233 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  publish-pypi:
+  validate:
     runs-on: ubuntu-latest
-    # 两个 scope 必须在同一级 permissions 声明：permissions 块内未列出的 scope 一律归 none，
-    # 若只写 id-token: write 会把 contents 覆盖归零，checkout 拉取本仓库报 Repository not found。
-    permissions:
-      contents: read
-      # PyPI Trusted Publishing：以 OIDC 换取发布凭据，仓库无需存放 token
-      id-token: write
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
       - name: Check tag matches package version
+        if: github.event_name == 'push'
         run: >-
           python -c "import os, runpy, sys; v = runpy.run_path('src/snow_agent/__init__.py')['__version__'];
           sys.exit(0 if os.environ['GITHUB_REF_NAME'] == 'v' + v else 'Tag and package version differ')"
+      - run: python script/check_source_budget.py
+      - name: Define native platform matrix
+        id: platforms
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          print("matrix=" + json.dumps({"include": [
+              {"os": "ubuntu-22.04", "target": "linux-x86_64"},
+              {"os": "macos-latest", "target": "macos-arm64"},
+              {"os": "windows-latest", "target": "windows-x86_64"},
+          ]}))
+          PY
+    outputs:
+      matrix: ${{ steps.platforms.outputs.matrix }}
 
-      - name: Check production source budget
-        run: python script/check_source_budget.py
-
+  build-pypi:
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Build sdist and wheel
         run: |
           python -m pip install --upgrade build
           python -m build
-
       - name: Check distributions and isolated install
         run: python script/check_distribution.py dist/*.whl dist/*.tar.gz
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/*
+          overwrite: true
+          if-no-files-found: error
 
   build-standalone:
+    needs: validate
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: linux-x86_64
-          - os: macos-latest
-            target: macos-arm64
-          - os: windows-latest
-            target: windows-x86_64
+      matrix: ${{ fromJSON(needs.validate.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Check tag matches package version
-        run: >-
-          python -c "import os, runpy, sys; v = runpy.run_path('src/snow_agent/__init__.py')['__version__'];
-          sys.exit(0 if os.environ['GITHUB_REF_NAME'] == 'v' + v else 'Tag and package version differ')"
-
       - name: Install runtime and PyInstaller
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install . pyinstaller
-
-      - name: Check Windows distributions and isolated install
+        run: python -m pip install . pyinstaller
+      - name: Add IANA timezone data to the Windows bundle
         if: runner.os == 'Windows'
-        run: |
-          python -m pip install build tzdata
-          python -m build
-          python script/check_distribution.py dist/*.whl dist/*.tar.gz
-
-      - name: Build and smoke-test standalone executable
-        run: >
+        run: python -m pip install tzdata
+      - name: Build and smoke-test final standalone archive
+        run: >-
           python script/build_standalone.py
           --mode onedir
           --target "${{ matrix.target }}"
           --output-dir dist-standalone
-
-      - name: Upload standalone archive
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: standalone-${{ matrix.target }}
           path: dist-standalone/*
+          overwrite: true
+          if-no-files-found: error
 
-  publish-github-release:
-    needs: [publish-pypi, build-standalone]
+  assemble:
+    needs: build-standalone
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: standalone-*
+          path: dist-standalone
+          merge-multiple: true
+      - run: python script/release_artifacts.py assemble dist-standalone release/github
+      - run: python script/build_npm.py --archive-dir dist-standalone --output-dir release/npm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-github
+          path: release/github/*
+          overwrite: true
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-npm
+          path: release/npm/*
+          overwrite: true
+          if-no-files-found: error
+
+  verify-installers:
+    needs: [validate, build-pypi, assemble]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.validate.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-github
+          path: release/github
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-npm
+          path: release/npm
+      - name: Install POSIX terminal test driver
+        if: runner.os != 'Windows'
+        run: python -m pip install pexpect
+      - name: Install Windows terminal test driver
+        if: runner.os == 'Windows'
+        run: python -m pip install pywinpty
+      - run: python script/check_installers.py release --target "${{ matrix.target }}"
+      - name: Download Python distributions on Windows
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist
+      - name: Verify isolated Python install on Windows
+        if: runner.os == 'Windows'
+        run: python script/check_distribution.py dist/*.whl dist/*.tar.gz
+
+  stage-github-release:
+    if: github.event_name == 'push'
+    needs: verify-installers
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-
-      - name: Download standalone archives
-        uses: actions/download-artifact@v4
+      - uses: actions/setup-python@v5
         with:
-          pattern: standalone-*
-          path: dist-standalone
-          merge-multiple: true
-
-      - name: Assemble checksums
-        run: |
-          cat dist-standalone/*.sha256 | sort -k2 > dist-standalone/SHA256SUMS.txt
-          cat dist-standalone/SHA256SUMS.txt
-
-      - name: Publish GitHub Release
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-github
+          path: release/github
+      - run: python script/release_artifacts.py stage-github release/github
         env:
           GH_TOKEN: ${{ github.token }}
+
+  publish-pypi:
+    needs: stage-github-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist
+      - id: pending
+        run: python script/release_artifacts.py prepare-pypi dist
+      - if: steps.pending.outputs.publish == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-npm:
+    needs: stage-github-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-npm
+          path: release/npm
+      - run: python script/release_artifacts.py publish-npm release/npm
+
+  publish-github-release:
+    needs: [publish-pypi, publish-npm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the verified draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" \
-              dist-standalone/*.tar.gz \
-              dist-standalone/*.zip \
-              dist-standalone/SHA256SUMS.txt \
-              --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" \
-              dist-standalone/*.tar.gz \
-              dist-standalone/*.zip \
-              dist-standalone/SHA256SUMS.txt \
-              --title "$GITHUB_REF_NAME" \
-              --generate-notes
+          is_draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)
+          if [ "$is_draft" = true ]; then
+            gh release edit "$GITHUB_REF_NAME" --draft=false --latest
           fi

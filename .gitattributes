@@ -1,2 +1,3 @@
 # Keep source byte budgets and Python fixtures identical on Windows checkouts.
 *.py text eol=lf
+/script/install.sh text eol=lf

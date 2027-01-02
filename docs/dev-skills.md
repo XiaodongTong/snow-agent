@@ -39,19 +39,19 @@ bash script/s-plan.sh next <子目录> <主题>    # 输出下一个规范文件
 bash script/s-tag.sh [1|2|3|X.Y.Z]
 ```
 
-脚本先执行 `python3 script/check_source_budget.py`，然后升级 `src/snow_agent/__init__.py` 的 `__version__` → 同步 `README.md` 的 PyPI 版本链接 → 提交 `chore: 发布 vX.Y.Z` → 创建 annotated tag `vX.Y.Z` → 推送当前分支与 tag → 在超时时间内（默认 300 秒，`S_TAG_WAIT_TIMEOUT` 可配）等待 GitHub Actions `Release` 工作流完成且 PyPI 发布出新版本后，自动升级本地 `snow` 版本。若超时未打出新版本或 GitHub Actions 测试/构建未通过，脚本打印提示后直接忽略并正常结束（exit 0），不阻塞或追查工作流失败；打版与推送阶段任一步失败即停止，已产生的变更如实报告，不自动回滚。
+脚本先执行 `python3 script/check_source_budget.py`，然后升级 `src/snow_agent/__init__.py` 的 `__version__` → 同步 `README.md` 的 PyPI 版本链接 → 提交 `chore: 发布 vX.Y.Z` → 创建 annotated tag `vX.Y.Z` → 推送当前分支与 tag → 在超时时间内（默认 900 秒，`S_TAG_WAIT_TIMEOUT` 可配）等待 GitHub Actions `Release` 工作流完成且 PyPI 发布出新版本后，自动升级本地 `snow` 版本。若超时未打出新版本或 GitHub Actions 测试/构建未通过，脚本打印提示后直接忽略并正常结束（exit 0），不阻塞或追查工作流失败；打版与推送阶段任一步失败即停止，已产生的变更如实报告，不自动回滚。
 
 - `src/snow_agent/__init__.py` 的 `__version__` 是唯一版本来源；`pyproject.toml` 以 `dynamic = ["version"]` 读取，禁止手工改 `pyproject.toml` 版本。
 - 发布在当前分支上进行；本地或远程已存在同名 tag、或新版本与当前版本相同时拒绝执行。
 
 ## 发布流水线（GitHub Actions）
 
-`.github/workflows/release.yml` 由 tag `v*` 推送触发，并行执行两条发布任务：
+`.github/workflows/release.yml` 支持手动运行构建和验收。推送 `vX.Y.Z` tag 后，在验收通过后执行发布。Python 包、npm 包和 GitHub Release 共用 `src/snow_agent/__init__.py` 的版本。
 
-- `publish-pypi`：依次校验 tag 版本和源码字节预算，构建并验证 sdist 与 wheel，再通过 PyPI Trusted Publishing（OIDC）发布。
-- `build-standalone`：在 `linux-x86_64`、`macos-arm64` 与 `windows-x86_64` 上经 `script/build_standalone.py`（PyInstaller `onedir` 模式）构建并冒烟验证免 Python 环境的独立可执行压缩包。Linux 和 macOS 使用 tar.gz，`snow-agent` 软链接到 `snow`。Windows 另验隔离安装的 wheel，独立 ZIP 中的 `snow.exe` 和 `snow-agent.exe` 共用 `_internal`。所有压缩包的 SHA-256 汇入 `SHA256SUMS.txt` 后由 `publish-github-release` 附着到对应 tag 的 GitHub Release。
+1. 构建 PyPI wheel 和 sdist，并运行内容检查和隔离安装。用 PyInstaller `onedir` 构建 `macos-arm64`、`linux-x86_64`、`windows-x86_64`，解压最终压缩包验证两个 CLI 入口和 daemon。
+2. 将原始压缩包分别装入 `snow-agent-macos-arm64`、`snow-agent-linux-x64`、`snow-agent-windows-x86_64`，同时生成入口包 `snow-agent`。在三个平台上通过本地 npm registry 和下载端点走一遍安装、首次配置和 daemon 启停。
+3. 创建 GitHub Release 草稿，上传三个压缩包、`SHA256SUMS.txt`、`install.sh` 和 `install.ps1`。npm 先发平台包再发入口包。PyPI 上传已验收的 wheel 和 sdist。两个 registry 发布成功后公开 GitHub Release。
 
-仓库不配置 push/PR 自动测试工作流，一次打版只触发 tag 上的 Release 一次运行；`.github/workflows/windows.yml` 提供手动 `workflow_dispatch` 的 Windows 验证工作流（见 [Windows 验证](testing.md#windows-验证)）。
+首次接入 npm 时，维护者用 npm 账号和 2FA 初始化四个包，并为每个包登记 GitHub Trusted Publisher。仓库填写 `snow-ai-labs/snow-agent`，工作流文件填写 `release.yml`，允许 `npm publish`，environment 留空。PyPI 使用已有项目 `snow-agent` 的 OIDC 授权，核对登记的仓库 owner 和工作流文件与当前仓库匹配。
 
-- 仓库不存放 PyPI token；发布凭据由 PyPI 侧的 Trusted Publisher 颁发，已在 PyPI 的 snow-agent 项目设置中登记：owner `XiaodongTong`、repo `snow-agent`、workflow `release.yml`（environment 留空）。发布失败时先核对该登记与工作流是否匹配，修复后删除该 tag 重新打版。
-- npm 发布未接入：npm 壳包尚未实施，当前工作流发布 PyPI 与 GitHub Releases 独立可执行包。npm 包落地后在同一工作流追加 publish job，skill 与本文档同步更新。
+遇到发布失败时修复问题后使用同一次运行的 **Re-run failed jobs**。发布步骤核对已存在的资产或包的摘要，复用相同的产物。摘要冲突时先查明版本和来源。`Windows verification` 还可手动运行不同 Python 版本的默认测试与隔离安装，见 [Windows 验证](testing.md#windows-验证)。

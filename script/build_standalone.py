@@ -13,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
+from zipfile import ZipFile
 
 EXE = "snow.exe" if os.name == "nt" else "snow"
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,7 +113,7 @@ def build_bundle(
     return dist_dir / "snow" / EXE
 
 
-def smoke_test(binary: Path, expected_version: str) -> None:
+def smoke_test(binary: Path, expected_version: str, alias: Path | None = None) -> None:
     binary = binary.resolve()
     with tempfile.TemporaryDirectory(prefix="snow-standalone-smoke-") as tmp:
         tmp_path = Path(tmp)
@@ -124,9 +125,9 @@ def smoke_test(binary: Path, expected_version: str) -> None:
         }
         env["SNOW_AGENT_CONFIG_DIR"] = str(config_dir)
 
-        def run_snow(*args: str) -> subprocess.CompletedProcess[str]:
+        def run_snow(*args: str, executable: Path = binary) -> subprocess.CompletedProcess[str]:
             return subprocess.run(
-                [str(binary), *args],
+                [str(executable), *args],
                 cwd=tmp_path,
                 env=env,
                 capture_output=True,
@@ -135,9 +136,10 @@ def smoke_test(binary: Path, expected_version: str) -> None:
                 timeout=30,
             )
 
-        ver = run_snow("--version").stdout.strip()
-        if expected_version not in ver:
-            raise SystemExit(f"Expected version {expected_version!r} in {ver!r}")
+        for executable in (binary, alias) if alias is not None else (binary,):
+            version_words = run_snow("--version", executable=executable).stdout.split()
+            if expected_version not in version_words:
+                raise SystemExit(f"Expected version {expected_version!r} from {executable}")
 
         for cmd in (
             ("--help", "--json"),
@@ -215,6 +217,9 @@ def main() -> int:
     parser.add_argument("--skip-smoke", action="store_true")
     parser.add_argument("--skip-archive", action="store_true")
     args = parser.parse_args()
+    actual_target = platform_tag()
+    if args.target != actual_target:
+        parser.error(f"--target {args.target} does not match this interpreter ({actual_target})")
 
     version = package_version()
     with tempfile.TemporaryDirectory(prefix="snow-pyinstaller-") as tmp:
@@ -227,16 +232,31 @@ def main() -> int:
             work_dir=work_dir,
             pyinstaller_python=Path(sys.executable),
         )
-        if not args.skip_smoke:
-            smoke_test(binary, version)
         if not args.skip_archive:
-            package_archive(
+            archive = package_archive(
                 mode=args.mode,
                 dist_dir=dist_dir,
                 output_dir=args.output_dir,
                 version=version,
                 target_tag=args.target,
             )
+            if not args.skip_smoke:
+                unpacked = tmp_path / "unpacked"
+                if archive.suffix == ".zip":
+                    with ZipFile(archive) as zipped:
+                        zipped.extractall(unpacked)
+                else:
+                    with tarfile.open(archive, "r:gz") as tar:
+                        tar.extractall(unpacked, filter="data")
+                bundle = unpacked / f"snow-agent-v{version}-{args.target}"
+                if args.mode == "onedir" and not (bundle / "_internal").is_dir():
+                    raise SystemExit(f"Missing bundled runtime in {archive}")
+                alias = bundle / ("snow-agent.exe" if os.name == "nt" else "snow-agent")
+                if os.name != "nt" and not alias.is_symlink():
+                    raise SystemExit(f"Missing snow-agent symlink in {archive}")
+                smoke_test(bundle / EXE, version, alias)
+        elif not args.skip_smoke:
+            smoke_test(binary, version)
     return 0
 
 

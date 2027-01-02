@@ -25,12 +25,12 @@ argument-hint: "[1|2|3|X.Y.Z]"
 bash script/s-tag.sh [1|2|3|X.Y.Z]
 ```
 
-脚本依次完成：升级 `src/snow_agent/__init__.py` 的 `__version__`、同步 `README.md` 的 PyPI 版本链接、创建 `chore: 发布 vX.Y.Z` 提交、打 annotated tag `vX.Y.Z`、推送当前分支与 tag 到 origin，随后在超时时间（默认 300 秒，可通过 `S_TAG_WAIT_TIMEOUT` 覆盖）内轮询 GitHub Actions `Release` 工作流与 PyPI 新版本，发布就绪后自动更新本地安装的 `snow` 版本。
+脚本依次完成：升级 `src/snow_agent/__init__.py` 的 `__version__`、同步 `README.md` 的 PyPI 版本链接、创建 `chore: 发布 vX.Y.Z` 提交、打 annotated tag `vX.Y.Z`、推送当前分支与 tag 到 origin，随后在超时时间（默认 900 秒，可通过 `S_TAG_WAIT_TIMEOUT` 覆盖）内轮询 GitHub Actions `Release` 工作流与 PyPI 新版本，发布就绪后自动更新本地安装的 `snow` 版本。
 
 - 若超时时间内未在 PyPI 检测到新版本，或 GitHub Actions 工作流未通过（`conclusion` 非 `success`），脚本输出提示后直接正常结束（exit 0），忽略该问题且不再去排查或处理构建失败。
 - 打版与推送阶段任一步失败时如实报告现场（已改文件、已建 commit/tag），不手工补救，等用户决定。
 
-**报告结果**：版本变化（旧 → 新）、commit hash、tag 名、推送状态，以及 PyPI 发布等待与本地 `snow` 版本更新结果（若超时或工作流未通过则如实说明已忽略并结束）。
+**报告结果**：版本变化（旧 → 新）、commit hash、tag 名、推送状态，以及 各渠道发布状态与本地 `snow` 版本更新结果（若超时或工作流未通过则如实说明已忽略并结束）。
 
 ## 版本来源（唯一）
 
@@ -39,10 +39,9 @@ bash script/s-tag.sh [1|2|3|X.Y.Z]
 
 ## 发布流水线（GitHub Actions）
 
-- tag `v*` 推送后，`.github/workflows/release.yml` 构建 sdist/wheel 并发布到 PyPI。
-- 工作流会校验 tag 与包版本一致，不一致时发布失败并保留构建产物供排查。
-- 发布走 PyPI Trusted Publishing，PyPI 侧已登记：owner `XiaodongTong`、repo `snow-agent`、workflow `release.yml`（environment 留空）；发布失败时先核对该登记与工作流匹配，修复后删掉失败 tag 重新打版。
-- npm 发布未接入：npm 壳包尚未实施，Release 工作流只发布 PyPI。npm 包落地后在同一工作流中追加 publish job，本 skill 无需改动。
+- 推送 `v*` tag 后，`release.yml` 先构建并验收 PyPI 与三个独立平台包，再发布 PyPI、npm 和 GitHub Release。
+- PyPI 和 npm 都通过 Trusted Publishing 发布。GitHub Release 在两个 registry 发布成功后公开。
+- 发布中途失败时保留 tag，在原工作流运行中重新运行失败的 job，复用已验收的产物。渠道配置和产物见 [发布流水线](../docs/dev-skills.md#发布流水线github-actions)。
 
 ## 规则
 

@@ -47,21 +47,45 @@
 
 ## 安装
 
-支持 macOS、Linux 和 Windows。通过 pip 安装需要 Python 3.10 或更高版本。[1.7.5 已发布至 PyPI](https://pypi.org/project/snow-agent/1.7.5/)。
+独立包覆盖 macOS Apple Silicon（M1 及更新机型）、Linux x86_64（glibc，Ubuntu 22.04 构建基线）和 Windows x64。安装后可运行 `snow` 或 `snow-agent`。
+
+### npm（Node.js 20+）
+
+```bash
+npm install -g snow-agent
+snow --version
+```
+
+### macOS 和 Linux（免 Python、免 Node.js）
+
+```sh
+curl -fsSL https://github.com/snow-ai-labs/snow-agent/releases/latest/download/install.sh | sh
+```
+
+如果安装器新增了 PATH 配置，打开新终端后运行 `snow`。
+
+### Windows PowerShell（免 Python、免 Node.js）
+
+```powershell
+$installer = [IO.Path]::GetTempFileName(); try { Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/snow-ai-labs/snow-agent/releases/latest/download/install.ps1' -OutFile $installer; & ([ScriptBlock]::Create([IO.File]::ReadAllText($installer))) } finally { Remove-Item -LiteralPath $installer }
+```
+
+在 Windows 10 1903 及以上版本或 Windows 11 上，使用 Windows Terminal 和 PowerShell 7 或 Windows PowerShell 5.1。代码委派和 worktree 需要 Git for Windows。内置 Agent 通过 PowerShell 执行命令。
+
+### PyPI 和手动下载
+
+PyPI 安装需要 Python 3.10 或更高版本，也适用于 Windows ARM64。[1.7.5 已发布至 PyPI](https://pypi.org/project/snow-agent/1.7.5/)。
 
 ```bash
 pip install snow-agent
 snow --version
 ```
 
-也可以从 [GitHub Releases](https://github.com/XiaodongTong/snow-agent/releases) 下载免 Python 环境的独立可执行包（Linux x86_64、macOS arm64 和 Windows x86_64），解压即用。pip 安装的版本之后用 `snow upgrade` 升级。
+Windows 上也可运行 `py -m pip install snow-agent`。Python 安装使用 IANA 时区名时，若系统缺少时区数据，可运行 `py -m pip install tzdata`。
 
-### Windows
+手动安装可到 [GitHub Releases](https://github.com/snow-ai-labs/snow-agent/releases) 下载对应压缩包和 `SHA256SUMS.txt`，核对后完整解压，再把解压目录加入 PATH。
 
-使用 Windows 10 1903 及以上版本或 Windows 11，在 Windows Terminal 中打开 PowerShell 7 或 Windows PowerShell 5.1。代码委派和 worktree 需要 Git for Windows。内置 Agent 使用 PowerShell 执行命令，无需 WSL 或 Git Bash。
-
-- Python 安装可运行 `py -m pip install snow-agent`。Windows ARM64 请使用 Python 安装。定时任务使用 IANA 时区名时，若系统缺少时区数据，可运行 `py -m pip install tzdata`。
-- 使用独立包时，下载对应版本的 `snow-agent-v<版本>-windows-x86_64.zip` 和 `SHA256SUMS.txt`，用 `Get-FileHash .\snow-agent-v<版本>-windows-x86_64.zip` 核对 SHA-256。完整解压并保留 `_internal`，在解压目录运行 `.\snow.exe doctor --json` 或 `.\snow-agent.exe`。将该目录加入用户 PATH 后可直接运行 `snow`。
+用原渠道升级。npm 使用 `npm install -g snow-agent@latest`，脚本安装重跑安装命令，PyPI 安装使用 `snow upgrade`。
 
 ## 三分钟上手
 
