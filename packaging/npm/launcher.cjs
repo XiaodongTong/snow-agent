@@ -29,6 +29,10 @@ function unpack(packagePath, bundle) {
   const binary = path.join(destination, executable);
   if (fs.existsSync(binary)) return binary;
 
+  if (process.stderr.isTTY) {
+    fs.writeSync(process.stderr.fd, "Preparing Snow for first use. This may take a moment.\n");
+  }
+
   const archive = path.join(path.dirname(packagePath), bundle.file);
   const digest = createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
   if (digest !== bundle.sha256) throw new Error("The bundled Snow archive failed its SHA-256 check.");
