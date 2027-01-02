@@ -107,7 +107,12 @@ def install_by_script(root: Path, work: Path, url: str, env: dict[str, str]) -> 
     script = work / name
     script.write_text(source.replace(GITHUB, f"{url}/download"), encoding="utf-8")
     prefix = work / "Snow Install"
-    env = {**env, "SNOW_INSTALL_DIR": str(prefix), "SNOW_TEST_SCRIPT": str(script)}
+    env = {
+        **env,
+        "SNOW_INSTALL_DIR": str(prefix),
+        "SNOW_TEST_SCRIPT": str(script),
+        "SNOW_TEST_VERSION": f"snow-agent {package_version()}",
+    }
     if WINDOWS:
         args = [
             "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
@@ -115,9 +120,14 @@ def install_by_script(root: Path, work: Path, url: str, env: dict[str, str]) -> 
             "$userPath = [Environment]::GetEnvironmentVariable('Path', 'User'); "
             "try { & ([ScriptBlock]::Create([IO.File]::ReadAllText($env:SNOW_TEST_SCRIPT))) "
             "-InstallDir $env:SNOW_INSTALL_DIR; "
-            r"$entry = Join-Path $env:SNOW_INSTALL_DIR 'bin\snow.cmd'; "
-            "if ((Get-Command snow.cmd).Source -ne $entry) "
-            "{ throw 'Snow was not added to PATH.' } } "
+            "$bin = Join-Path $env:SNOW_INSTALL_DIR 'bin'; "
+            "$installedPath = [Environment]::GetEnvironmentVariable('Path', 'User'); "
+            "if (($env:Path -split ';') -notcontains $bin -or "
+            "($installedPath -split ';') -notcontains $bin) "
+            "{ throw 'Snow was not added to the current and persistent user PATH.' }; "
+            "$reported = & $env:COMSPEC /d /c snow.cmd --version; "
+            "if ($LASTEXITCODE -ne 0 -or $reported -cne $env:SNOW_TEST_VERSION) "
+            "{ throw \"Snow could not be run from PATH ($reported).\" } } "
             "finally { [Environment]::SetEnvironmentVariable('Path', $userPath, 'User') }",
         ]
     else:
