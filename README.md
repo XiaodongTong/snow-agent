@@ -75,7 +75,7 @@ $installer = [IO.Path]::GetTempFileName(); try { Invoke-WebRequest -UseBasicPars
 pip install snow-agent
 ```
 
-macOS、Linux 和 Windows 都可使用，Windows ARM64 也可用 `py -m pip install snow-agent`。升级运行 `snow upgrade`。[1.7.5 已发布至 PyPI](https://pypi.org/project/snow-agent/1.7.5/)。
+macOS、Linux 和 Windows 都可使用，Windows ARM64 也可用 `py -m pip install snow-agent`。升级运行 `snow upgrade`。[1.7.6 已发布至 PyPI](https://pypi.org/project/snow-agent/1.7.6/)。
 
 ### npm 安装（Node.js 20+）
 
