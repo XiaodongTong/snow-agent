@@ -22,7 +22,7 @@ from _web_harness import LocalWeb
 from snow_agent.core.agent_capability_tools import AgentTools
 from snow_agent.core.agent_loop import TurnCancelled
 from snow_agent.core.provider_catalog import ProviderCatalog
-from snow_agent.core.search_config import resolve_search_config_path
+from snow_agent.core.search_config import load_search_config, resolve_search_config_path
 from snow_agent.core.search_providers import SEARCH_PROVIDERS
 from snow_agent.entrypoints import tui
 
@@ -146,6 +146,30 @@ def test_search_picker_can_add_replace_and_cancel_keys(tmp_path: Path) -> None:
             assert all(
                 key not in transcript(app) for key in (TAVILY_KEY, replacement, "discard-this-key")
             )
+
+    asyncio.run(scenario())
+
+
+def test_search_save_uses_confirmed_provider_when_highlight_moves(tmp_path: Path) -> None:
+    app, _tools = make_app(tmp_path, {})
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await open_search(app, pilot)
+            options = app.screen.query_one("#search-provider-options", OptionList)
+            assert options.highlighted_option.id == "exa"
+
+            # Confirm Exa, then move the highlight before the selection message is handled.
+            options.action_select()
+            options.action_cursor_down()
+            assert options.highlighted_option.id == "tavily"
+
+            await add_key(pilot, app, EXA_KEY)
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            config = load_search_config()
+            assert config.default_id == "exa"
+            assert [(entry.id, entry.api_key) for entry in config.entries] == [("exa", EXA_KEY)]
+            assert "Saved the Exa search credential" in transcript(app)
 
     asyncio.run(scenario())
 

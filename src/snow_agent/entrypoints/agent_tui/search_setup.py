@@ -65,6 +65,7 @@ class SearchSetupFlow(Vertical):
         self._services = services
         self._completed = completed
         self._providers: list[dict[str, Any]] = []
+        self._editing_provider_id: str | None = None
         self.saving = False
         self._count = Static("", classes="hint", markup=False)
         self._options = PickerList(
@@ -129,9 +130,10 @@ class SearchSetupFlow(Vertical):
         self._update_hints()
 
     def on_option_list_option_selected(self, event: PickerList.OptionSelected) -> None:
-        provider = self._selected
-        if not provider or self.saving or self._key.display:
+        if self.saving or self._key.display:
             return
+        provider = self._providers[event.option_index]
+        self._editing_provider_id = provider["id"]
         self._status.update("")
         self._options.display = self._count.display = False
         self._title.update(f"Search provider · {provider['name']} ({provider['id']})")
@@ -147,6 +149,7 @@ class SearchSetupFlow(Vertical):
         if not self._key.display:
             self._completed(None)
             return
+        self._editing_provider_id = None
         self._key.value = ""
         self._key.display = False
         self._status.update("")
@@ -156,14 +159,14 @@ class SearchSetupFlow(Vertical):
         self.screen.set_focus(self._options)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        if self.saving or not self._key.display or not self._selected:
+        provider_id = self._editing_provider_id
+        if self.saving or provider_id is None:
             return
         key = self._key.value.strip()
         if not key:
             self._status.update("Enter the API key before saving.")
             return
         self._key.value = ""
-        provider_id = self._selected["id"]
         self._save(lambda: self._services.add(provider_id, key))
 
     def on_key(self, event: events.Key) -> None:
